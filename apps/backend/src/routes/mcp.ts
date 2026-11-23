@@ -23,6 +23,8 @@ import {
   rotateMcpToken,
   setMcpEnabled,
 } from '../services/mcpSettingsService.js';
+import { getExecutionDetail, startWorkflowExecution } from '../engine/executor.js';
+import { executionItemLogs } from '../db/schema.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -172,6 +174,53 @@ export const MCP_TOOLS_CATALOG = [
         },
       },
       required: ['name', 'graph'],
+    },
+  },
+  {
+    name: 'run_workflow_dev',
+    description:
+      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked). Supports modes: run_to_node, test_first_row, full, retry_failed. Waits for completion by default and returns node outputs and masked item logs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string' },
+        env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
+        mode: {
+          type: 'string',
+          enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed'],
+          default: 'run_to_node',
+        },
+        targetNodeId: { type: 'string', description: 'Required when mode=run_to_node' },
+        parentExecutionId: { type: 'string', description: 'Required when mode=retry_failed' },
+        waitForCompletion: { type: 'boolean', default: true },
+      },
+      required: ['workflowId'],
+    },
+  },
+  {
+    name: 'get_execution_detail',
+    description:
+      'Inspect the full result of a workflow execution including every node output and item-level HTTP request/response logs (API key headers are masked).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+      },
+      required: ['executionId'],
+    },
+  },
+  {
+    name: 'patch_execution_item',
+    description:
+      'Fix a failed execution item payload on DEV/UAT prior to calling run_workflow_dev with mode=retry_failed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+        itemId: { type: 'string' },
+        mappedPayload: { type: 'object' },
+      },
+      required: ['executionId', 'itemId', 'mappedPayload'],
     },
   },
 ];
@@ -402,6 +451,89 @@ async function executeMcpTool(
         reviewStatus: 'pending_review',
         message: 'Workflow created as AI Draft. Open API Ops Flow UI to visually inspect, test on DEV, and approve.',
       };
+    }
+
+    case 'run_workflow_dev': {
+      const env = String(args.env ?? 'DEV').toUpperCase() as EnvType;
+      if (env === 'PROD') {
+        throw new Error(
+          'MCP security guardrail: run_workflow_dev is strictly restricted to DEV and UAT. PROD execution is blocked for MCP agents.'
+        );
+      }
+      if (env !== 'DEV' && env !== 'UAT') {
+        throw new Error(`Invalid env "${env}". Allowed: DEV, UAT`);
+      }
+
+      const mode = (String(args.mode ?? 'run_to_node') as
+        | 'run_to_node'
+        | 'test_first_row'
+        | 'full'
+        | 'retry_failed');
+      const workflowId = String(args.workflowId ?? '');
+      if (!workflowId) throw new Error('workflowId is required');
+      if (mode === 'run_to_node' && !args.targetNodeId) {
+        throw new Error('targetNodeId is required when mode is run_to_node');
+      }
+      if (mode === 'retry_failed' && !args.parentExecutionId) {
+        throw new Error('parentExecutionId is required when mode is retry_failed');
+      }
+
+      const summary = await startWorkflowExecution(ctx, {
+        workflowId,
+        env,
+        mode,
+        targetNodeId: typeof args.targetNodeId === 'string' ? args.targetNodeId : undefined,
+        parentExecutionId:
+          typeof args.parentExecutionId === 'string' ? args.parentExecutionId : undefined,
+        confirmProd: false,
+      });
+
+      const shouldWait = args.waitForCompletion !== false;
+      if (!shouldWait) {
+        return { execution: summary };
+      }
+
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const detail = await getExecutionDetail(ctx, summary.id);
+        if (detail && detail.status !== 'running') {
+          return { execution: detail };
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const latest = await getExecutionDetail(ctx, summary.id);
+      return { execution: latest ?? summary, timedOutWaiting: true };
+    }
+
+    case 'get_execution_detail': {
+      const executionId = String(args.executionId ?? '');
+      const detail = await getExecutionDetail(ctx, executionId);
+      if (!detail) throw new Error(`Execution "${executionId}" not found`);
+      return { execution: detail };
+    }
+
+    case 'patch_execution_item': {
+      const executionId = String(args.executionId ?? '');
+      const itemId = String(args.itemId ?? '');
+      const detail = await getExecutionDetail(ctx, executionId);
+      if (!detail) throw new Error(`Execution "${executionId}" not found`);
+      if (detail.env === 'PROD') {
+        throw new Error('MCP security guardrail: Cannot mutate PROD execution items via MCP.');
+      }
+      const existing = await ctx.db
+        .select()
+        .from(executionItemLogs)
+        .where(eq(executionItemLogs.id, itemId))
+        .get();
+      if (!existing || existing.executionId !== executionId) {
+        throw new Error(`Item "${itemId}" not found in execution "${executionId}"`);
+      }
+      await ctx.db
+        .update(executionItemLogs)
+        .set({ mappedPayloadJson: JSON.stringify(args.mappedPayload ?? {}) })
+        .where(eq(executionItemLogs.id, itemId))
+        .run();
+      return { ok: true, executionId, itemId, mappedPayload: args.mappedPayload };
     }
 
     default:

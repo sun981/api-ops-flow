@@ -17,11 +17,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { NodeType } from '@api-ops/shared';
+import { getLoopTheme } from './LoopBoundaryLayer';
 
 export interface NodeRuntimeBadge {
   status: 'idle' | 'running' | 'success' | 'failed';
   itemCount?: number;
   progressText?: string;
+  dataPreview?: string;
+  durationMs?: number;
   error?: string | null;
 }
 
@@ -30,6 +33,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
   nodeType: NodeType;
   config: Record<string, unknown>;
   runtime?: NodeRuntimeBadge;
+  loopBadge?: 'start' | 'end' | 'start_end';
+  loopColorIndex?: number;
   isLocked?: boolean;
   onRunToNode?: (nodeId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
@@ -216,7 +221,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
 
   const statusRing =
     runtime?.status === 'running'
-      ? 'ring-2 ring-sky-400 shadow-lg shadow-sky-500/20'
+      ? 'ring-2 ring-sky-400 shadow-xl shadow-sky-500/35 border-sky-400'
       : runtime?.status === 'success'
         ? 'ring-2 ring-emerald-500/70'
         : runtime?.status === 'failed'
@@ -229,6 +234,32 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     <div
       className={`group relative w-64 rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${meta.border} ${statusRing}`}
     >
+      {nodeData.loopBadge && (() => {
+        const lt = getLoopTheme(nodeData.loopColorIndex);
+        const pillCls =
+          nodeData.loopBadge === 'start'
+            ? lt.startNodePill
+            : nodeData.loopBadge === 'end'
+              ? lt.endNodePill
+              : lt.startEndNodePill;
+        return (
+          <span
+            className={`absolute -top-2.5 left-3 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider shadow-md ${pillCls}`}
+          >
+            {nodeData.loopBadge === 'start'
+              ? '▶ Loop Start'
+              : nodeData.loopBadge === 'end'
+                ? '↩ Loop End'
+                : '▶ Loop Start · End ↩'}
+          </span>
+        );
+      })()}
+      {runtime?.status === 'running' && (
+        <span className="absolute -top-2.5 right-3 inline-flex items-center gap-1 rounded-full bg-sky-500 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow-lg shadow-sky-500/40">
+          <span className="h-1.5 w-1.5 animate-ping rounded-full bg-slate-950" />
+          Running
+        </span>
+      )}
       {/* Target Handle */}
       {!isInputOnly && (
         <Handle
@@ -320,14 +351,35 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
         )}
 
         {runtime && runtime.status !== 'idle' && (
-          <div className="flex items-center justify-between rounded-md bg-slate-950/80 px-2 py-1 text-[10px]">
-            <span className="text-slate-400">
-              {runtime.progressText ?? (runtime.itemCount !== undefined ? `${runtime.itemCount} item(s)` : runtime.status)}
-            </span>
-            {runtime.error && (
-              <span className="max-w-[130px] truncate text-rose-400" title={runtime.error}>
-                {runtime.error}
+          <div className="space-y-0.5 rounded-md border border-slate-800 bg-slate-950/90 px-2 py-1 text-[10px]">
+            <div className="flex items-center justify-between gap-1">
+              <span
+                className={`truncate font-medium ${
+                  runtime.status === 'running'
+                    ? 'text-sky-300'
+                    : runtime.status === 'failed'
+                      ? 'text-rose-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {runtime.progressText ??
+                  (runtime.itemCount !== undefined ? `${runtime.itemCount} item(s)` : runtime.status)}
               </span>
+              {runtime.durationMs !== undefined && (
+                <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                  {runtime.durationMs}ms
+                </span>
+              )}
+            </div>
+            {(runtime.dataPreview || runtime.error) && (
+              <div
+                className={`truncate font-mono text-[10px] ${
+                  runtime.error ? 'text-rose-400' : 'text-slate-400'
+                }`}
+                title={runtime.error ?? runtime.dataPreview}
+              >
+                {runtime.error ?? runtime.dataPreview}
+              </div>
             )}
           </div>
         )}
