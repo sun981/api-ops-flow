@@ -495,6 +495,8 @@ export type ExecutionStreamEvent =
       itemCount: number;
       outputPreview: unknown;
       output?: unknown;
+      dataPreview?: string;
+      durationMs?: number;
       error?: string | null;
     }
   | {
@@ -504,6 +506,23 @@ export type ExecutionStreamEvent =
       total: number;
       successCount: number;
       failedCount: number;
+    }
+  | {
+      type: 'loop:node_step';
+      loopNodeId: string;
+      loopDepth?: number;
+      iterationPath?: string;
+      nodeId: string;
+      nodeType: NodeType;
+      nodeLabel: string;
+      itemIndex: number;
+      total: number;
+      phase: 'started' | 'completed';
+      status?: 'success' | 'failed';
+      branch?: 'true' | 'false';
+      durationMs?: number;
+      dataPreview?: string;
+      error?: string | null;
     }
   | { type: 'item:logged'; item: ExecutionItemLog }
   | { type: 'execution:finished'; execution: ExecutionSummary };

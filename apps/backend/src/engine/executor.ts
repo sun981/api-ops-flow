@@ -3,6 +3,7 @@ import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
+  analyzeLoopScopes,
   applyFieldMappings,
   CodeNodeConfigSchema,
   CustomNodeInstanceConfigSchema,
@@ -116,6 +117,31 @@ function safeJsonStringify(val: unknown): string {
   }
 }
 
+function summarizeDataPreview(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.slice(0, 60);
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (typeof val === 'object') {
+    const o = val as Record<string, unknown>;
+    if (typeof o.email === 'string' && o.email) return o.email;
+    if (typeof o['อีเมลบริษัท'] === 'string' && o['อีเมลบริษัท']) return String(o['อีเมลบริษัท']);
+    if (typeof o.fullName === 'string' && o.fullName) return o.fullName;
+    if (typeof o.name === 'string' && o.name) return o.name;
+    if (typeof o.fileName === 'string' && o.fileName) return o.fileName;
+    if (typeof o.method === 'string' && o.status !== undefined) {
+      return `${o.method} → HTTP ${o.status ?? 'ERR'}`;
+    }
+    if (Array.isArray(o.items)) {
+      const first = o.items[0];
+      const firstHint = first ? summarizeDataPreview(first) : '';
+      return `${o.items.length} item(s)${firstHint ? ` · ${firstHint}` : ''}`;
+    }
+    const raw = safeJsonStringify(val);
+    return raw.length > 56 ? `${raw.slice(0, 56)}…` : raw;
+  }
+  return '';
+}
+
 function makePreview(val: unknown): unknown {
   if (val === null || val === undefined) return val;
   if (Array.isArray(val)) return val.slice(0, 5);
@@ -167,56 +193,6 @@ function getUpstreamAncestors(graph: WorkflowGraph, targetNodeId: string): Set<s
     }
   }
   return included;
-}
-
-function findLoopBodyNodes(graph: WorkflowGraph, loopNodeId: string): Set<string> {
-  const bodyNodes = new Set<string>();
-  const queue: string[] = [];
-
-  for (const edge of graph.edges) {
-    if (edge.source === loopNodeId && edge.sourceHandle !== 'done') {
-      if (!bodyNodes.has(edge.target) && edge.target !== loopNodeId) {
-        bodyNodes.add(edge.target);
-        queue.push(edge.target);
-      }
-    }
-  }
-
-  // Done branch nodes should not be pulled into loop body
-  const doneNodes = new Set<string>();
-  const doneQueue: string[] = [];
-  for (const edge of graph.edges) {
-    if (edge.source === loopNodeId && edge.sourceHandle === 'done') {
-      doneNodes.add(edge.target);
-      doneQueue.push(edge.target);
-    }
-  }
-  while (doneQueue.length > 0) {
-    const cur = doneQueue.shift()!;
-    for (const edge of graph.edges) {
-      if (edge.source === cur && !doneNodes.has(edge.target)) {
-        doneNodes.add(edge.target);
-        doneQueue.push(edge.target);
-      }
-    }
-  }
-
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    for (const edge of graph.edges) {
-      if (
-        edge.source === cur &&
-        edge.target !== loopNodeId &&
-        !doneNodes.has(edge.target) &&
-        !bodyNodes.has(edge.target)
-      ) {
-        bodyNodes.add(edge.target);
-        queue.push(edge.target);
-      }
-    }
-  }
-
-  return bodyNodes;
 }
 
 function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']): WorkflowNode[] {
@@ -565,16 +541,666 @@ async function executeGraphAsync(
   const allItemLogs: ExecutionItemLog[] = [];
 
   try {
-    // Partition loop body nodes vs top-level nodes
-    const loopBodyMap = new Map<string, Set<string>>();
+    // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
+    const loopScopes = analyzeLoopScopes(
+      graph.nodes.map((n) => ({
+        id: n.id,
+        type: n.type,
+        label: n.data.label,
+        config: n.data.config,
+      })),
+      graph.edges
+    );
+    const loopScopeMap = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
     const allLoopBodyNodeIds = new Set<string>();
-    for (const node of graph.nodes) {
-      if (node.type === 'loop') {
-        const bodyIds = findLoopBodyNodes(graph, node.id);
-        loopBodyMap.set(node.id, bodyIds);
-        bodyIds.forEach((id) => allLoopBodyNodeIds.add(id));
+    for (const s of loopScopes) {
+      for (const id of s.bodyNodeIds) {
+        allLoopBodyNodeIds.add(id);
       }
     }
+
+    // Track cumulative run counts for body nodes across nested loop invocations
+    const nestedNodeStats = new Map<
+      string,
+      { count: number; failed: number; lastSample: ExecutionItemLog | null }
+    >();
+    const bumpNestedStat = (nodeId: string, failed: boolean, sample: ExecutionItemLog | null) => {
+      const prev = nestedNodeStats.get(nodeId) ?? { count: 0, failed: 0, lastSample: null };
+      prev.count += 1;
+      if (failed) prev.failed += 1;
+      if (sample) prev.lastSample = sample;
+      nestedNodeStats.set(nodeId, prev);
+    };
+
+    const MAX_LOOP_DEPTH = 4;
+
+    const executeLoopRecursive = async (
+      loopNode: WorkflowNode,
+      parentContext: Record<string, unknown>,
+      primarySrcId: string | undefined,
+      primarySrcOutput: unknown,
+      depth: number,
+      parentPathPrefix: string,
+      loopStartedAt: string
+    ): Promise<{
+      items: unknown[];
+      total: number;
+      completed: number;
+      successCount: number;
+      failedCount: number;
+      autoStoppedReason: string | null;
+    }> => {
+      if (depth > MAX_LOOP_DEPTH) {
+        throw new Error(`Maximum nested loop depth (${MAX_LOOP_DEPTH}) exceeded at "${loopNode.data.label}"`);
+      }
+
+      const cfg = LoopConfigSchema.parse(loopNode.data.config);
+      let entries: ItemInputEntry[] = [];
+
+      if (depth === 0 && summary.mode === 'retry_failed' && summary.parentExecutionId) {
+        const prevFailed = await ctx.db
+          .select()
+          .from(executionItemLogs)
+          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
+          .all();
+        const matchingLoop = prevFailed.filter(
+          (r) => r.status === 'failed' && r.loopNodeId === loopNode.id
+        );
+        const failedOnly = (matchingLoop.length > 0
+          ? matchingLoop
+          : prevFailed.filter((r) => r.status === 'failed')
+        ).sort((a, b) => a.itemIndex - b.itemIndex);
+
+        entries = failedOnly.map((row) => ({
+          itemIndex: row.itemIndex,
+          item: row.mappedPayloadJson ? JSON.parse(row.mappedPayloadJson) : {},
+          originalRow: row.originalRowJson ? JSON.parse(row.originalRowJson) : null,
+        }));
+      } else {
+        let rawItems: unknown[] = [];
+        let originalRows: Record<string, unknown>[] = [];
+
+        if (cfg.sourceExpression.trim()) {
+          const resolved = resolveExpressionValue(cfg.sourceExpression, parentContext);
+          if (Array.isArray(resolved)) rawItems = resolved;
+        } else if (Array.isArray(primarySrcOutput)) {
+          rawItems = primarySrcOutput;
+        } else if (primarySrcOutput && typeof primarySrcOutput === 'object') {
+          const src = primarySrcOutput as {
+            items?: unknown[];
+            rows?: unknown[];
+            item?: unknown;
+            originalRows?: Record<string, unknown>[];
+          };
+          rawItems = Array.isArray(src.items)
+            ? src.items
+            : Array.isArray(src.rows)
+              ? src.rows
+              : Array.isArray(src.item)
+                ? src.item
+                : [];
+          originalRows =
+            src.originalRows ??
+            (primarySrcId ? nodeOriginalRows[primarySrcId] ?? [] : []);
+        }
+
+        entries = rawItems.map((item, idx) => ({
+          itemIndex: idx,
+          item,
+          originalRow:
+            originalRows[idx] ??
+            (typeof item === 'object' && item !== null
+              ? (item as Record<string, unknown>)
+              : { value: item }),
+        }));
+      }
+
+      if (depth === 0 && summary.mode === 'test_first_row') {
+        entries = entries.slice(0, 1);
+      }
+
+      summary.totalItems += entries.length;
+      await ctx.db
+        .update(executions)
+        .set({ totalItems: summary.totalItems })
+        .where(eq(executions.id, executionId))
+        .run();
+
+      const scope = loopScopeMap.get(loopNode.id);
+      const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
+      const bodyNodes = graph.nodes.filter((n) => directBodyIds.has(n.id));
+      const bodyEdges = graph.edges.filter(
+        (e) => directBodyIds.has(e.source) && directBodyIds.has(e.target)
+      );
+      const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
+
+      const collectedResults: unknown[] = [];
+      let completed = 0;
+      let localSuccessCount = 0;
+      let localFailedCount = 0;
+      let consecutiveErrors = 0;
+      let autoStoppedReason: string | null = null;
+
+      const processOneItem = async (entry: ItemInputEntry) => {
+        if (signal.aborted || autoStoppedReason) return;
+
+        const iterPath = `${parentPathPrefix}${depth === 0 ? 'Row' : 'Sub'} ${entry.itemIndex + 1}/${entries.length}`;
+        const iterContext: Record<string, unknown> = {
+          ...parentContext,
+          ...(parentContext.loop ? { parentLoop: parentContext.loop } : {}),
+          loop: {
+            item: entry.item,
+            index: entry.itemIndex,
+            rowNumber: entry.itemIndex + 1,
+            total: entries.length,
+            originalRow: entry.originalRow,
+            depth,
+          },
+          [loopNode.id]: {
+            item: entry.item,
+            index: entry.itemIndex,
+            rowNumber: entry.itemIndex + 1,
+            total: entries.length,
+            originalRow: entry.originalRow,
+            depth,
+          },
+        };
+
+        const iterSkipped = new Set<string>();
+        const iterDisabledEdges = new Set<string>();
+        let lastHttp: Awaited<ReturnType<typeof executeHttpRequestNode>> | null = null;
+        let itemFailed = false;
+        let itemError: string | null = null;
+        const iterStarted = Date.now();
+        let mergedExtra: Record<string, unknown> = {};
+
+        for (const bNode of orderedBodyNodes) {
+          if (signal.aborted) break;
+          if (iterSkipped.has(bNode.id)) continue;
+
+          // Transitive branch pruning: skip if not directly fed by Loop and ALL incoming body edges are skipped/disabled
+          const directFromLoop = graph.edges.some(
+            (e) => e.source === loopNode.id && e.target === bNode.id
+          );
+          const incomingInBody = bodyEdges.filter((e) => e.target === bNode.id);
+          if (
+            !directFromLoop &&
+            incomingInBody.length > 0 &&
+            incomingInBody.every(
+              (e) => iterSkipped.has(e.source) || iterDisabledEdges.has(e.id)
+            )
+          ) {
+            iterSkipped.add(bNode.id);
+            continue;
+          }
+
+          const stepStartedMs = Date.now();
+          const currentItemHint = summarizeDataPreview(
+            (iterContext.loop as { item?: unknown } | undefined)?.item ?? entry.item
+          );
+          runRegistry.emit(executionId, {
+            type: 'loop:node_step',
+            loopNodeId: loopNode.id,
+            loopDepth: depth,
+            iterationPath: iterPath,
+            nodeId: bNode.id,
+            nodeType: bNode.type,
+            nodeLabel: bNode.data.label,
+            itemIndex: entry.itemIndex,
+            total: entries.length,
+            phase: 'started',
+            dataPreview: currentItemHint,
+          });
+
+          if (bNode.type === 'loop') {
+            // Recursive Nested Loop Execution!
+            const childIncoming = incomingInBody[0];
+            const childPrimaryId = childIncoming?.source;
+            const childPrimaryOut = childPrimaryId ? iterContext[childPrimaryId] : undefined;
+            const childCfg = LoopConfigSchema.parse(bNode.data.config);
+            const childRes = await executeLoopRecursive(
+              bNode,
+              iterContext,
+              childPrimaryId,
+              childPrimaryOut,
+              depth + 1,
+              `${iterPath} › `,
+              new Date().toISOString()
+            );
+            iterContext[bNode.id] = childRes;
+            bumpNestedStat(bNode.id, childRes.failedCount > 0 && childRes.successCount === 0, null);
+            if (childRes.failedCount > 0 && !childCfg.continueOnError) {
+              itemFailed = true;
+              itemError = `Nested loop "${bNode.data.label}" had ${childRes.failedCount} error(s)`;
+            }
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: childRes.failedCount > 0 && childRes.successCount === 0 ? 'failed' : 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: `${childRes.completed}/${childRes.total} sub-items (${childRes.successCount} OK)`,
+              error: childRes.autoStoppedReason,
+            });
+          } else if (bNode.type === 'http_request') {
+            const res = await executeHttpRequestNode(ctx, bNode, summary.env, iterContext, signal);
+            iterContext[bNode.id] = {
+              ok: res.ok,
+              status: res.status,
+              body: res.body,
+              headers: res.headers,
+              durationMs: res.durationMs,
+              error: res.errorMessage,
+            };
+            lastHttp = res;
+            if (!res.ok) {
+              itemFailed = true;
+              itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
+            }
+            bumpNestedStat(bNode.id, !res.ok, null);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: res.ok ? 'success' : 'failed',
+              durationMs: res.durationMs,
+              dataPreview: `${res.method} ${res.status ?? 'ERR'}${currentItemHint ? ` · ${currentItemHint}` : ''}`,
+              error: res.errorMessage,
+            });
+          } else if (bNode.type === 'if_condition') {
+            const ifCfg = IfConditionConfigSchema.parse(bNode.data.config);
+            const passed = evaluateIfCondition(ifCfg, iterContext);
+            const branch: 'true' | 'false' = passed ? 'true' : 'false';
+            iterContext[bNode.id] = { passed, branch };
+            const disabledHandle = passed ? 'false' : 'true';
+            for (const e of bodyEdges) {
+              if (e.source === bNode.id && e.sourceHandle === disabledHandle) {
+                iterDisabledEdges.add(e.id);
+              }
+            }
+            bumpNestedStat(bNode.id, false, null);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              branch,
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: `Branch: ${branch.toUpperCase()}`,
+            });
+          } else if (bNode.type === 'field_mapper') {
+            const fmCfg = FieldMapperConfigSchema.parse(bNode.data.config);
+            const rowObj =
+              typeof entry.item === 'object' && entry.item !== null
+                ? (entry.item as Record<string, unknown>)
+                : {};
+            const mapped = applyFieldMappings([rowObj], fmCfg);
+            iterContext[bNode.id] = { item: mapped.items[0], items: mapped.items };
+            bumpNestedStat(bNode.id, false, null);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: summarizeDataPreview(mapped.items[0]),
+            });
+          } else if (bNode.type === 'code') {
+            const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
+            try {
+              const loopObj = iterContext.loop as {
+                item: unknown;
+                index: number;
+                originalRow: Record<string, unknown> | null;
+              };
+              const codeRes = await runUserCode({
+                language: codeCfg.language,
+                mode: 'per_item',
+                singleItemMode: true,
+                code: codeCfg.code,
+                timeoutMs: codeCfg.timeoutMs,
+                item: loopObj.item,
+                index: entry.itemIndex,
+                originalRow: entry.originalRow,
+                nodes: iterContext,
+                context: iterContext,
+                signal,
+              });
+              const resObj =
+                codeRes.result !== null &&
+                typeof codeRes.result === 'object' &&
+                !Array.isArray(codeRes.result)
+                  ? (codeRes.result as Record<string, unknown>)
+                  : {};
+              iterContext[bNode.id] = {
+                ...resObj,
+                item: codeRes.result,
+                result: codeRes.result,
+                logs: codeRes.logs,
+              };
+              if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
+                loopObj.item = codeRes.result;
+                entry.item = codeRes.result;
+              }
+              bumpNestedStat(bNode.id, false, null);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'success',
+                durationMs: codeRes.durationMs,
+                dataPreview: summarizeDataPreview(codeRes.result),
+              });
+            } catch (codeErr) {
+              itemFailed = true;
+              itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+              bumpNestedStat(bNode.id, true, null);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                error: itemError,
+              });
+              break;
+            }
+          } else if (bNode.type === 'custom_node') {
+            const instCfg = CustomNodeInstanceConfigSchema.parse(bNode.data.config);
+            try {
+              const def = await getCustomNodeById(ctx, instCfg.customNodeId);
+              if (!def) {
+                throw new Error(`Custom node "${instCfg.customNodeId}" not found`);
+              }
+              const loopObj = iterContext.loop as {
+                item: unknown;
+                index: number;
+                originalRow: Record<string, unknown> | null;
+              };
+              const resolvedParams = resolveCustomNodeParams(
+                def.paramsSchema,
+                instCfg.params ?? {},
+                iterContext
+              );
+              const codeRes = await runUserCode({
+                language: def.language,
+                mode: 'per_item',
+                singleItemMode: true,
+                code: def.code,
+                timeoutMs: def.timeoutMs,
+                item: loopObj.item,
+                index: entry.itemIndex,
+                originalRow: entry.originalRow,
+                params: resolvedParams,
+                nodes: iterContext,
+                context: iterContext,
+                signal,
+              });
+              const resObj =
+                codeRes.result !== null &&
+                typeof codeRes.result === 'object' &&
+                !Array.isArray(codeRes.result)
+                  ? (codeRes.result as Record<string, unknown>)
+                  : {};
+              iterContext[bNode.id] = {
+                ...resObj,
+                item: codeRes.result,
+                result: codeRes.result,
+                logs: codeRes.logs,
+              };
+              if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
+                loopObj.item = codeRes.result;
+                entry.item = codeRes.result;
+              }
+              bumpNestedStat(bNode.id, false, null);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'success',
+                durationMs: codeRes.durationMs,
+                dataPreview: summarizeDataPreview(codeRes.result),
+              });
+            } catch (codeErr) {
+              itemFailed = true;
+              itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+              bumpNestedStat(bNode.id, true, null);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                error: itemError,
+              });
+              break;
+            }
+          } else if (bNode.type === 'merge') {
+            const mCfg = MergeConfigSchema.parse(bNode.data.config);
+            const extra: Record<string, unknown> = {};
+            for (const ef of mCfg.extraFields) {
+              if (ef.key.trim()) {
+                extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, iterContext);
+              }
+            }
+            mergedExtra = extra;
+            iterContext[bNode.id] = {
+              ...(mCfg.includeOriginalRow && entry.originalRow ? entry.originalRow : {}),
+              ...extra,
+              status: itemFailed ? 'failed' : 'success',
+              httpStatus: lastHttp?.status ?? null,
+            };
+            bumpNestedStat(bNode.id, itemFailed, null);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: itemFailed ? 'failed' : 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: `Collected (${itemFailed ? 'FAIL' : 'OK'})`,
+            });
+          }
+        }
+
+        const durationMs = Math.max(lastHttp?.durationMs ?? 0, Date.now() - iterStarted);
+        const itemLog: ExecutionItemLog = {
+          id: `item_${nanoid(12)}`,
+          executionId,
+          loopNodeId: loopNode.id,
+          itemIndex: entry.itemIndex,
+          status: itemFailed ? 'failed' : 'success',
+          originalRow: entry.originalRow,
+          mappedPayload: entry.item,
+          httpMethod: lastHttp?.method ?? null,
+          requestUrl: lastHttp?.url ?? null,
+          maskedHeaders: lastHttp?.maskedHeaders ?? null,
+          requestBody: lastHttp?.requestBody ?? entry.item,
+          httpStatus: lastHttp?.status ?? null,
+          responseBody: lastHttp?.body ?? null,
+          errorMessage: itemError,
+          durationMs,
+          createdAt: new Date().toISOString(),
+        };
+
+        await insertItemLog(ctx, itemLog);
+        allItemLogs.push(itemLog);
+        collectedResults.push({
+          ...itemLog,
+          extra: mergedExtra,
+        });
+
+        completed += 1;
+        if (itemFailed) {
+          localFailedCount += 1;
+          summary.failedCount += 1;
+          consecutiveErrors += 1;
+          if (
+            cfg.stopOnConsecutiveErrors > 0 &&
+            consecutiveErrors >= cfg.stopOnConsecutiveErrors
+          ) {
+            autoStoppedReason = `Auto-stopped after ${consecutiveErrors} consecutive errors`;
+          }
+        } else {
+          localSuccessCount += 1;
+          summary.successCount += 1;
+          consecutiveErrors = 0;
+        }
+
+        runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+        runRegistry.emit(executionId, {
+          type: 'loop:progress',
+          loopNodeId: loopNode.id,
+          completed,
+          total: entries.length,
+          successCount: summary.successCount,
+          failedCount: summary.failedCount,
+        });
+      };
+
+      const concurrency = Math.max(1, Math.min(20, cfg.concurrency ?? 1));
+      if (concurrency === 1) {
+        for (let i = 0; i < entries.length; i++) {
+          if (signal.aborted || autoStoppedReason) break;
+          await processOneItem(entries[i]);
+          if (i < entries.length - 1 && cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
+            await sleep(cfg.delayMs, signal);
+          }
+        }
+      } else {
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(concurrency, entries.length) },
+          async () => {
+            while (cursor < entries.length && !signal.aborted && !autoStoppedReason) {
+              const idx = cursor++;
+              await processOneItem(entries[idx]);
+              if (cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
+                await sleep(cfg.delayMs, signal);
+              }
+            }
+          }
+        );
+        await Promise.all(workers);
+      }
+
+      // At top-level loop completion, persist one clean summary node_run for every descendant body node
+      if (depth === 0) {
+        const allScopeBodyIds = scope?.bodyNodeIds ?? [];
+        for (const bId of allScopeBodyIds) {
+          const bNode = graph.nodes.find((n) => n.id === bId);
+          if (!bNode) continue;
+          const st = nestedNodeStats.get(bNode.id);
+          const runCount = st?.count ?? completed;
+          const bStatus =
+            st && st.failed > 0 && st.failed === st.count ? 'failed' : 'success';
+          const lastSample = allItemLogs[allItemLogs.length - 1];
+          const bOut =
+            bNode.type === 'http_request' && lastSample
+              ? {
+                  status: lastSample.httpStatus,
+                  body: lastSample.responseBody,
+                  url: lastSample.requestUrl,
+                }
+              : { processed: runCount };
+          await ctx.db
+            .insert(executionNodeRuns)
+            .values({
+              id: `nr_${nanoid(10)}`,
+              executionId,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              status: bStatus,
+              itemCount: runCount,
+              outputPreviewJson: safeJsonStringify(makePreview(bOut)),
+              outputJson: safeJsonStringify(bOut),
+              startedAt: loopStartedAt,
+              finishedAt: new Date().toISOString(),
+            })
+            .run();
+          runRegistry.emit(executionId, {
+            type: 'node:completed',
+            nodeId: bNode.id,
+            status: bStatus,
+            itemCount: runCount,
+            outputPreview: makePreview(bOut),
+            output: bOut,
+          });
+        }
+      }
+
+      return {
+        items: collectedResults,
+        total: entries.length,
+        completed,
+        successCount: localSuccessCount,
+        failedCount: localFailedCount,
+        autoStoppedReason,
+      };
+    };
 
     // If run_to_node, compute allowed node set
     const allowedNodeIds =
@@ -595,8 +1221,9 @@ async function executeGraphAsync(
 
     const orderedTopNodes = topologicalOrder(topLevelNodes, topLevelEdges);
 
-    // Track disabled branches from top-level If nodes
+    // Track disabled branches from top-level If nodes (transitive branch pruning)
     const skippedNodeIds = new Set<string>();
+    const disabledTopEdgeIds = new Set<string>();
 
     for (const node of orderedTopNodes) {
       if (signal.aborted) {
@@ -605,8 +1232,18 @@ async function executeGraphAsync(
       }
       if (skippedNodeIds.has(node.id)) continue;
 
+      const incomingTop = topLevelEdges.filter((e) => e.target === node.id);
+      if (
+        incomingTop.length > 0 &&
+        incomingTop.every((e) => skippedNodeIds.has(e.source) || disabledTopEdgeIds.has(e.id))
+      ) {
+        skippedNodeIds.add(node.id);
+        continue;
+      }
+
       const nodeRunId = `nr_${nanoid(10)}`;
-      const nodeStartedAt = new Date().toISOString();
+      const nodeStartedMs = Date.now();
+      const nodeStartedAt = new Date(nodeStartedMs).toISOString();
 
       await ctx.db
         .insert(executionNodeRuns)
@@ -634,7 +1271,12 @@ async function executeGraphAsync(
         let itemCount = 0;
 
         const incomingEdges = graph.edges.filter((e) => e.target === node.id);
-        const primarySourceId = incomingEdges[0]?.source;
+        // Prefer an incoming source that carries an items/rows array when a node has multiple inputs (e.g. HTTP GET + Excel -> Code)
+        const arrayEdge = incomingEdges.find((e) => {
+          const out = nodeOutputs[e.source] as { items?: unknown[]; rows?: unknown[] } | undefined;
+          return Boolean(out && (Array.isArray(out.items) || Array.isArray(out.rows)));
+        });
+        const primarySourceId = (arrayEdge ?? incomingEdges[0])?.source;
         const primarySourceOutput = primarySourceId ? nodeOutputs[primarySourceId] : undefined;
 
         switch (node.type) {
@@ -865,9 +1507,9 @@ async function executeGraphAsync(
             output = { passed, branch: passed ? 'true' : 'false' };
             itemCount = 1;
             const disabledHandle = passed ? 'false' : 'true';
-            for (const e of graph.edges) {
+            for (const e of topLevelEdges) {
               if (e.source === node.id && e.sourceHandle === disabledHandle) {
-                skippedNodeIds.add(e.target);
+                disabledTopEdgeIds.add(e.id);
               }
             }
             break;
@@ -944,391 +1586,21 @@ async function executeGraphAsync(
           }
 
           case 'loop': {
-            const cfg = LoopConfigSchema.parse(node.data.config);
-            let entries: ItemInputEntry[] = [];
-
-            if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
-              const prevFailed = await ctx.db
-                .select()
-                .from(executionItemLogs)
-                .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
-                .all();
-              const failedOnly = prevFailed
-                .filter((r) => r.status === 'failed')
-                .sort((a, b) => a.itemIndex - b.itemIndex);
-
-              entries = failedOnly.map((row) => ({
-                itemIndex: row.itemIndex,
-                item: row.mappedPayloadJson ? JSON.parse(row.mappedPayloadJson) : {},
-                originalRow: row.originalRowJson ? JSON.parse(row.originalRowJson) : null,
-              }));
-            } else {
-              let rawItems: unknown[] = [];
-              let originalRows: Record<string, unknown>[] = [];
-
-              if (cfg.sourceExpression.trim()) {
-                const resolved = resolveExpressionValue(cfg.sourceExpression, nodeOutputs);
-                if (Array.isArray(resolved)) rawItems = resolved;
-              } else if (primarySourceOutput && typeof primarySourceOutput === 'object') {
-                const src = primarySourceOutput as {
-                  items?: unknown[];
-                  rows?: unknown[];
-                  originalRows?: Record<string, unknown>[];
-                };
-                rawItems = Array.isArray(src.items)
-                  ? src.items
-                  : Array.isArray(src.rows)
-                    ? src.rows
-                    : [];
-                originalRows =
-                  src.originalRows ??
-                  (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
-              }
-
-              entries = rawItems.map((item, idx) => ({
-                itemIndex: idx,
-                item,
-                originalRow:
-                  originalRows[idx] ??
-                  (typeof item === 'object' && item !== null
-                    ? (item as Record<string, unknown>)
-                    : null),
-              }));
-            }
-
-            if (summary.mode === 'test_first_row') {
-              entries = entries.slice(0, 1);
-            }
-
-            summary.totalItems += entries.length;
-            await ctx.db
-              .update(executions)
-              .set({ totalItems: summary.totalItems })
-              .where(eq(executions.id, executionId))
-              .run();
-
-            const bodyNodeIds = loopBodyMap.get(node.id) ?? new Set<string>();
-            const bodyNodes = graph.nodes.filter((n) => bodyNodeIds.has(n.id));
-            const bodyEdges = graph.edges.filter(
-              (e) => bodyNodeIds.has(e.source) && bodyNodeIds.has(e.target)
+            const loopRes = await executeLoopRecursive(
+              node,
+              nodeOutputs,
+              primarySourceId,
+              primarySourceOutput,
+              0,
+              '',
+              nodeStartedAt
             );
-            const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
-
-            const collectedResults: unknown[] = [];
-            let completed = 0;
-            let consecutiveErrors = 0;
-            let autoStoppedReason: string | null = null;
-
-            const processOneItem = async (entry: ItemInputEntry) => {
-              if (signal.aborted || autoStoppedReason) return;
-
-              const iterContext: Record<string, unknown> = {
-                ...nodeOutputs,
-                loop: {
-                  item: entry.item,
-                  index: entry.itemIndex,
-                  rowNumber: entry.itemIndex + 1,
-                  total: entries.length,
-                  originalRow: entry.originalRow,
-                },
-                [node.id]: {
-                  item: entry.item,
-                  index: entry.itemIndex,
-                  originalRow: entry.originalRow,
-                },
-              };
-
-              const iterSkipped = new Set<string>();
-              let lastHttp: Awaited<ReturnType<typeof executeHttpRequestNode>> | null = null;
-              let itemFailed = false;
-              let itemError: string | null = null;
-              const iterStarted = Date.now();
-              let mergedExtra: Record<string, unknown> = {};
-
-              for (const bNode of orderedBodyNodes) {
-                if (signal.aborted) break;
-                if (iterSkipped.has(bNode.id)) continue;
-
-                // If run_to_node targets a node inside loop, stop after it
-                if (bNode.type === 'http_request') {
-                  const res = await executeHttpRequestNode(ctx, bNode, summary.env, iterContext, signal);
-                  iterContext[bNode.id] = {
-                    ok: res.ok,
-                    status: res.status,
-                    body: res.body,
-                    headers: res.headers,
-                    durationMs: res.durationMs,
-                    error: res.errorMessage,
-                  };
-                  lastHttp = res;
-                  if (!res.ok) {
-                    itemFailed = true;
-                    itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
-                  }
-                } else if (bNode.type === 'if_condition') {
-                  const ifCfg = IfConditionConfigSchema.parse(bNode.data.config);
-                  const passed = evaluateIfCondition(ifCfg, iterContext);
-                  iterContext[bNode.id] = { passed, branch: passed ? 'true' : 'false' };
-                  const disabledHandle = passed ? 'false' : 'true';
-                  // Only skip targets exclusively reachable via the disabled handle
-                  for (const e of bodyEdges) {
-                    if (e.source === bNode.id && e.sourceHandle === disabledHandle) {
-                      const otherActiveIncoming = bodyEdges.some(
-                        (other) =>
-                          other.target === e.target &&
-                          !(other.source === bNode.id && other.sourceHandle === disabledHandle) &&
-                          !iterSkipped.has(other.source)
-                      );
-                      if (!otherActiveIncoming) {
-                        iterSkipped.add(e.target);
-                      }
-                    }
-                  }
-                } else if (bNode.type === 'field_mapper') {
-                  const fmCfg = FieldMapperConfigSchema.parse(bNode.data.config);
-                  const rowObj =
-                    typeof entry.item === 'object' && entry.item !== null
-                      ? (entry.item as Record<string, unknown>)
-                      : {};
-                  const mapped = applyFieldMappings([rowObj], fmCfg);
-                  iterContext[bNode.id] = { item: mapped.items[0], items: mapped.items };
-                } else if (bNode.type === 'code') {
-                  const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
-                  try {
-                    const loopObj = iterContext.loop as { item: unknown; index: number; originalRow: Record<string, unknown> | null };
-                    const codeRes = await runUserCode({
-                      language: codeCfg.language,
-                      mode: 'per_item',
-                      singleItemMode: true,
-                      code: codeCfg.code,
-                      timeoutMs: codeCfg.timeoutMs,
-                      item: loopObj.item,
-                      index: entry.itemIndex,
-                      originalRow: entry.originalRow,
-                      nodes: iterContext,
-                      context: iterContext,
-                      signal,
-                    });
-                    const resObj =
-                      codeRes.result !== null && typeof codeRes.result === 'object' && !Array.isArray(codeRes.result)
-                        ? (codeRes.result as Record<string, unknown>)
-                        : {};
-                    iterContext[bNode.id] = {
-                      ...resObj,
-                      item: codeRes.result,
-                      result: codeRes.result,
-                      logs: codeRes.logs,
-                    };
-                    // If Code node runs before HTTP Request in the Loop, pass its transformed item forward
-                    if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
-                      loopObj.item = codeRes.result;
-                      entry.item = codeRes.result;
-                    }
-                  } catch (codeErr) {
-                    itemFailed = true;
-                    itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
-                    break;
-                  }
-                } else if (bNode.type === 'custom_node') {
-                  const instCfg = CustomNodeInstanceConfigSchema.parse(bNode.data.config);
-                  try {
-                    const def = await getCustomNodeById(ctx, instCfg.customNodeId);
-                    if (!def) {
-                      throw new Error(`Custom node "${instCfg.customNodeId}" not found`);
-                    }
-                    const loopObj = iterContext.loop as {
-                      item: unknown;
-                      index: number;
-                      originalRow: Record<string, unknown> | null;
-                    };
-                    const resolvedParams = resolveCustomNodeParams(
-                      def.paramsSchema,
-                      instCfg.params ?? {},
-                      iterContext
-                    );
-                    const codeRes = await runUserCode({
-                      language: def.language,
-                      mode: 'per_item',
-                      singleItemMode: true,
-                      code: def.code,
-                      timeoutMs: def.timeoutMs,
-                      item: loopObj.item,
-                      index: entry.itemIndex,
-                      originalRow: entry.originalRow,
-                      params: resolvedParams,
-                      nodes: iterContext,
-                      context: iterContext,
-                      signal,
-                    });
-                    const resObj =
-                      codeRes.result !== null &&
-                      typeof codeRes.result === 'object' &&
-                      !Array.isArray(codeRes.result)
-                        ? (codeRes.result as Record<string, unknown>)
-                        : {};
-                    iterContext[bNode.id] = {
-                      ...resObj,
-                      item: codeRes.result,
-                      result: codeRes.result,
-                      logs: codeRes.logs,
-                    };
-                    if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
-                      loopObj.item = codeRes.result;
-                      entry.item = codeRes.result;
-                    }
-                  } catch (codeErr) {
-                    itemFailed = true;
-                    itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
-                    break;
-                  }
-                } else if (bNode.type === 'merge') {
-                  const mCfg = MergeConfigSchema.parse(bNode.data.config);
-                  const extra: Record<string, unknown> = {};
-                  for (const ef of mCfg.extraFields) {
-                    if (ef.key.trim()) {
-                      extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, iterContext);
-                    }
-                  }
-                  mergedExtra = extra;
-                  iterContext[bNode.id] = {
-                    ...(mCfg.includeOriginalRow && entry.originalRow ? entry.originalRow : {}),
-                    ...extra,
-                    status: itemFailed ? 'failed' : 'success',
-                    httpStatus: lastHttp?.status ?? null,
-                  };
-                }
-              }
-
-              const durationMs = lastHttp?.durationMs ?? Date.now() - iterStarted;
-              const itemLog: ExecutionItemLog = {
-                id: `item_${nanoid(12)}`,
-                executionId,
-                loopNodeId: node.id,
-                itemIndex: entry.itemIndex,
-                status: itemFailed ? 'failed' : 'success',
-                originalRow: entry.originalRow,
-                mappedPayload: entry.item,
-                httpMethod: lastHttp?.method ?? null,
-                requestUrl: lastHttp?.url ?? null,
-                maskedHeaders: lastHttp?.maskedHeaders ?? null,
-                requestBody: lastHttp?.requestBody ?? entry.item,
-                httpStatus: lastHttp?.status ?? null,
-                responseBody: lastHttp?.body ?? null,
-                errorMessage: itemError,
-                durationMs,
-                createdAt: new Date().toISOString(),
-              };
-
-              await insertItemLog(ctx, itemLog);
-              allItemLogs.push(itemLog);
-              collectedResults.push({
-                ...itemLog,
-                extra: mergedExtra,
-              });
-
-              completed += 1;
-              if (itemFailed) {
-                summary.failedCount += 1;
-                consecutiveErrors += 1;
-                if (
-                  cfg.stopOnConsecutiveErrors > 0 &&
-                  consecutiveErrors >= cfg.stopOnConsecutiveErrors
-                ) {
-                  autoStoppedReason = `Auto-stopped after ${consecutiveErrors} consecutive errors`;
-                }
-              } else {
-                summary.successCount += 1;
-                consecutiveErrors = 0;
-              }
-
-              runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
-              runRegistry.emit(executionId, {
-                type: 'loop:progress',
-                loopNodeId: node.id,
-                completed,
-                total: entries.length,
-                successCount: summary.successCount,
-                failedCount: summary.failedCount,
-              });
-            };
-
-            const concurrency = Math.max(1, Math.min(20, cfg.concurrency ?? 1));
-            if (concurrency === 1) {
-              for (let i = 0; i < entries.length; i++) {
-                if (signal.aborted || autoStoppedReason) break;
-                await processOneItem(entries[i]);
-                if (i < entries.length - 1 && cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
-                  await sleep(cfg.delayMs, signal);
-                }
-              }
-            } else {
-              let cursor = 0;
-              const workers = Array.from({ length: Math.min(concurrency, entries.length) }, async () => {
-                while (cursor < entries.length && !signal.aborted && !autoStoppedReason) {
-                  const idx = cursor++;
-                  await processOneItem(entries[idx]);
-                  if (cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
-                    await sleep(cfg.delayMs, signal);
-                  }
-                }
-              });
-              await Promise.all(workers);
-            }
-
-            // Record summary node runs for inner loop body nodes so UI badges light up cleanly
-            for (const bNode of orderedBodyNodes) {
-              const bRunId = `nr_${nanoid(10)}`;
-              const bStatus =
-                summary.failedCount > 0 && summary.successCount === 0 ? 'failed' : 'success';
-              const lastSample = allItemLogs[allItemLogs.length - 1];
-              const bOut =
-                bNode.type === 'http_request' && lastSample
-                  ? {
-                      status: lastSample.httpStatus,
-                      body: lastSample.responseBody,
-                      url: lastSample.requestUrl,
-                    }
-                  : { processed: completed };
-              await ctx.db
-                .insert(executionNodeRuns)
-                .values({
-                  id: bRunId,
-                  executionId,
-                  nodeId: bNode.id,
-                  nodeType: bNode.type,
-                  nodeLabel: bNode.data.label,
-                  status: bStatus,
-                  itemCount: completed,
-                  outputPreviewJson: safeJsonStringify(makePreview(bOut)),
-                  outputJson: safeJsonStringify(bOut),
-                  startedAt: nodeStartedAt,
-                  finishedAt: new Date().toISOString(),
-                })
-                .run();
-              runRegistry.emit(executionId, {
-                type: 'node:completed',
-                nodeId: bNode.id,
-                status: bStatus,
-                itemCount: completed,
-                outputPreview: makePreview(bOut),
-                output: bOut,
-              });
-            }
-
-            if (autoStoppedReason) {
+            if (loopRes.autoStoppedReason) {
               summary.status = 'stopped';
-              summary.error = autoStoppedReason;
+              summary.error = loopRes.autoStoppedReason;
             }
-
-            output = {
-              items: collectedResults,
-              total: entries.length,
-              completed,
-              successCount: summary.successCount,
-              failedCount: summary.failedCount,
-              autoStoppedReason,
-            };
-            itemCount = completed;
+            output = loopRes;
+            itemCount = loopRes.completed;
             break;
           }
 
@@ -1372,6 +1644,8 @@ async function executeGraphAsync(
           itemCount,
           outputPreview: preview,
           output,
+          dataPreview: summarizeDataPreview(output),
+          durationMs: Date.now() - nodeStartedMs,
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);

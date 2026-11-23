@@ -288,7 +288,7 @@ describe('@api-ops/backend E2E integration', () => {
     expect(initRes.json().result.serverInfo.name).toBe('api-ops-flow');
 
     const listToolsRes = await callMcp('tools/list');
-    expect(listToolsRes.json().result.tools.length).toBeGreaterThanOrEqual(9);
+    expect(listToolsRes.json().result.tools.length).toBeGreaterThanOrEqual(12);
 
     // 3. list_connections never leaks secret value
     const connsTool = await callMcp('tools/call', { name: 'list_connections', arguments: {} });
@@ -428,14 +428,20 @@ describe('@api-ops/backend E2E integration', () => {
     expect(prodAttempt.statusCode).toBe(400);
     expect(prodAttempt.json().error).toContain('pending_review');
 
-    // 9. Running AI Draft safely on DEV works end-to-end!
-    const devRun = await backend.app.inject({
-      method: 'POST',
-      url: '/api/executions/run',
-      payload: { workflowId: aiWfId, env: 'DEV', mode: 'full' },
+    // 8b. MCP run_workflow_dev MUST block PROD and allow DEV autonomous execution!
+    const mcpProdRun = await callMcp('tools/call', {
+      name: 'run_workflow_dev',
+      arguments: { workflowId: aiWfId, env: 'PROD', mode: 'full' },
     });
-    expect(devRun.statusCode).toBe(202);
-    const devDetail = await waitForExecutionDone(devRun.json().execution.id);
+    expect(mcpProdRun.json().result.isError).toBe(true);
+
+    // 9. Running AI Draft safely on DEV via MCP run_workflow_dev works end-to-end!
+    const mcpDevRun = await callMcp('tools/call', {
+      name: 'run_workflow_dev',
+      arguments: { workflowId: aiWfId, env: 'DEV', mode: 'full', waitForCompletion: true },
+    });
+    expect(mcpDevRun.json().result.isError).toBe(false);
+    const devDetail = JSON.parse(mcpDevRun.json().result.content[0].text).execution;
     expect(devDetail.status).toBe('completed');
     expect(devDetail.successCount).toBe(1);
     expect(mockUsers.some((u) => u.email === 'pimjai@company.th')).toBe(true);

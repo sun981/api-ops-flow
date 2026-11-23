@@ -3,15 +3,20 @@
 เครื่องมือยิง API สำหรับใช้งานจริง (Production-ready Visual Node Workflow) ที่ออกแบบมาเฉพาะสำหรับงาน Low-code Operations โดยเฉพาะเคส **นำรายชื่อจากไฟล์ Excel มายิงเข้า API ทีละรายการเมื่อชื่อคอลัมน์ไม่ตรงกัน**
 
 ## ฟีเจอร์หลัก
-- **Visual Node Workflow (Full Control Graph):** ลากต่อโหนดอิสระ 9 โหนดหลัก (`Excel/CSV Input`, `Manual Form Input`, `Field Mapper`, `Code (JS / Python)`, `Loop`, `If Condition`, `Merge/Collect`, `HTTP Request`, `Export Excel/CSV`)
+- **Visual Node Workflow (Full Control Graph):** ลากต่อโหนดอิสระ 10 โหนดหลัก (`Excel/CSV Input`, `Manual Form Input`, `Field Mapper`, `Code (JS / Python)`, `Custom Node`, `Loop`, `If Condition`, `Merge/Collect`, `HTTP Request`, `Export Excel/CSV`) พร้อมช่องค้นหา Workflow (`Filter workflows...`)
+- **Recursive Nested Loops, Multi-Color Loop Boundaries & Auto-Layout (`Shift+L`):**
+  - รองรับ **Loop ซ้อน Loop** แบบ Recursive (สูงสุด 4 ชั้น) พร้อมตัวแปรข้ามชั้น (`{{loop.item}}`, `{{parentLoop.item}}`, `{{loop_id.item}}`) และต่อสายงานหลายชั้นหลังขา `Done` ได้อิสระ
+  - แสดงกรอบเส้นประ **Loop Boundary** แยกสีอัตโนมัติตามลำดับและความลึก (**Amber → Fuchsia → Cyan → Violet**) พร้อมป้าย **`▶ Loop Start`** / **`↩ Loop End`** และแถบ `Start → End` บนหัวกรอบ
+  - ปุ่ม **Auto Layout** (`Shift+L`) จัดเรียงโหนดอัตโนมัติแบบ Waterfall + Nested-Loop-Aware ไม่ให้โหนดทับกันและวางสาย `Done` ไว้นอกกรอบ Loop อย่างเป็นระเบียบ พร้อมปุ่ม `Fit` และ `Loop Box (N)`
+- **Real-Time Visual Execution Feedback:** ดูข้อมูลไหลสดผ่าน SSE (`loop:node_step`), แถบ **Live Execution HUD** (`Row X/Y › Sub A/B`), โหนดเรืองแสง `RUNNING` พร้อมกันหลายกิ่งตอนรัน Parallel, เส้น Edge สีฟ้าเคลื่อนไหวตามข้อมูลจริง และแท็บ **`Live Node Trace`** ใน Execution Monitor
 - **Code Node (JavaScript & Python 3):** เขียนสคริปต์แปลงข้อมูล กรองแถว ลบซ้ำ หรือเทียบกับโหนดต้นน้ำได้ทั้งโหมด All Items และ Per Item (CodeMirror 6 Syntax Highlighting + Autocomplete, รันแยก Process + Timeout + ป้องกันการเข้าถึง Secret Env)
 - **Custom Nodes & Human-in-the-Loop AI Review:** สร้าง Custom Node (JS/Python + Dynamic Form Parameters) เพื่อนำไปวางซ้ำในแถบ Add Node ได้ พร้อมระบบ Review & Approve (ห้ามรันโหนด/Workflow ที่ยังไม่ผ่านการอนุมัติบน `PROD`)
-- **Built-in MCP Server (`/mcp`):** รองรับ Model Context Protocol (Streamable HTTP JSON-RPC 2.0 + Bearer Token) ให้ AI Agent (Antigravity, Cursor, Claude Code) ช่วยดึง GET Schema บน DEV, สร้าง Custom Node Draft, เทสต์ใน Sandbox, และร่าง Workflow Draft ส่งเข้า Review Queue โดยไม่เปิดเผย API Key และบล็อก PROD
+- **Built-in MCP Server (`/mcp` — 12 Tools):** รองรับ Model Context Protocol (Streamable HTTP JSON-RPC 2.0 + Bearer Token) ให้ AI Agent (Antigravity, Cursor, Claude Code) ช่วยดึง GET Schema บน DEV/UAT, สร้าง Custom Node Draft, เทสต์ใน Sandbox, ร่าง Workflow Draft และสั่งรันทดสอบ/แก้ Payload บน DEV/UAT โดยไม่เปิดเผย API Key และบล็อก PROD
 - **Portable Workflow JSON Import / Export:** ส่งออก Workflow เป็น `.workflow.json` พร้อมแนบ Custom Nodes ที่ใช้, Strip ข้อมูลรายชื่อ Excel (PII) อัตโนมัติ, ไม่ส่งออก API Key และจับคู่ Connection ปลายทางอัตโนมัติตอน Import
 - **GET Schema Discovery + Drag & Drop Field Mapper:** ยิง `GET` ดึงโครงสร้าง Field จริงจากระบบปลายทาง (รองรับ Nested JSON + Data Path Picker + ตัด Read-only Field อัตโนมัติ) แล้วลากจับคู่กับคอลัมน์ Excel พร้อมแปลงค่า (Default, Trim, Type Cast, Split/Concat, Value Lookup Table) และบันทึก **Mapping Preset** ไว้ใช้ซ้ำได้
 - **Connection & Multi-Header Auth Manager:** จัดการ Base URL และ Header API Key หลายคู่ แยกตาม `DEV` / `UAT` / `PROD` (เข้ารหัส AES-256-GCM และสลับ Env ทั้ง Workflow ได้จุดเดียวพร้อมแถบแดงเตือนบน `PROD`)
-- **Interactive Safe Runner:** รันทดสอบทีละโหนด (`Run here`), ปุ่ม **Test Row 1** ก่อนยิงทั้งหมด, แสดงผลแบบ Real-time (SSE), คุม Concurrency/Delay/Stop, กล่องยืนยันก่อนยิง `PROD`, และ **Inline Fix + Retry เฉพาะแถวที่ Failed**
-- **Permanent Full Audit Log & Excel Export:** บันทึกประวัติ Request/Response ทุกแถวถาวร (Mask API Key อัตโนมัติ) พร้อมดาวน์โหลดรายงาน `.xlsx` / `.csv`
+- **Interactive Safe Runner & Permanent Audit Log:** รันทดสอบทีละโหนด (`Run here`), ปุ่ม **Test Row 1** ก่อนยิงทั้งหมด, คุม Concurrency/Delay/Auto-stop Circuit Breaker, กล่องยืนยันก่อนยิง `PROD`, **Inline Fix + Retry เฉพาะแถวที่ Failed**, บันทึก Audit Log ถาวร (Mask API Key อัตโนมัติ) และดาวน์โหลดรายงาน `.xlsx` / `.csv`
+- **Bundled Stateful Dummy Enterprise Server (`:4100`):** เซิร์ฟเวอร์จำลองพร้อม **Live Telemetry Dashboard** (In-Flight Concurrent, Method Counters, P50/P95/Max Latency), รองรับครบ `GET` / `POST` / `PUT` (Optimistic Locking `expectedVersion`) / `PATCH` / `DELETE` (Hard & Soft) / Idempotent ERP Ledger Settlement (`/api/v1/transactions/settle`), ปรับ Speed Profile ได้ 4 ระดับ (`Instant`, `Realistic ERP 200–980ms`, `Slow DB`, `Extreme Chaos + 429/503`) และดาวน์โหลด `/sample.xlsx` ได้ทันที
 
 ---
 

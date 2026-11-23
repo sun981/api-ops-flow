@@ -6,12 +6,13 @@ Instructions and architectural invariants for AI coding agents working in this r
 **API Ops Flow** is a Visual Production API Runner (n8n-inspired canvas + Postman-style API operations + Excel bulk runner) built for executing real operational API workflows against low-code platforms and enterprise APIs.
 
 Core capabilities:
-- **Visual Node Workflow (Full Control Graph):** 10 node types (`excel_input`, `manual_form`, `field_mapper`, `code`, `custom_node`, `loop`, `if_condition`, `merge`, `http_request`, `export_excel`).
+- **Visual Node Workflow (Full Control Graph):** 10 node types (`excel_input`, `manual_form`, `field_mapper`, `code`, `custom_node`, `loop`, `if_condition`, `merge`, `http_request`, `export_excel`), recursive nested loops (up to depth 4), multi-color Loop Boundaries (`LoopBoundaryLayer.tsx` + shared `analyzeLoopScopes`), and Waterfall/Nested Auto-Layout (`graphLayout.ts`, `Shift+L`).
+- **Real-Time Visual Execution Feedback:** Live Execution HUD, multi-node parallel `RUNNING` glow, animated active edges, per-node `loop:node_step` SSE events (`Row X/Y › Sub A/B`), and chronological **Live Node Trace** tab in `ExecutionDrawer.tsx`.
 - **GET Schema Discovery + Drag & Drop Field Mapper:** Fetch sample JSON from a `GET` endpoint via backend proxy, pick nested data paths, exclude read-only fields, drag-and-drop map Excel columns to nested API fields with transforms & lookup tables, and save reusable Mapping Presets.
 - **Sandboxed Code & Reusable Custom Nodes:** Isolated JavaScript (Node.js) and Python 3 (`-I`) execution with dynamic form parameters (`paramsSchema`) and human-in-the-loop review (`pending_review` / `approved` / `rejected`).
-- **Built-in MCP Server (`/mcp`):** Streamable HTTP JSON-RPC 2.0 server allowing external AI agents to discover `DEV`/`UAT` schemas, author Custom Node & Workflow drafts, and self-test in sandbox.
+- **Built-in MCP Server (`/mcp` — 12 tools):** Streamable HTTP JSON-RPC 2.0 server allowing external AI agents to discover `DEV`/`UAT` schemas, author Custom Node & Workflow drafts, self-test in sandbox, and execute/debug on `DEV`/`UAT` (`run_workflow_dev`, `get_execution_detail`, `patch_execution_item`) while strictly blocking `PROD`.
 - **Portable Workflow JSON Import/Export:** Secret-safe `.workflow.json` bundles (`schemaVersion: "1.0"`) with optional Excel PII row stripping and bundled Custom Nodes.
-- **Permanent Full Audit Log & Safe Bulk Runner:** SSE live progress, `run_to_node`, `test_first_row`, inline edit + `retry_failed`, and `.xlsx`/`.csv` report exports.
+- **Permanent Full Audit Log, Safe Bulk Runner & Stateful Mock Server (`:4100`):** SSE live progress, `run_to_node`, `test_first_row`, inline edit + `retry_failed`, `.xlsx`/`.csv` report exports, and a bundled stateful Dummy Enterprise Server (`GET`/`POST`/`PUT` optimistic lock/`PATCH`/`DELETE`/ERP Ledger Settlement + Live Metrics Dashboard).
 
 ---
 
@@ -19,10 +20,10 @@ Core capabilities:
 ```text
 api-management/
 ├── packages/
-│   └── shared/                 # @api-ops/shared — Zod schemas, types, expression resolver, schema extractor, field mapper, If evaluator
+│   └── shared/                 # @api-ops/shared — Zod schemas, types, expression resolver, schema extractor, field mapper, If evaluator, Loop scope tree
 ├── apps/
-│   ├── backend/                # @api-ops/backend — Fastify 5 API, Drizzle + node:sqlite (WAL), Execution Engine, SSE, Code Runner, MCP Server, Mock API
-│   └── frontend/               # @api-ops/frontend — React 19, Vite 6, Tailwind v4, @xyflow/react (React Flow), CodeMirror 6
+│   ├── backend/                # @api-ops/backend — Fastify 5 API, Drizzle + node:sqlite (WAL), Recursive Execution Engine, SSE, Code Runner, MCP Server, Stateful Mock Server
+│   └── frontend/               # @api-ops/frontend — React 19, Vite 6, Tailwind v4, @xyflow/react (React Flow), CodeMirror 6, LoopBoundaryLayer, Waterfall Auto-Layout
 ├── docs/
 │   └── ARCHITECTURE.md         # Detailed system design, DB schema, execution flow, and MCP tool reference
 ├── Dockerfile                  # Multi-stage node:24-slim build (includes python3 stdlib runtime)

@@ -5,12 +5,14 @@ import {
   Controls,
   MarkerType,
   MiniMap,
+  Panel,
   ReactFlow,
   useEdgesState,
   useNodesState,
   type Connection as RFConnection,
   type Edge,
   type Node,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import {
   AlertTriangle,
@@ -21,10 +23,13 @@ import {
   FileUp,
   History,
   KeyRound,
+  LayoutGrid,
   Lock,
+  Maximize2,
   Play,
   Plus,
   Puzzle,
+  Repeat,
   Save,
   Square,
   Trash2,
@@ -32,6 +37,7 @@ import {
   Workflow as WorkflowIcon,
 } from 'lucide-react';
 import {
+  analyzeLoopScopes,
   createDefaultNodeConfig,
   flattenObjectPaths,
   type CodeNodeConfig,
@@ -56,10 +62,12 @@ import {
   type CanvasNodeData,
   type NodeRuntimeBadge,
 } from './components/WorkflowNodeCard';
+import { LoopBoundaryLayer } from './components/LoopBoundaryLayer';
+import { autoLayoutNodes } from './utils/graphLayout';
 import { NodeInspector } from './components/NodeInspector';
 import { FieldMapperModal } from './components/FieldMapperModal';
 import { CodeEditorModal } from './components/CodeEditorModal';
-import { ExecutionDrawer } from './components/ExecutionDrawer';
+import { ExecutionDrawer, type LiveTraceEvent } from './components/ExecutionDrawer';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
 import { ConnectionsPage } from './pages/ConnectionsPage';
@@ -195,13 +203,26 @@ export default function App() {
   // Execution state
   const [currentExecution, setCurrentExecution] = useState<ExecutionSummary | null>(null);
   const [liveItems, setLiveItems] = useState<ExecutionItemLog[]>([]);
+  const [traceEvents, setTraceEvents] = useState<LiveTraceEvent[]>([]);
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [activeHud, setActiveHud] = useState<{
+    nodeLabel: string;
+    rowText?: string;
+    dataPreview?: string;
+    status: 'running' | 'success' | 'failed';
+  } | null>(null);
+  const [workflowSearch, setWorkflowSearch] = useState('');
   const [nodeRuntime, setNodeRuntime] = useState<Record<string, NodeRuntimeBadge>>({});
   const [nodeOutputs, setNodeOutputs] = useState<Record<string, unknown>>({});
   const [isRunning, setIsRunning] = useState(false);
   const [pendingProdRun, setPendingProdRun] = useState<PendingProdRun | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
 
-  // Keep latest callbacks in refs for node data bindings
+  // Keep latest callbacks & nodes in refs for node data bindings / SSE
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const rfInstanceRef = useRef<ReactFlowInstance<Node<CanvasNodeData>, Edge> | null>(null);
+  const [showLoopBoundaries, setShowLoopBoundaries] = useState(true);
   const runHandlerRef = useRef<(nodeId: string) => void>(() => {});
   const openMapperRef = useRef<(nodeId: string) => void>(() => {});
   const openCodeRef = useRef<(nodeId: string) => void>(() => {});
@@ -240,6 +261,9 @@ export default function App() {
       setNodeOutputs({});
       setCurrentExecution(null);
       setLiveItems([]);
+      setTraceEvents([]);
+      setActiveNodeId(null);
+      setActiveHud(null);
       setDirty(false);
 
       const { rfNodes, rfEdges } = graphToReactFlow(
@@ -252,9 +276,99 @@ export default function App() {
       );
       setNodes(rfNodes);
       setEdges(rfEdges);
+      setTimeout(() => {
+        rfInstanceRef.current?.fitView({ padding: 0.18, duration: 260 });
+      }, 45);
     },
     [setEdges, setNodes]
   );
+
+  // Compute Loop Scopes (Start -> Body -> End -> Done) using shared engine algorithm
+  const loopScopes = useMemo(
+    () =>
+      analyzeLoopScopes(
+        nodes.map((n) => ({
+          id: n.id,
+          type: n.data.nodeType,
+          label: n.data.label,
+          config: n.data.config,
+        })),
+        edges.map((e) => ({
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle ?? null,
+        }))
+      ),
+    [nodes, edges]
+  );
+
+  const renderedNodes = useMemo(() => {
+    if (!showLoopBoundaries || loopScopes.length === 0) {
+      return nodes.map((n) =>
+        n.data.loopBadge || n.data.loopColorIndex !== undefined
+          ? { ...n, data: { ...n.data, loopBadge: undefined, loopColorIndex: undefined } }
+          : n
+      );
+    }
+    const badgeMap = new Map<string, { badge: 'start' | 'end' | 'start_end'; colorIndex: number }>();
+    // Sort shallow-to-deep so innermost loop owns the badge on shared nodes
+    const sortedScopes = [...loopScopes].sort((a, b) => a.depth - b.depth);
+    for (const s of sortedScopes) {
+      const startSet = new Set(s.startNodeIds);
+      const endSet = new Set(s.endNodeIds);
+      for (const id of s.directBodyNodeIds) {
+        const isStart = startSet.has(id);
+        const isEnd = endSet.has(id);
+        if (isStart && isEnd) badgeMap.set(id, { badge: 'start_end', colorIndex: s.colorIndex });
+        else if (isStart) badgeMap.set(id, { badge: 'start', colorIndex: s.colorIndex });
+        else if (isEnd) badgeMap.set(id, { badge: 'end', colorIndex: s.colorIndex });
+      }
+    }
+    return nodes.map((n) => {
+      const info = badgeMap.get(n.id);
+      if (n.data.loopBadge === info?.badge && n.data.loopColorIndex === info?.colorIndex) {
+        return n;
+      }
+      return {
+        ...n,
+        data: { ...n.data, loopBadge: info?.badge, loopColorIndex: info?.colorIndex },
+      };
+    });
+  }, [nodes, loopScopes, showLoopBoundaries]);
+
+  const handleAutoLayout = useCallback(() => {
+    if (isLocked || nodes.length === 0) return;
+    const arranged = autoLayoutNodes(nodes, edges);
+    setNodes(arranged);
+    setDirty(true);
+    setTimeout(() => {
+      rfInstanceRef.current?.fitView({ padding: 0.16, duration: 350 });
+    }, 35);
+    showToast('Auto-arranged nodes cleanly — click Save to keep positions');
+  }, [edges, isLocked, nodes, setNodes, showToast]);
+
+  // Keyboard shortcut: Shift+L to Auto-Layout canvas
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (pageTab !== 'canvas' || isLocked) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable ||
+          target.closest('.cm-editor'))
+      ) {
+        return;
+      }
+      if (e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        handleAutoLayout();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleAutoLayout, isLocked, pageTab]);
 
   useEffect(() => {
     void (async () => {
@@ -293,6 +407,45 @@ export default function App() {
     );
   }, [nodeRuntime, isLocked, setNodes]);
 
+  // Animate active edges & highlight completed paths in real time!
+  useEffect(() => {
+    setEdges((prev) =>
+      prev.map((e) => {
+        const isFlowingIn =
+          (activeNodeId !== null && e.target === activeNodeId) ||
+          nodeRuntime[e.target]?.status === 'running';
+        const srcStatus = nodeRuntime[e.source]?.status;
+        const tgtStatus = nodeRuntime[e.target]?.status;
+        const baseColor =
+          e.sourceHandle === 'true' || e.sourceHandle === 'done'
+            ? '#34d399'
+            : e.sourceHandle === 'false'
+              ? '#fb7185'
+              : e.sourceHandle === 'item'
+                ? '#fbbf24'
+                : '#64748b';
+
+        const stroke = isFlowingIn
+          ? '#38bdf8'
+          : srcStatus === 'success' && tgtStatus === 'success'
+            ? '#10b981'
+            : tgtStatus === 'failed'
+              ? '#f43f5e'
+              : baseColor;
+
+        return {
+          ...e,
+          animated: isFlowingIn,
+          style: {
+            ...e.style,
+            stroke,
+            strokeWidth: isFlowingIn ? 3 : 2,
+          },
+        };
+      })
+    );
+  }, [activeNodeId, nodeRuntime, setEdges]);
+
   const handleSaveWorkflow = useCallback(
     async (silent = false): Promise<Workflow | null> => {
       if (!activeWorkflowId) return null;
@@ -330,6 +483,17 @@ export default function App() {
       setIsRunning(true);
       setNodeRuntime({});
       setLiveItems([]);
+      setTraceEvents([]);
+      setActiveNodeId(null);
+      setActiveHud({ nodeLabel: 'Initializing pipeline...', status: 'running' });
+
+      const pushTrace = (entry: Omit<LiveTraceEvent, 'id' | 'time'>) => {
+        const nowTime = new Date().toLocaleTimeString('th-TH', { hour12: false });
+        setTraceEvents((prev) => [
+          { ...entry, id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, time: nowTime },
+          ...prev.slice(0, 499),
+        ]);
+      };
 
       try {
         const summary = await api.startExecution(opts);
@@ -341,21 +505,81 @@ export default function App() {
             if (ev.type === 'execution:started') {
               setCurrentExecution(ev.execution);
             } else if (ev.type === 'node:started') {
+              setActiveNodeId(ev.nodeId);
+              setActiveHud({ nodeLabel: ev.nodeLabel, status: 'running' });
               setNodeRuntime((prev) => ({
                 ...prev,
-                [ev.nodeId]: { status: 'running' },
+                [ev.nodeId]: { status: 'running', progressText: 'Running...' },
               }));
+              pushTrace({
+                nodeId: ev.nodeId,
+                nodeLabel: ev.nodeLabel,
+                nodeType: ev.nodeType,
+                status: 'running',
+              });
             } else if (ev.type === 'node:completed') {
               setNodeRuntime((prev) => ({
                 ...prev,
                 [ev.nodeId]: {
                   status: ev.status,
                   itemCount: ev.itemCount,
+                  dataPreview: ev.dataPreview,
+                  durationMs: ev.durationMs,
                   error: ev.error,
                 },
               }));
               if (ev.output !== undefined) {
                 setNodeOutputs((prev) => ({ ...prev, [ev.nodeId]: ev.output }));
+              }
+              const matchedNode = nodesRef.current.find((n) => n.id === ev.nodeId);
+              pushTrace({
+                nodeId: ev.nodeId,
+                nodeLabel: matchedNode?.data.label ?? ev.nodeId,
+                status: ev.status,
+                dataPreview: ev.dataPreview ?? `${ev.itemCount} item(s)`,
+                durationMs: ev.durationMs,
+                error: ev.error,
+              });
+            } else if (ev.type === 'loop:node_step') {
+              const rowText = ev.iterationPath || `Row ${ev.itemIndex + 1}/${ev.total}`;
+              if (ev.phase === 'started') {
+                setActiveNodeId(ev.nodeId);
+                setActiveHud({
+                  nodeLabel: ev.nodeLabel,
+                  rowText,
+                  dataPreview: ev.dataPreview,
+                  status: 'running',
+                });
+                setNodeRuntime((prev) => ({
+                  ...prev,
+                  [ev.nodeId]: {
+                    status: 'running',
+                    progressText: rowText,
+                    dataPreview: ev.dataPreview,
+                  },
+                }));
+              } else {
+                const st = ev.status ?? 'success';
+                setNodeRuntime((prev) => ({
+                  ...prev,
+                  [ev.nodeId]: {
+                    status: st,
+                    progressText: rowText,
+                    dataPreview: ev.dataPreview,
+                    durationMs: ev.durationMs,
+                    error: ev.error,
+                  },
+                }));
+                pushTrace({
+                  nodeId: ev.nodeId,
+                  nodeLabel: ev.nodeLabel,
+                  nodeType: ev.nodeType,
+                  rowText,
+                  status: st,
+                  dataPreview: ev.dataPreview,
+                  durationMs: ev.durationMs,
+                  error: ev.error,
+                });
               }
             } else if (ev.type === 'loop:progress') {
               setNodeRuntime((prev) => ({
@@ -365,19 +589,49 @@ export default function App() {
                   progressText: `${ev.completed}/${ev.total} (${ev.successCount} OK, ${ev.failedCount} Fail)`,
                 },
               }));
+              setCurrentExecution((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      totalItems: Math.max(prev.totalItems, ev.total, ev.successCount + ev.failedCount),
+                      successCount: ev.successCount,
+                      failedCount: ev.failedCount,
+                    }
+                  : prev
+              );
             } else if (ev.type === 'item:logged') {
-              setLiveItems((prev) => [...prev, ev.item]);
+              setLiveItems((prev) => {
+                const next = [...prev, ev.item];
+                setCurrentExecution((execPrev) =>
+                  execPrev
+                    ? {
+                        ...execPrev,
+                        totalItems: Math.max(execPrev.totalItems, next.length),
+                      }
+                    : execPrev
+                );
+                return next;
+              });
             } else if (ev.type === 'execution:finished') {
               setCurrentExecution(ev.execution);
               setIsRunning(false);
+              setActiveNodeId(null);
+              setActiveHud({
+                nodeLabel: `Finished (${ev.execution.status.toUpperCase()})`,
+                dataPreview: `${ev.execution.successCount} OK · ${ev.execution.failedCount} Failed`,
+                status: ev.execution.status === 'failed' ? 'failed' : 'success',
+              });
             }
           },
           () => {
             setIsRunning(false);
+            setActiveNodeId(null);
           }
         );
       } catch (err) {
         setIsRunning(false);
+        setActiveNodeId(null);
+        setActiveHud(null);
         showToast(err instanceof Error ? err.message : 'Execution failed to start');
       }
     },
@@ -899,7 +1153,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void requestRun('full')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-white shadow-lg transition ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-bold text-white shadow-lg transition ${
                     activeEnv === 'PROD'
                       ? 'bg-rose-600 shadow-rose-600/30 hover:bg-rose-500'
                       : 'bg-indigo-600 shadow-indigo-600/30 hover:bg-indigo-500'
@@ -1021,8 +1275,22 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              {workflows.length > 5 && (
+                <input
+                  value={workflowSearch}
+                  onChange={(e) => setWorkflowSearch(e.target.value)}
+                  placeholder="Filter workflows..."
+                  className="mb-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 outline-none placeholder:text-slate-500 focus:border-indigo-500"
+                />
+              )}
               <div className="space-y-1 overflow-y-auto">
-                {workflows.map((wf) => (
+                {workflows
+                  .filter(
+                    (wf) =>
+                      !workflowSearch.trim() ||
+                      wf.name.toLowerCase().includes(workflowSearch.toLowerCase())
+                  )
+                  .map((wf) => (
                   <div
                     key={wf.id}
                     onClick={() => loadWorkflowIntoCanvas(wf)}
@@ -1179,10 +1447,47 @@ export default function App() {
           {/* Center Canvas + Bottom Live Execution Drawer */}
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <div className="relative min-h-0 flex-1">
+              {/* Floating Live Execution HUD Pill */}
+              {activeHud && (
+                <div
+                  className={`pointer-events-none absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full border px-4 py-1.5 text-xs shadow-2xl backdrop-blur-md transition-all ${
+                    activeHud.status === 'running'
+                      ? 'border-sky-400/60 bg-slate-900/90 text-sky-100 shadow-sky-500/20'
+                      : activeHud.status === 'failed'
+                        ? 'border-rose-500/60 bg-rose-950/90 text-rose-100'
+                        : 'border-emerald-500/50 bg-slate-900/90 text-emerald-100'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      activeHud.status === 'running'
+                        ? 'animate-ping bg-sky-400'
+                        : activeHud.status === 'failed'
+                          ? 'bg-rose-400'
+                          : 'bg-emerald-400'
+                    }`}
+                  />
+                  {activeHud.rowText && (
+                    <span className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                      {activeHud.rowText}
+                    </span>
+                  )}
+                  <span className="font-semibold">{activeHud.nodeLabel}</span>
+                  {activeHud.dataPreview && (
+                    <span className="max-w-xs truncate font-mono text-[11px] text-slate-300">
+                      · {activeHud.dataPreview}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <ReactFlow
-                nodes={nodes}
+                nodes={renderedNodes}
                 edges={edges}
                 nodeTypes={nodeTypes}
+                onInit={(inst) => {
+                  rfInstanceRef.current = inst;
+                }}
                 onNodesChange={(changes) => {
                   onNodesChange(changes);
                   if (changes.some((c) => c.type === 'position' || c.type === 'remove')) {
@@ -1198,11 +1503,54 @@ export default function App() {
                 onNodeClick={(_e, node) => setSelectedNodeId(node.id)}
                 onPaneClick={() => setSelectedNodeId(null)}
                 deleteKeyCode={isLocked ? null : ['Delete', 'Backspace']}
+                minZoom={0.15}
+                maxZoom={1.75}
                 fitView
-                fitViewOptions={{ padding: 0.25 }}
+                fitViewOptions={{ padding: 0.18 }}
                 colorMode="dark"
               >
                 <Background gap={20} size={1} color="#1e293b" />
+                <LoopBoundaryLayer
+                  scopes={loopScopes}
+                  nodeRuntime={nodeRuntime}
+                  visible={showLoopBoundaries}
+                />
+                <Panel position="top-left" className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isLocked || nodes.length === 0}
+                    onClick={handleAutoLayout}
+                    title="จัดระเบียบตำแหน่ง Node อัตโนมัติ (Shift+L)"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/45 bg-slate-900/95 px-2.5 py-1.5 text-xs font-semibold text-indigo-200 shadow-lg backdrop-blur transition hover:border-indigo-400 hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5 text-indigo-400" />
+                    Auto Layout
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rfInstanceRef.current?.fitView({ padding: 0.16, duration: 300 })}
+                    title="Fit all nodes into view"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-white"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5 text-slate-400" />
+                    Fit
+                  </button>
+                  {loopScopes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowLoopBoundaries((v) => !v)}
+                      title="Toggle Loop Boundary Frames"
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold shadow-lg backdrop-blur transition ${
+                        showLoopBoundaries
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                          : 'border-slate-700 bg-slate-900/95 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Repeat className="h-3.5 w-3.5" />
+                      Loop Box ({loopScopes.length})
+                    </button>
+                  )}
+                </Panel>
                 <Controls />
                 <MiniMap
                   nodeColor={(n) => {
@@ -1222,6 +1570,7 @@ export default function App() {
             <ExecutionDrawer
               execution={currentExecution}
               items={liveItems}
+              traceEvents={traceEvents}
               isRunning={isRunning}
               onStop={() => void handleStop()}
               onTestFirstRow={() => void requestRun('test_first_row')}

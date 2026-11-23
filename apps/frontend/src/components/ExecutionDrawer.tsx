@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
   Edit3,
   Eye,
+  ListChecks,
   Loader2,
   Play,
   RotateCcw,
@@ -13,13 +15,27 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ExecutionItemLog, ExecutionSummary } from '@api-ops/shared';
+import type { ExecutionItemLog, ExecutionSummary, NodeType } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from './SyntaxEditor';
+
+export interface LiveTraceEvent {
+  id: string;
+  time: string;
+  nodeId: string;
+  nodeLabel: string;
+  nodeType?: NodeType;
+  rowText?: string;
+  status: 'running' | 'success' | 'failed';
+  dataPreview?: string;
+  durationMs?: number;
+  error?: string | null;
+}
 
 interface ExecutionDrawerProps {
   execution: ExecutionSummary | null;
   items: ExecutionItemLog[];
+  traceEvents: LiveTraceEvent[];
   isRunning: boolean;
   onStop: () => void;
   onTestFirstRow: () => void;
@@ -31,6 +47,7 @@ interface ExecutionDrawerProps {
 export function ExecutionDrawer({
   execution,
   items,
+  traceEvents,
   isRunning,
   onStop,
   onTestFirstRow,
@@ -39,6 +56,7 @@ export function ExecutionDrawer({
   onItemEdited,
 }: ExecutionDrawerProps) {
   const [expanded, setExpanded] = useState(true);
+  const [drawerTab, setDrawerTab] = useState<'items' | 'trace'>('items');
   const [inspectItem, setInspectItem] = useState<ExecutionItemLog | null>(null);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
@@ -85,6 +103,37 @@ export function ExecutionDrawer({
             {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
             Execution Monitor
           </button>
+
+          <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerTab('items');
+                setExpanded(true);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                drawerTab === 'items'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <ListChecks className="h-3 w-3" /> Items ({items.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerTab('trace');
+                setExpanded(true);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                drawerTab === 'trace'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Activity className="h-3 w-3" /> Live Node Trace ({traceEvents.length})
+            </button>
+          </div>
 
           {execution && (
             <div className="flex items-center gap-2 text-xs">
@@ -191,10 +240,52 @@ export function ExecutionDrawer({
         </div>
       )}
 
-      {/* Item Log Table */}
+      {/* Item Log Table / Live Node Trace */}
       {expanded && (
         <div className="h-44 overflow-auto bg-slate-950/70">
-          {items.length === 0 ? (
+          {drawerTab === 'trace' ? (
+            traceEvents.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-xs text-slate-500">
+                ยังไม่มี Live Node Trace — กด Run เพื่อดูข้อมูลไหลผ่านแต่ละโหนดแบบ Real-time ที่นี่
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                {traceEvents.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex items-center gap-2.5 px-3 py-1.5 hover:bg-slate-900/70"
+                  >
+                    <span className="shrink-0 text-[10px] text-slate-500">{ev.time}</span>
+                    {ev.status === 'running' ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                    ) : ev.status === 'success' ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                    )}
+                    {ev.rowText && (
+                      <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
+                        {ev.rowText}
+                      </span>
+                    )}
+                    <span className="shrink-0 font-semibold text-indigo-300">{ev.nodeLabel}</span>
+                    <span className="truncate text-slate-300">
+                      {ev.error ? (
+                        <span className="text-rose-300">{ev.error}</span>
+                      ) : (
+                        ev.dataPreview || (ev.status === 'running' ? 'executing...' : 'done')
+                      )}
+                    </span>
+                    {ev.durationMs !== undefined && (
+                      <span className="ml-auto shrink-0 text-[10px] text-slate-500">
+                        {ev.durationMs}ms
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )
+          ) : items.length === 0 ? (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">
               กดปุ่ม <strong className="mx-1 text-amber-300">Test Row 1</strong> เพื่อลองยิงแถวแรก หรือกด{' '}
               <strong className="mx-1 text-indigo-300">Run Workflow</strong> เพื่อยิงทั้งหมดและดูผลแบบ Real-time ที่นี่
