@@ -1,0 +1,80 @@
+# AGENTS.md — API Ops Flow
+
+Instructions and architectural invariants for AI coding agents working in this repository.
+
+## Project Overview
+**API Ops Flow** is a Visual Production API Runner (n8n-inspired canvas + Postman-style API operations + Excel bulk runner) built for executing real operational API workflows against low-code platforms and enterprise APIs.
+
+Core capabilities:
+- **Visual Node Workflow (Full Control Graph):** 10 node types (`excel_input`, `manual_form`, `field_mapper`, `code`, `custom_node`, `loop`, `if_condition`, `merge`, `http_request`, `export_excel`).
+- **GET Schema Discovery + Drag & Drop Field Mapper:** Fetch sample JSON from a `GET` endpoint via backend proxy, pick nested data paths, exclude read-only fields, drag-and-drop map Excel columns to nested API fields with transforms & lookup tables, and save reusable Mapping Presets.
+- **Sandboxed Code & Reusable Custom Nodes:** Isolated JavaScript (Node.js) and Python 3 (`-I`) execution with dynamic form parameters (`paramsSchema`) and human-in-the-loop review (`pending_review` / `approved` / `rejected`).
+- **Built-in MCP Server (`/mcp`):** Streamable HTTP JSON-RPC 2.0 server allowing external AI agents to discover `DEV`/`UAT` schemas, author Custom Node & Workflow drafts, and self-test in sandbox.
+- **Portable Workflow JSON Import/Export:** Secret-safe `.workflow.json` bundles (`schemaVersion: "1.0"`) with optional Excel PII row stripping and bundled Custom Nodes.
+- **Permanent Full Audit Log & Safe Bulk Runner:** SSE live progress, `run_to_node`, `test_first_row`, inline edit + `retry_failed`, and `.xlsx`/`.csv` report exports.
+
+---
+
+## Monorepo Layout (npm workspaces)
+```text
+api-management/
+├── packages/
+│   └── shared/                 # @api-ops/shared — Zod schemas, types, expression resolver, schema extractor, field mapper, If evaluator
+├── apps/
+│   ├── backend/                # @api-ops/backend — Fastify 5 API, Drizzle + node:sqlite (WAL), Execution Engine, SSE, Code Runner, MCP Server, Mock API
+│   └── frontend/               # @api-ops/frontend — React 19, Vite 6, Tailwind v4, @xyflow/react (React Flow), CodeMirror 6
+├── docs/
+│   └── ARCHITECTURE.md         # Detailed system design, DB schema, execution flow, and MCP tool reference
+├── Dockerfile                  # Multi-stage node:24-slim build (includes python3 stdlib runtime)
+└── docker-compose.yml          # Runs api-ops-flow (:4000) + optional mock-lowcode-api (:4100)
+```
+
+---
+
+## Prerequisites & Commands
+- **Runtime:** Node.js **v24+** (required for built-in `node:sqlite` `DatabaseSync` — avoids C++ native addons like `better-sqlite3`).
+- **Install:** `npm install`
+- **Build all workspaces:** `npm run build` *(always rebuild `@api-ops/shared` after editing `packages/shared/src/`)*
+- **Typecheck all workspaces:** `npm run typecheck`
+- **Run all tests (Vitest):** `npm run test`
+- **Local dev (mock API + backend + frontend):** `npm run dev:all`
+- **Docker build & run:** `docker compose up -d --build` (app served at `http://localhost:4000`, mock API at `http://localhost:4100`)
+- **Docker stop (preserving SQLite volume `api_ops_data`):** `docker compose down`
+
+---
+
+## Engineering Conventions
+1. **Shared Logic First:** Put node schemas, graph contracts, template expression logic (`{{node.field}}`), field mapping transforms, and condition evaluators in `packages/shared` so Frontend live dry-run preview and Backend execution stay 100% identical.
+2. **Database (`node:sqlite` + Drizzle `sqlite-proxy`):**
+   - Schema lives in `apps/backend/src/db/schema.ts`.
+   - Table creation and idempotent `ALTER TABLE` upgrades live in `apps/backend/src/db/index.ts` so existing Docker SQLite volumes migrate safely on boot without manual migration steps.
+   - Because `node:sqlite` expects SQLite primitives, booleans are converted to `0`/`1` in `sanitizeParams()` and `stmt.setReturnArrays(true)` is used for Drizzle proxy rows.
+3. **Frontend Editors:** Always use `apps/frontend/src/components/SyntaxEditor.tsx` (CodeMirror 6 + One Dark, fully bundled offline) for JavaScript, Python, and JSON editing—never raw unstyled `<textarea>` for code/JSON.
+4. **Adding a New Built-in Node Type:** Update all 4 places together:
+   - `packages/shared/src/types.ts` (`NodeTypeSchema`, config Zod schema, `NodeConfigMap`, `createDefaultNodeConfig`)
+   - `apps/backend/src/engine/executor.ts` (top-level switch + loop body handler if applicable)
+   - `apps/frontend/src/components/WorkflowNodeCard.tsx` (`NODE_META` + `getNodeSummary`)
+   - `apps/frontend/src/components/NodeInspector.tsx` + `apps/frontend/src/App.tsx` (`NODE_TYPES_LIST`)
+
+---
+
+## Security & Production Guardrail Invariants (DO NOT RELAX)
+1. **Never Leak Secrets:**
+   - Encrypt connection headers at rest with AES-256-GCM (`apps/backend/src/security/crypto.ts`).
+   - Always mask sensitive header values via `maskHeadersForAudit()` before writing to `execution_item_logs` or returning from schema discovery.
+   - Workflow JSON exports (`GET /api/workflows/:id/export`) and MCP `list_connections` MUST export only header key names—never secret values.
+2. **Sandboxed Code Execution (`apps/backend/src/services/codeRunner.ts`):**
+   - Run JS (`node`) and Python (`python3 -I`) in child processes with **stripped environment variables** (never pass `APP_SECRET_KEY` or host secrets).
+   - Always enforce `timeoutMs` kill, `AbortSignal` cancellation, and max output buffer limit.
+3. **MCP & Human-in-the-Loop Guardrails (`apps/backend/src/routes/mcp.ts` & `executor.ts`):**
+   - `/mcp` MUST check `mcp_enabled` and validate the encrypted Bearer Token from `app_settings`.
+   - MCP tools MUST block `env === 'PROD'` and MUST NOT expose full production execution.
+   - Every Custom Node or Workflow created/updated via MCP MUST be forced to `reviewStatus = 'pending_review'`.
+   - `startWorkflowExecution()` MUST reject `env === 'PROD'` if the workflow or any referenced `custom_node` has `reviewStatus !== 'approved'`, and MUST require `confirmProd: true` when mutating HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`) target `PROD`.
+
+---
+
+## Verification Checklist Before Finishing Changes
+1. Run `npm run build && npm run typecheck && npm run test` and ensure 0 errors and all tests pass.
+2. When modifying backend routes, engine logic, or `Dockerfile`, rebuild and smoke-test inside Docker (`docker compose up -d --build`) against `/api/health`, `/mcp`, and `http://localhost:4000`.
+3. Never commit `data/`, `*.db*`, `.secret.key`, `.env`, `node_modules/`, or `dist/`.

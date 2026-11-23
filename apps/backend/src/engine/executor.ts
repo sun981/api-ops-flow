@@ -1,0 +1,1533 @@
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { eq } from 'drizzle-orm';
+import { nanoid } from 'nanoid';
+import {
+  applyFieldMappings,
+  CodeNodeConfigSchema,
+  CustomNodeInstanceConfigSchema,
+  evaluateIfCondition,
+  ExcelInputConfigSchema,
+  ExportExcelConfigSchema,
+  FieldMapperConfigSchema,
+  HttpRequestConfigSchema,
+  IfConditionConfigSchema,
+  LoopConfigSchema,
+  ManualFormConfigSchema,
+  MergeConfigSchema,
+  resolveExpressionValue,
+  resolveJsonTemplate,
+  resolveTemplatePreservingType,
+  resolveTemplateString,
+  type EnvType,
+  type ExecutionDetail,
+  type ExecutionItemLog,
+  type ExecutionMode,
+  type ExecutionNodeRun,
+  type ExecutionStreamEvent,
+  type ExecutionSummary,
+  type HttpRequestConfig,
+  type WorkflowGraph,
+  type WorkflowNode,
+} from '@api-ops/shared';
+import type { DbContext } from '../db/index.js';
+import {
+  executionItemLogs,
+  executionNodeRuns,
+  executions,
+  workflows,
+} from '../db/schema.js';
+import { buildFullUrl, resolveConnectionForExecution } from '../services/connectionService.js';
+import { runUserCode } from '../services/codeRunner.js';
+import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
+import { generateExportReport } from '../services/excelService.js';
+import { maskHeadersForAudit } from '../security/crypto.js';
+
+interface ActiveRunHandle {
+  emitter: EventEmitter;
+  abortController: AbortController;
+  events: ExecutionStreamEvent[];
+  finished: boolean;
+}
+
+class RunRegistry {
+  private runs = new Map<string, ActiveRunHandle>();
+
+  create(executionId: string): ActiveRunHandle {
+    const handle: ActiveRunHandle = {
+      emitter: new EventEmitter(),
+      abortController: new AbortController(),
+      events: [],
+      finished: false,
+    };
+    handle.emitter.setMaxListeners(50);
+    this.runs.set(executionId, handle);
+    return handle;
+  }
+
+  emit(executionId: string, event: ExecutionStreamEvent): void {
+    const handle = this.runs.get(executionId);
+    if (!handle) return;
+    handle.events.push(event);
+    handle.emitter.emit('event', event);
+    if (event.type === 'execution:finished') {
+      handle.finished = true;
+      setTimeout(() => {
+        this.runs.delete(executionId);
+      }, 5 * 60 * 1000);
+    }
+  }
+
+  get(executionId: string): ActiveRunHandle | undefined {
+    return this.runs.get(executionId);
+  }
+
+  stop(executionId: string): boolean {
+    const handle = this.runs.get(executionId);
+    if (!handle || handle.finished) return false;
+    handle.abortController.abort();
+    return true;
+  }
+}
+
+export const runRegistry = new RunRegistry();
+
+export interface StartExecutionParams {
+  workflowId: string;
+  env: EnvType;
+  mode: ExecutionMode;
+  targetNodeId?: string;
+  parentExecutionId?: string;
+  confirmProd?: boolean;
+  graphOverride?: WorkflowGraph;
+}
+
+interface ItemInputEntry {
+  itemIndex: number;
+  item: unknown;
+  originalRow: Record<string, unknown> | null;
+}
+
+function safeJsonStringify(val: unknown): string {
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function makePreview(val: unknown): unknown {
+  if (val === null || val === undefined) return val;
+  if (Array.isArray(val)) return val.slice(0, 5);
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    const preview: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (Array.isArray(v)) {
+        preview[k] = v.slice(0, 5);
+        preview[`_${k}Total`] = v.length;
+      } else {
+        preview[k] = v;
+      }
+    }
+    return preview;
+  }
+  return val;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      if (signal.aborted) {
+        clearTimeout(timer);
+        resolve();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+  });
+}
+
+function getUpstreamAncestors(graph: WorkflowGraph, targetNodeId: string): Set<string> {
+  const included = new Set<string>([targetNodeId]);
+  const queue = [targetNodeId];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const edge of graph.edges) {
+      if (edge.target === curr && !included.has(edge.source)) {
+        included.add(edge.source);
+        queue.push(edge.source);
+      }
+    }
+  }
+  return included;
+}
+
+function findLoopBodyNodes(graph: WorkflowGraph, loopNodeId: string): Set<string> {
+  const bodyNodes = new Set<string>();
+  const queue: string[] = [];
+
+  for (const edge of graph.edges) {
+    if (edge.source === loopNodeId && edge.sourceHandle !== 'done') {
+      if (!bodyNodes.has(edge.target) && edge.target !== loopNodeId) {
+        bodyNodes.add(edge.target);
+        queue.push(edge.target);
+      }
+    }
+  }
+
+  // Done branch nodes should not be pulled into loop body
+  const doneNodes = new Set<string>();
+  const doneQueue: string[] = [];
+  for (const edge of graph.edges) {
+    if (edge.source === loopNodeId && edge.sourceHandle === 'done') {
+      doneNodes.add(edge.target);
+      doneQueue.push(edge.target);
+    }
+  }
+  while (doneQueue.length > 0) {
+    const cur = doneQueue.shift()!;
+    for (const edge of graph.edges) {
+      if (edge.source === cur && !doneNodes.has(edge.target)) {
+        doneNodes.add(edge.target);
+        doneQueue.push(edge.target);
+      }
+    }
+  }
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const edge of graph.edges) {
+      if (
+        edge.source === cur &&
+        edge.target !== loopNodeId &&
+        !doneNodes.has(edge.target) &&
+        !bodyNodes.has(edge.target)
+      ) {
+        bodyNodes.add(edge.target);
+        queue.push(edge.target);
+      }
+    }
+  }
+
+  return bodyNodes;
+}
+
+function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']): WorkflowNode[] {
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+
+  for (const n of nodes) {
+    inDegree.set(n.id, 0);
+    adj.set(n.id, []);
+  }
+
+  for (const e of edges) {
+    if (nodeMap.has(e.source) && nodeMap.has(e.target) && e.source !== e.target) {
+      adj.get(e.source)!.push(e.target);
+      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
+    }
+  }
+
+  const queue: string[] = [];
+  for (const [id, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(id);
+  }
+
+  const ordered: WorkflowNode[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    const node = nodeMap.get(id);
+    if (node) ordered.push(node);
+    for (const next of adj.get(id) ?? []) {
+      const nextDeg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, nextDeg);
+      if (nextDeg === 0) queue.push(next);
+    }
+  }
+
+  // Fallback for any disconnected/cyclic remnants
+  for (const n of nodes) {
+    if (!ordered.some((o) => o.id === n.id)) ordered.push(n);
+  }
+  return ordered;
+}
+
+export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targetNodeId?: string) {
+  let activeIds = new Set(graph.nodes.map((n) => n.id));
+  if (mode === 'run_to_node' && targetNodeId) {
+    activeIds = getUpstreamAncestors(graph, targetNodeId);
+  }
+  const mutatingNodes = graph.nodes.filter((n) => {
+    if (!activeIds.has(n.id) || n.type !== 'http_request') return false;
+    const cfg = HttpRequestConfigSchema.parse(n.data.config);
+    return ['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method);
+  });
+
+  const excelNode = graph.nodes.find((n) => activeIds.has(n.id) && n.type === 'excel_input');
+  let estimatedRows = 1;
+  if (excelNode) {
+    const cfg = ExcelInputConfigSchema.parse(excelNode.data.config);
+    estimatedRows = mode === 'test_first_row' ? Math.min(1, cfg.rows.length) : cfg.rows.length;
+  }
+
+  return {
+    hasMutatingRequests: mutatingNodes.length > 0,
+    mutatingActions: mutatingNodes.map((n) => {
+      const cfg = HttpRequestConfigSchema.parse(n.data.config);
+      return { nodeId: n.id, label: n.data.label, method: cfg.method, path: cfg.path };
+    }),
+    estimatedRows,
+  };
+}
+
+export async function startWorkflowExecution(
+  ctx: DbContext,
+  params: StartExecutionParams
+): Promise<ExecutionSummary> {
+  const wfRow = await ctx.db
+    .select()
+    .from(workflows)
+    .where(eq(workflows.id, params.workflowId))
+    .get();
+
+  if (!wfRow) {
+    throw new Error(`Workflow "${params.workflowId}" not found`);
+  }
+
+  const graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
+
+  // Guardrail: Unapproved AI Draft workflows or unapproved Custom Nodes cannot run on PROD!
+  if (params.env === 'PROD') {
+    if (wfRow.reviewStatus !== 'approved') {
+      throw new Error(
+        `Workflow "${wfRow.name}" is currently "${wfRow.reviewStatus}" and cannot run on PROD until approved by a human.`
+      );
+    }
+    for (const n of graph.nodes) {
+      if (n.type === 'custom_node') {
+        const cfg = CustomNodeInstanceConfigSchema.parse(n.data.config);
+        if (cfg.customNodeId) {
+          const def = await getCustomNodeById(ctx, cfg.customNodeId);
+          if (!def) {
+            throw new Error(`Custom node "${cfg.customNodeId}" not found.`);
+          }
+          if (def.reviewStatus !== 'approved') {
+            throw new Error(
+              `Custom node "${def.name}" is "${def.reviewStatus}" and cannot run on PROD until approved by a human.`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Enforce PROD confirmation on backend as well
+  if (params.env === 'PROD' && !params.confirmProd) {
+    const risk = inspectProdRisk(graph, params.mode, params.targetNodeId);
+    if (risk.hasMutatingRequests) {
+      const err = new Error('Production execution requires explicit confirmation') as Error & {
+        statusCode?: number;
+        prodRisk?: unknown;
+      };
+      err.statusCode = 409;
+      err.prodRisk = risk;
+      throw err;
+    }
+  }
+
+  const executionId = `exec_${nanoid(12)}`;
+  const startedAt = new Date().toISOString();
+
+  const summary: ExecutionSummary = {
+    id: executionId,
+    workflowId: wfRow.id,
+    workflowName: wfRow.name,
+    env: params.env,
+    mode: params.mode,
+    targetNodeId: params.targetNodeId ?? null,
+    parentExecutionId: params.parentExecutionId ?? null,
+    status: 'running',
+    totalItems: 0,
+    successCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+    exportFileName: null,
+    error: null,
+    startedAt,
+    finishedAt: null,
+  };
+
+  await ctx.db
+    .insert(executions)
+    .values({
+      id: summary.id,
+      workflowId: summary.workflowId,
+      workflowName: summary.workflowName,
+      env: summary.env,
+      mode: summary.mode,
+      targetNodeId: summary.targetNodeId,
+      parentExecutionId: summary.parentExecutionId,
+      status: summary.status,
+      totalItems: 0,
+      successCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      exportFileName: null,
+      error: null,
+      startedAt,
+      finishedAt: null,
+    })
+    .run();
+
+  const handle = runRegistry.create(executionId);
+  runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
+
+  // Fire async execution loop in background while immediately returning executionId for SSE subscription
+  void executeGraphAsync(ctx, graph, summary, handle.abortController.signal);
+
+  return summary;
+}
+
+async function executeHttpRequestNode(
+  ctx: DbContext,
+  node: WorkflowNode,
+  env: EnvType,
+  runtimeContext: Record<string, unknown>,
+  signal: AbortSignal
+): Promise<{
+  ok: boolean;
+  status: number | null;
+  body: unknown;
+  headers: Record<string, string>;
+  durationMs: number;
+  method: string;
+  url: string;
+  maskedHeaders: Record<string, string>;
+  requestBody: unknown;
+  errorMessage: string | null;
+}> {
+  const cfg: HttpRequestConfig = HttpRequestConfigSchema.parse(node.data.config);
+  const resolvedConn = await resolveConnectionForExecution(ctx, cfg.connectionId, env);
+
+  const resolvedPath = resolveTemplateString(cfg.path, runtimeContext);
+  let url = buildFullUrl(resolvedConn.baseUrl, resolvedPath);
+
+  const queryEntries = cfg.queryParams.filter((q) => q.enabled && q.key.trim());
+  if (queryEntries.length > 0) {
+    const urlObj = new URL(url);
+    for (const q of queryEntries) {
+      urlObj.searchParams.set(q.key.trim(), resolveTemplateString(q.value, runtimeContext));
+    }
+    url = urlObj.toString();
+  }
+
+  const finalHeaders: Record<string, string> = {
+    Accept: 'application/json',
+    ...resolvedConn.headers,
+  };
+  for (const h of cfg.headers) {
+    if (!h.enabled || !h.key.trim()) continue;
+    finalHeaders[h.key.trim()] = resolveTemplateString(h.value, runtimeContext);
+  }
+
+  let requestBody: unknown = undefined;
+  if (cfg.method !== 'GET' && cfg.bodyMode !== 'none') {
+    if (cfg.bodyMode === 'mapped') {
+      const expr = cfg.bodyExpression?.trim() || '{{loop.item}}';
+      requestBody = resolveExpressionValue(expr, runtimeContext);
+      if (requestBody === undefined) {
+        const loopObj = runtimeContext.loop as { item?: unknown } | undefined;
+        requestBody = loopObj?.item;
+      }
+    } else if (cfg.bodyMode === 'json') {
+      requestBody = resolveJsonTemplate(cfg.rawBody, runtimeContext);
+    }
+
+    if (requestBody !== undefined && !Object.keys(finalHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+      finalHeaders['Content-Type'] = 'application/json';
+    }
+  }
+
+  const maskedHeaders = maskHeadersForAudit(finalHeaders, resolvedConn.secretHeaderKeys);
+  const maxAttempts = 1 + (cfg.retries ?? 0);
+
+  let lastResult = {
+    ok: false,
+    status: null as number | null,
+    body: null as unknown,
+    headers: {} as Record<string, string>,
+    durationMs: 0,
+    method: cfg.method,
+    url,
+    maskedHeaders,
+    requestBody,
+    errorMessage: null as string | null,
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal.aborted) {
+      lastResult.errorMessage = 'Execution stopped by user';
+      return lastResult;
+    }
+
+    const started = Date.now();
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), cfg.timeoutMs);
+    const onParentAbort = () => timeoutController.abort();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const res = await fetch(url, {
+        method: cfg.method,
+        headers: finalHeaders,
+        body: requestBody !== undefined ? JSON.stringify(requestBody) : undefined,
+        signal: timeoutController.signal,
+      });
+
+      const durationMs = Date.now() - started;
+      const rawText = await res.text();
+      let parsedBody: unknown = rawText;
+      try {
+        parsedBody = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        // leave as raw string
+      }
+
+      const responseHeaders: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        responseHeaders[k] = v;
+      });
+
+      const errorMessage = res.ok
+        ? null
+        : typeof parsedBody === 'object' && parsedBody !== null && 'message' in parsedBody
+          ? String((parsedBody as { message: unknown }).message)
+          : `HTTP ${res.status} ${res.statusText}`;
+
+      lastResult = {
+        ok: res.ok,
+        status: res.status,
+        body: parsedBody,
+        headers: responseHeaders,
+        durationMs,
+        method: cfg.method,
+        url,
+        maskedHeaders,
+        requestBody,
+        errorMessage,
+      };
+
+      if (res.ok) return lastResult;
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      const msg = signal.aborted
+        ? 'Execution stopped by user'
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      lastResult = {
+        ...lastResult,
+        ok: false,
+        status: null,
+        durationMs,
+        errorMessage: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onParentAbort);
+    }
+
+    if (attempt < maxAttempts - 1 && !signal.aborted) {
+      await sleep(cfg.retryDelayMs ?? 1000, signal);
+    }
+  }
+
+  return lastResult;
+}
+
+async function executeGraphAsync(
+  ctx: DbContext,
+  graph: WorkflowGraph,
+  summary: ExecutionSummary,
+  signal: AbortSignal
+): Promise<void> {
+  const executionId = summary.id;
+  const nodeOutputs: Record<string, unknown> = {};
+  const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
+  const allItemLogs: ExecutionItemLog[] = [];
+
+  try {
+    // Partition loop body nodes vs top-level nodes
+    const loopBodyMap = new Map<string, Set<string>>();
+    const allLoopBodyNodeIds = new Set<string>();
+    for (const node of graph.nodes) {
+      if (node.type === 'loop') {
+        const bodyIds = findLoopBodyNodes(graph, node.id);
+        loopBodyMap.set(node.id, bodyIds);
+        bodyIds.forEach((id) => allLoopBodyNodeIds.add(id));
+      }
+    }
+
+    // If run_to_node, compute allowed node set
+    const allowedNodeIds =
+      summary.mode === 'run_to_node' && summary.targetNodeId
+        ? getUpstreamAncestors(graph, summary.targetNodeId)
+        : new Set(graph.nodes.map((n) => n.id));
+
+    const topLevelNodes = graph.nodes.filter(
+      (n) => !allLoopBodyNodeIds.has(n.id) && allowedNodeIds.has(n.id)
+    );
+    const topLevelEdges = graph.edges.filter(
+      (e) =>
+        !allLoopBodyNodeIds.has(e.source) &&
+        !allLoopBodyNodeIds.has(e.target) &&
+        allowedNodeIds.has(e.source) &&
+        allowedNodeIds.has(e.target)
+    );
+
+    const orderedTopNodes = topologicalOrder(topLevelNodes, topLevelEdges);
+
+    // Track disabled branches from top-level If nodes
+    const skippedNodeIds = new Set<string>();
+
+    for (const node of orderedTopNodes) {
+      if (signal.aborted) {
+        summary.status = 'stopped';
+        break;
+      }
+      if (skippedNodeIds.has(node.id)) continue;
+
+      const nodeRunId = `nr_${nanoid(10)}`;
+      const nodeStartedAt = new Date().toISOString();
+
+      await ctx.db
+        .insert(executionNodeRuns)
+        .values({
+          id: nodeRunId,
+          executionId,
+          nodeId: node.id,
+          nodeType: node.type,
+          nodeLabel: node.data.label,
+          status: 'running',
+          itemCount: 0,
+          startedAt: nodeStartedAt,
+        })
+        .run();
+
+      runRegistry.emit(executionId, {
+        type: 'node:started',
+        nodeId: node.id,
+        nodeType: node.type,
+        nodeLabel: node.data.label,
+      });
+
+      try {
+        let output: unknown = null;
+        let itemCount = 0;
+
+        const incomingEdges = graph.edges.filter((e) => e.target === node.id);
+        const primarySourceId = incomingEdges[0]?.source;
+        const primarySourceOutput = primarySourceId ? nodeOutputs[primarySourceId] : undefined;
+
+        switch (node.type) {
+          case 'excel_input': {
+            const cfg = ExcelInputConfigSchema.parse(node.data.config);
+            output = {
+              fileName: cfg.fileName ?? 'manual-table',
+              sheetName: cfg.sheetName ?? '',
+              columns: cfg.columns,
+              rows: cfg.rows,
+              items: cfg.rows,
+            };
+            nodeOriginalRows[node.id] = cfg.rows;
+            itemCount = cfg.rows.length;
+            break;
+          }
+
+          case 'manual_form': {
+            const cfg = ManualFormConfigSchema.parse(node.data.config);
+            let record: Record<string, unknown> = {};
+            if (cfg.mode === 'json') {
+              record = JSON.parse(cfg.rawJson || '{}') as Record<string, unknown>;
+            } else {
+              for (const f of cfg.fields) {
+                if (!f.name.trim()) continue;
+                if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
+                else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
+                else record[f.name] = f.value;
+              }
+            }
+            output = {
+              item: record,
+              items: [record],
+              rows: [record],
+            };
+            nodeOriginalRows[node.id] = [record];
+            itemCount = 1;
+            break;
+          }
+
+          case 'field_mapper': {
+            const cfg = FieldMapperConfigSchema.parse(node.data.config);
+            const srcObj = (primarySourceOutput ?? {}) as {
+              rows?: Record<string, unknown>[];
+              items?: Record<string, unknown>[];
+            };
+            const rows: Record<string, unknown>[] = Array.isArray(srcObj.rows)
+              ? srcObj.rows
+              : Array.isArray(srcObj.items)
+                ? srcObj.items
+                : [];
+            const mapped = applyFieldMappings(rows, cfg);
+            output = {
+              items: mapped.items,
+              rows: mapped.items,
+              originalRows: rows,
+              validationErrors: mapped.validationErrors,
+            };
+            nodeOriginalRows[node.id] = rows;
+            itemCount = mapped.items.length;
+            break;
+          }
+
+          case 'code': {
+            const cfg = CodeNodeConfigSchema.parse(node.data.config);
+            const srcObj = (primarySourceOutput ?? {}) as {
+              rows?: unknown[];
+              items?: unknown[];
+              originalRows?: Record<string, unknown>[];
+            };
+            const inputItems = Array.isArray(srcObj.items)
+              ? srcObj.items
+              : Array.isArray(srcObj.rows)
+                ? srcObj.rows
+                : [];
+            const origRows =
+              srcObj.originalRows ??
+              (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
+
+            const codeRes = await runUserCode({
+              language: cfg.language,
+              mode: cfg.mode,
+              code: cfg.code,
+              timeoutMs: cfg.timeoutMs,
+              items: inputItems,
+              originalRows: origRows,
+              nodes: nodeOutputs,
+              context: nodeOutputs,
+              signal,
+            });
+
+            if (Array.isArray(codeRes.result)) {
+              const arr = codeRes.result;
+              output = {
+                items: arr,
+                rows: arr,
+                originalRows: origRows.length === arr.length ? origRows : undefined,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                language: codeRes.language,
+              };
+              if (origRows.length === arr.length) {
+                nodeOriginalRows[node.id] = origRows;
+              }
+              itemCount = arr.length;
+            } else if (
+              codeRes.result !== null &&
+              typeof codeRes.result === 'object' &&
+              'items' in codeRes.result &&
+              Array.isArray((codeRes.result as { items: unknown[] }).items)
+            ) {
+              const obj = codeRes.result as Record<string, unknown> & { items: unknown[] };
+              output = {
+                ...obj,
+                rows: obj.items,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                language: codeRes.language,
+              };
+              itemCount = obj.items.length;
+            } else {
+              const singleList =
+                codeRes.result !== undefined && codeRes.result !== null ? [codeRes.result] : [];
+              output = {
+                result: codeRes.result,
+                item: codeRes.result,
+                items: singleList,
+                rows: singleList,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                language: codeRes.language,
+              };
+              itemCount = singleList.length;
+            }
+            break;
+          }
+
+          case 'custom_node': {
+            const instCfg = CustomNodeInstanceConfigSchema.parse(node.data.config);
+            if (!instCfg.customNodeId) {
+              throw new Error('Custom node is not bound to a Custom Node definition');
+            }
+            const def = await getCustomNodeById(ctx, instCfg.customNodeId);
+            if (!def) {
+              throw new Error(`Custom node definition "${instCfg.customNodeId}" not found`);
+            }
+            const srcObj = (primarySourceOutput ?? {}) as {
+              rows?: unknown[];
+              items?: unknown[];
+              originalRows?: Record<string, unknown>[];
+            };
+            const inputItems = Array.isArray(srcObj.items)
+              ? srcObj.items
+              : Array.isArray(srcObj.rows)
+                ? srcObj.rows
+                : [];
+            const origRows =
+              srcObj.originalRows ??
+              (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
+            const resolvedParams = resolveCustomNodeParams(
+              def.paramsSchema,
+              instCfg.params ?? {},
+              nodeOutputs
+            );
+
+            const codeRes = await runUserCode({
+              language: def.language,
+              mode: def.mode,
+              code: def.code,
+              timeoutMs: def.timeoutMs,
+              items: inputItems,
+              originalRows: origRows,
+              params: resolvedParams,
+              nodes: nodeOutputs,
+              context: nodeOutputs,
+              signal,
+            });
+
+            if (Array.isArray(codeRes.result)) {
+              const arr = codeRes.result;
+              output = {
+                items: arr,
+                rows: arr,
+                originalRows: origRows.length === arr.length ? origRows : undefined,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                customNodeName: def.name,
+              };
+              if (origRows.length === arr.length) {
+                nodeOriginalRows[node.id] = origRows;
+              }
+              itemCount = arr.length;
+            } else if (
+              codeRes.result !== null &&
+              typeof codeRes.result === 'object' &&
+              'items' in codeRes.result &&
+              Array.isArray((codeRes.result as { items: unknown[] }).items)
+            ) {
+              const obj = codeRes.result as Record<string, unknown> & { items: unknown[] };
+              output = {
+                ...obj,
+                rows: obj.items,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                customNodeName: def.name,
+              };
+              itemCount = obj.items.length;
+            } else {
+              const singleList =
+                codeRes.result !== undefined && codeRes.result !== null ? [codeRes.result] : [];
+              output = {
+                result: codeRes.result,
+                item: codeRes.result,
+                items: singleList,
+                rows: singleList,
+                logs: codeRes.logs,
+                durationMs: codeRes.durationMs,
+                customNodeName: def.name,
+              };
+              itemCount = singleList.length;
+            }
+            break;
+          }
+
+          case 'if_condition': {
+            const cfg = IfConditionConfigSchema.parse(node.data.config);
+            const passed = evaluateIfCondition(cfg, nodeOutputs);
+            output = { passed, branch: passed ? 'true' : 'false' };
+            itemCount = 1;
+            const disabledHandle = passed ? 'false' : 'true';
+            for (const e of graph.edges) {
+              if (e.source === node.id && e.sourceHandle === disabledHandle) {
+                skippedNodeIds.add(e.target);
+              }
+            }
+            break;
+          }
+
+          case 'merge': {
+            const cfg = MergeConfigSchema.parse(node.data.config);
+            const collected: unknown[] = [];
+            for (const e of incomingEdges) {
+              const srcVal = nodeOutputs[e.source];
+              if (srcVal && typeof srcVal === 'object' && 'items' in srcVal && Array.isArray((srcVal as { items: unknown[] }).items)) {
+                collected.push(...(srcVal as { items: unknown[] }).items);
+              } else if (srcVal !== undefined) {
+                collected.push(srcVal);
+              }
+            }
+            output = { items: collected, count: collected.length, mode: cfg.mode };
+            itemCount = collected.length;
+            break;
+          }
+
+          case 'http_request': {
+            const singleContext: Record<string, unknown> = { ...nodeOutputs };
+            // If upstream provided single item (e.g., Manual Form → HTTP directly)
+            if (primarySourceOutput && typeof primarySourceOutput === 'object') {
+              const src = primarySourceOutput as { item?: unknown; items?: unknown[] };
+              const singleItem = src.item ?? (Array.isArray(src.items) ? src.items[0] : undefined);
+              if (singleItem !== undefined) {
+                singleContext.loop = { item: singleItem, index: 0, total: 1, originalRow: singleItem };
+              }
+            }
+
+            const res = await executeHttpRequestNode(ctx, node, summary.env, singleContext, signal);
+            output = {
+              ok: res.ok,
+              status: res.status,
+              body: res.body,
+              headers: res.headers,
+              durationMs: res.durationMs,
+              url: res.url,
+              method: res.method,
+              error: res.errorMessage,
+            };
+            itemCount = 1;
+
+            // Log standalone HTTP request to permanent audit log too!
+            const itemLog: ExecutionItemLog = {
+              id: `item_${nanoid(12)}`,
+              executionId,
+              loopNodeId: node.id,
+              itemIndex: 0,
+              status: res.ok ? 'success' : 'failed',
+              originalRow:
+                (singleContext.loop as { originalRow?: Record<string, unknown> } | undefined)
+                  ?.originalRow ?? null,
+              mappedPayload: res.requestBody ?? null,
+              httpMethod: res.method,
+              requestUrl: res.url,
+              maskedHeaders: res.maskedHeaders,
+              requestBody: res.requestBody ?? null,
+              httpStatus: res.status,
+              responseBody: res.body ?? null,
+              errorMessage: res.errorMessage,
+              durationMs: res.durationMs,
+              createdAt: new Date().toISOString(),
+            };
+            await insertItemLog(ctx, itemLog);
+            allItemLogs.push(itemLog);
+            summary.totalItems += 1;
+            if (res.ok) summary.successCount += 1;
+            else summary.failedCount += 1;
+            runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+            break;
+          }
+
+          case 'loop': {
+            const cfg = LoopConfigSchema.parse(node.data.config);
+            let entries: ItemInputEntry[] = [];
+
+            if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
+              const prevFailed = await ctx.db
+                .select()
+                .from(executionItemLogs)
+                .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
+                .all();
+              const failedOnly = prevFailed
+                .filter((r) => r.status === 'failed')
+                .sort((a, b) => a.itemIndex - b.itemIndex);
+
+              entries = failedOnly.map((row) => ({
+                itemIndex: row.itemIndex,
+                item: row.mappedPayloadJson ? JSON.parse(row.mappedPayloadJson) : {},
+                originalRow: row.originalRowJson ? JSON.parse(row.originalRowJson) : null,
+              }));
+            } else {
+              let rawItems: unknown[] = [];
+              let originalRows: Record<string, unknown>[] = [];
+
+              if (cfg.sourceExpression.trim()) {
+                const resolved = resolveExpressionValue(cfg.sourceExpression, nodeOutputs);
+                if (Array.isArray(resolved)) rawItems = resolved;
+              } else if (primarySourceOutput && typeof primarySourceOutput === 'object') {
+                const src = primarySourceOutput as {
+                  items?: unknown[];
+                  rows?: unknown[];
+                  originalRows?: Record<string, unknown>[];
+                };
+                rawItems = Array.isArray(src.items)
+                  ? src.items
+                  : Array.isArray(src.rows)
+                    ? src.rows
+                    : [];
+                originalRows =
+                  src.originalRows ??
+                  (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
+              }
+
+              entries = rawItems.map((item, idx) => ({
+                itemIndex: idx,
+                item,
+                originalRow:
+                  originalRows[idx] ??
+                  (typeof item === 'object' && item !== null
+                    ? (item as Record<string, unknown>)
+                    : null),
+              }));
+            }
+
+            if (summary.mode === 'test_first_row') {
+              entries = entries.slice(0, 1);
+            }
+
+            summary.totalItems += entries.length;
+            await ctx.db
+              .update(executions)
+              .set({ totalItems: summary.totalItems })
+              .where(eq(executions.id, executionId))
+              .run();
+
+            const bodyNodeIds = loopBodyMap.get(node.id) ?? new Set<string>();
+            const bodyNodes = graph.nodes.filter((n) => bodyNodeIds.has(n.id));
+            const bodyEdges = graph.edges.filter(
+              (e) => bodyNodeIds.has(e.source) && bodyNodeIds.has(e.target)
+            );
+            const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
+
+            const collectedResults: unknown[] = [];
+            let completed = 0;
+            let consecutiveErrors = 0;
+            let autoStoppedReason: string | null = null;
+
+            const processOneItem = async (entry: ItemInputEntry) => {
+              if (signal.aborted || autoStoppedReason) return;
+
+              const iterContext: Record<string, unknown> = {
+                ...nodeOutputs,
+                loop: {
+                  item: entry.item,
+                  index: entry.itemIndex,
+                  rowNumber: entry.itemIndex + 1,
+                  total: entries.length,
+                  originalRow: entry.originalRow,
+                },
+                [node.id]: {
+                  item: entry.item,
+                  index: entry.itemIndex,
+                  originalRow: entry.originalRow,
+                },
+              };
+
+              const iterSkipped = new Set<string>();
+              let lastHttp: Awaited<ReturnType<typeof executeHttpRequestNode>> | null = null;
+              let itemFailed = false;
+              let itemError: string | null = null;
+              const iterStarted = Date.now();
+              let mergedExtra: Record<string, unknown> = {};
+
+              for (const bNode of orderedBodyNodes) {
+                if (signal.aborted) break;
+                if (iterSkipped.has(bNode.id)) continue;
+
+                // If run_to_node targets a node inside loop, stop after it
+                if (bNode.type === 'http_request') {
+                  const res = await executeHttpRequestNode(ctx, bNode, summary.env, iterContext, signal);
+                  iterContext[bNode.id] = {
+                    ok: res.ok,
+                    status: res.status,
+                    body: res.body,
+                    headers: res.headers,
+                    durationMs: res.durationMs,
+                    error: res.errorMessage,
+                  };
+                  lastHttp = res;
+                  if (!res.ok) {
+                    itemFailed = true;
+                    itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
+                  }
+                } else if (bNode.type === 'if_condition') {
+                  const ifCfg = IfConditionConfigSchema.parse(bNode.data.config);
+                  const passed = evaluateIfCondition(ifCfg, iterContext);
+                  iterContext[bNode.id] = { passed, branch: passed ? 'true' : 'false' };
+                  const disabledHandle = passed ? 'false' : 'true';
+                  // Only skip targets exclusively reachable via the disabled handle
+                  for (const e of bodyEdges) {
+                    if (e.source === bNode.id && e.sourceHandle === disabledHandle) {
+                      const otherActiveIncoming = bodyEdges.some(
+                        (other) =>
+                          other.target === e.target &&
+                          !(other.source === bNode.id && other.sourceHandle === disabledHandle) &&
+                          !iterSkipped.has(other.source)
+                      );
+                      if (!otherActiveIncoming) {
+                        iterSkipped.add(e.target);
+                      }
+                    }
+                  }
+                } else if (bNode.type === 'field_mapper') {
+                  const fmCfg = FieldMapperConfigSchema.parse(bNode.data.config);
+                  const rowObj =
+                    typeof entry.item === 'object' && entry.item !== null
+                      ? (entry.item as Record<string, unknown>)
+                      : {};
+                  const mapped = applyFieldMappings([rowObj], fmCfg);
+                  iterContext[bNode.id] = { item: mapped.items[0], items: mapped.items };
+                } else if (bNode.type === 'code') {
+                  const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
+                  try {
+                    const loopObj = iterContext.loop as { item: unknown; index: number; originalRow: Record<string, unknown> | null };
+                    const codeRes = await runUserCode({
+                      language: codeCfg.language,
+                      mode: 'per_item',
+                      singleItemMode: true,
+                      code: codeCfg.code,
+                      timeoutMs: codeCfg.timeoutMs,
+                      item: loopObj.item,
+                      index: entry.itemIndex,
+                      originalRow: entry.originalRow,
+                      nodes: iterContext,
+                      context: iterContext,
+                      signal,
+                    });
+                    const resObj =
+                      codeRes.result !== null && typeof codeRes.result === 'object' && !Array.isArray(codeRes.result)
+                        ? (codeRes.result as Record<string, unknown>)
+                        : {};
+                    iterContext[bNode.id] = {
+                      ...resObj,
+                      item: codeRes.result,
+                      result: codeRes.result,
+                      logs: codeRes.logs,
+                    };
+                    // If Code node runs before HTTP Request in the Loop, pass its transformed item forward
+                    if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
+                      loopObj.item = codeRes.result;
+                      entry.item = codeRes.result;
+                    }
+                  } catch (codeErr) {
+                    itemFailed = true;
+                    itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+                    break;
+                  }
+                } else if (bNode.type === 'custom_node') {
+                  const instCfg = CustomNodeInstanceConfigSchema.parse(bNode.data.config);
+                  try {
+                    const def = await getCustomNodeById(ctx, instCfg.customNodeId);
+                    if (!def) {
+                      throw new Error(`Custom node "${instCfg.customNodeId}" not found`);
+                    }
+                    const loopObj = iterContext.loop as {
+                      item: unknown;
+                      index: number;
+                      originalRow: Record<string, unknown> | null;
+                    };
+                    const resolvedParams = resolveCustomNodeParams(
+                      def.paramsSchema,
+                      instCfg.params ?? {},
+                      iterContext
+                    );
+                    const codeRes = await runUserCode({
+                      language: def.language,
+                      mode: 'per_item',
+                      singleItemMode: true,
+                      code: def.code,
+                      timeoutMs: def.timeoutMs,
+                      item: loopObj.item,
+                      index: entry.itemIndex,
+                      originalRow: entry.originalRow,
+                      params: resolvedParams,
+                      nodes: iterContext,
+                      context: iterContext,
+                      signal,
+                    });
+                    const resObj =
+                      codeRes.result !== null &&
+                      typeof codeRes.result === 'object' &&
+                      !Array.isArray(codeRes.result)
+                        ? (codeRes.result as Record<string, unknown>)
+                        : {};
+                    iterContext[bNode.id] = {
+                      ...resObj,
+                      item: codeRes.result,
+                      result: codeRes.result,
+                      logs: codeRes.logs,
+                    };
+                    if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
+                      loopObj.item = codeRes.result;
+                      entry.item = codeRes.result;
+                    }
+                  } catch (codeErr) {
+                    itemFailed = true;
+                    itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+                    break;
+                  }
+                } else if (bNode.type === 'merge') {
+                  const mCfg = MergeConfigSchema.parse(bNode.data.config);
+                  const extra: Record<string, unknown> = {};
+                  for (const ef of mCfg.extraFields) {
+                    if (ef.key.trim()) {
+                      extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, iterContext);
+                    }
+                  }
+                  mergedExtra = extra;
+                  iterContext[bNode.id] = {
+                    ...(mCfg.includeOriginalRow && entry.originalRow ? entry.originalRow : {}),
+                    ...extra,
+                    status: itemFailed ? 'failed' : 'success',
+                    httpStatus: lastHttp?.status ?? null,
+                  };
+                }
+              }
+
+              const durationMs = lastHttp?.durationMs ?? Date.now() - iterStarted;
+              const itemLog: ExecutionItemLog = {
+                id: `item_${nanoid(12)}`,
+                executionId,
+                loopNodeId: node.id,
+                itemIndex: entry.itemIndex,
+                status: itemFailed ? 'failed' : 'success',
+                originalRow: entry.originalRow,
+                mappedPayload: entry.item,
+                httpMethod: lastHttp?.method ?? null,
+                requestUrl: lastHttp?.url ?? null,
+                maskedHeaders: lastHttp?.maskedHeaders ?? null,
+                requestBody: lastHttp?.requestBody ?? entry.item,
+                httpStatus: lastHttp?.status ?? null,
+                responseBody: lastHttp?.body ?? null,
+                errorMessage: itemError,
+                durationMs,
+                createdAt: new Date().toISOString(),
+              };
+
+              await insertItemLog(ctx, itemLog);
+              allItemLogs.push(itemLog);
+              collectedResults.push({
+                ...itemLog,
+                extra: mergedExtra,
+              });
+
+              completed += 1;
+              if (itemFailed) {
+                summary.failedCount += 1;
+                consecutiveErrors += 1;
+                if (
+                  cfg.stopOnConsecutiveErrors > 0 &&
+                  consecutiveErrors >= cfg.stopOnConsecutiveErrors
+                ) {
+                  autoStoppedReason = `Auto-stopped after ${consecutiveErrors} consecutive errors`;
+                }
+              } else {
+                summary.successCount += 1;
+                consecutiveErrors = 0;
+              }
+
+              runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+              runRegistry.emit(executionId, {
+                type: 'loop:progress',
+                loopNodeId: node.id,
+                completed,
+                total: entries.length,
+                successCount: summary.successCount,
+                failedCount: summary.failedCount,
+              });
+            };
+
+            const concurrency = Math.max(1, Math.min(20, cfg.concurrency ?? 1));
+            if (concurrency === 1) {
+              for (let i = 0; i < entries.length; i++) {
+                if (signal.aborted || autoStoppedReason) break;
+                await processOneItem(entries[i]);
+                if (i < entries.length - 1 && cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
+                  await sleep(cfg.delayMs, signal);
+                }
+              }
+            } else {
+              let cursor = 0;
+              const workers = Array.from({ length: Math.min(concurrency, entries.length) }, async () => {
+                while (cursor < entries.length && !signal.aborted && !autoStoppedReason) {
+                  const idx = cursor++;
+                  await processOneItem(entries[idx]);
+                  if (cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
+                    await sleep(cfg.delayMs, signal);
+                  }
+                }
+              });
+              await Promise.all(workers);
+            }
+
+            // Record summary node runs for inner loop body nodes so UI badges light up cleanly
+            for (const bNode of orderedBodyNodes) {
+              const bRunId = `nr_${nanoid(10)}`;
+              const bStatus =
+                summary.failedCount > 0 && summary.successCount === 0 ? 'failed' : 'success';
+              const lastSample = allItemLogs[allItemLogs.length - 1];
+              const bOut =
+                bNode.type === 'http_request' && lastSample
+                  ? {
+                      status: lastSample.httpStatus,
+                      body: lastSample.responseBody,
+                      url: lastSample.requestUrl,
+                    }
+                  : { processed: completed };
+              await ctx.db
+                .insert(executionNodeRuns)
+                .values({
+                  id: bRunId,
+                  executionId,
+                  nodeId: bNode.id,
+                  nodeType: bNode.type,
+                  nodeLabel: bNode.data.label,
+                  status: bStatus,
+                  itemCount: completed,
+                  outputPreviewJson: safeJsonStringify(makePreview(bOut)),
+                  outputJson: safeJsonStringify(bOut),
+                  startedAt: nodeStartedAt,
+                  finishedAt: new Date().toISOString(),
+                })
+                .run();
+              runRegistry.emit(executionId, {
+                type: 'node:completed',
+                nodeId: bNode.id,
+                status: bStatus,
+                itemCount: completed,
+                outputPreview: makePreview(bOut),
+                output: bOut,
+              });
+            }
+
+            if (autoStoppedReason) {
+              summary.status = 'stopped';
+              summary.error = autoStoppedReason;
+            }
+
+            output = {
+              items: collectedResults,
+              total: entries.length,
+              completed,
+              successCount: summary.successCount,
+              failedCount: summary.failedCount,
+              autoStoppedReason,
+            };
+            itemCount = completed;
+            break;
+          }
+
+          case 'export_excel': {
+            const cfg = ExportExcelConfigSchema.parse(node.data.config);
+            const exportDir = path.join(ctx.dataDir, 'exports');
+            const sortedLogs = [...allItemLogs].sort((a, b) => a.itemIndex - b.itemIndex);
+            const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
+            summary.exportFileName = generated.fileName;
+            output = {
+              fileName: generated.fileName,
+              downloadUrl: `/api/executions/${executionId}/export`,
+              rowCount: sortedLogs.length,
+              format: cfg.format,
+            };
+            itemCount = sortedLogs.length;
+            break;
+          }
+        }
+
+        nodeOutputs[node.id] = output;
+        const preview = makePreview(output);
+        const nodeFinishedAt = new Date().toISOString();
+
+        await ctx.db
+          .update(executionNodeRuns)
+          .set({
+            status: 'success',
+            itemCount,
+            outputPreviewJson: safeJsonStringify(preview),
+            outputJson: safeJsonStringify(output),
+            finishedAt: nodeFinishedAt,
+          })
+          .where(eq(executionNodeRuns.id, nodeRunId))
+          .run();
+
+        runRegistry.emit(executionId, {
+          type: 'node:completed',
+          nodeId: node.id,
+          status: 'success',
+          itemCount,
+          outputPreview: preview,
+          output,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await ctx.db
+          .update(executionNodeRuns)
+          .set({
+            status: 'failed',
+            error: errMsg,
+            finishedAt: new Date().toISOString(),
+          })
+          .where(eq(executionNodeRuns.id, nodeRunId))
+          .run();
+
+        runRegistry.emit(executionId, {
+          type: 'node:completed',
+          nodeId: node.id,
+          status: 'failed',
+          itemCount: 0,
+          outputPreview: null,
+          error: errMsg,
+        });
+
+        summary.status = 'failed';
+        summary.error = `Node "${node.data.label}" failed: ${errMsg}`;
+        break;
+      }
+    }
+
+    if (summary.status === 'running') {
+      summary.status = signal.aborted ? 'stopped' : 'completed';
+    }
+  } catch (err) {
+    summary.status = 'failed';
+    summary.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    summary.finishedAt = new Date().toISOString();
+    await ctx.db
+      .update(executions)
+      .set({
+        status: summary.status,
+        totalItems: summary.totalItems,
+        successCount: summary.successCount,
+        failedCount: summary.failedCount,
+        skippedCount: summary.skippedCount,
+        exportFileName: summary.exportFileName,
+        error: summary.error,
+        finishedAt: summary.finishedAt,
+      })
+      .where(eq(executions.id, executionId))
+      .run();
+
+    runRegistry.emit(executionId, { type: 'execution:finished', execution: summary });
+  }
+}
+
+async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Promise<void> {
+  await ctx.db
+    .insert(executionItemLogs)
+    .values({
+      id: item.id,
+      executionId: item.executionId,
+      loopNodeId: item.loopNodeId,
+      itemIndex: item.itemIndex,
+      status: item.status,
+      originalRowJson: item.originalRow ? safeJsonStringify(item.originalRow) : null,
+      mappedPayloadJson: item.mappedPayload !== undefined ? safeJsonStringify(item.mappedPayload) : null,
+      httpMethod: item.httpMethod,
+      requestUrl: item.requestUrl,
+      maskedHeadersJson: item.maskedHeaders ? safeJsonStringify(item.maskedHeaders) : null,
+      requestBodyJson: item.requestBody !== undefined ? safeJsonStringify(item.requestBody) : null,
+      httpStatus: item.httpStatus,
+      responseBodyJson: item.responseBody !== undefined ? safeJsonStringify(item.responseBody) : null,
+      errorMessage: item.errorMessage,
+      durationMs: item.durationMs,
+      createdAt: item.createdAt,
+    })
+    .run();
+}
+
+export async function getExecutionDetail(
+  ctx: DbContext,
+  executionId: string
+): Promise<ExecutionDetail | null> {
+  const execRow = await ctx.db
+    .select()
+    .from(executions)
+    .where(eq(executions.id, executionId))
+    .get();
+  if (!execRow) return null;
+
+  const nodeRows = await ctx.db
+    .select()
+    .from(executionNodeRuns)
+    .where(eq(executionNodeRuns.executionId, executionId))
+    .all();
+
+  const itemRows = await ctx.db
+    .select()
+    .from(executionItemLogs)
+    .where(eq(executionItemLogs.executionId, executionId))
+    .all();
+
+  const nodeRuns: ExecutionNodeRun[] = nodeRows.map((n) => ({
+    id: n.id,
+    executionId: n.executionId,
+    nodeId: n.nodeId,
+    nodeType: n.nodeType as ExecutionNodeRun['nodeType'],
+    nodeLabel: n.nodeLabel,
+    status: n.status as ExecutionNodeRun['status'],
+    itemCount: n.itemCount,
+    outputPreview: n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null,
+    output: n.outputJson ? JSON.parse(n.outputJson) : null,
+    error: n.error,
+    startedAt: n.startedAt,
+    finishedAt: n.finishedAt,
+  }));
+
+  const itemLogs: ExecutionItemLog[] = itemRows
+    .sort((a, b) => a.itemIndex - b.itemIndex)
+    .map((r) => ({
+      id: r.id,
+      executionId: r.executionId,
+      loopNodeId: r.loopNodeId,
+      itemIndex: r.itemIndex,
+      status: r.status as ExecutionItemLog['status'],
+      originalRow: r.originalRowJson ? JSON.parse(r.originalRowJson) : null,
+      mappedPayload: r.mappedPayloadJson ? JSON.parse(r.mappedPayloadJson) : null,
+      httpMethod: r.httpMethod,
+      requestUrl: r.requestUrl,
+      maskedHeaders: r.maskedHeadersJson ? JSON.parse(r.maskedHeadersJson) : null,
+      requestBody: r.requestBodyJson ? JSON.parse(r.requestBodyJson) : null,
+      httpStatus: r.httpStatus,
+      responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
+      errorMessage: r.errorMessage,
+      durationMs: r.durationMs,
+      createdAt: r.createdAt,
+    }));
+
+  return {
+    id: execRow.id,
+    workflowId: execRow.workflowId,
+    workflowName: execRow.workflowName,
+    env: execRow.env as EnvType,
+    mode: execRow.mode as ExecutionMode,
+    targetNodeId: execRow.targetNodeId,
+    parentExecutionId: execRow.parentExecutionId,
+    status: execRow.status as ExecutionDetail['status'],
+    totalItems: execRow.totalItems,
+    successCount: execRow.successCount,
+    failedCount: execRow.failedCount,
+    skippedCount: execRow.skippedCount,
+    exportFileName: execRow.exportFileName,
+    error: execRow.error,
+    startedAt: execRow.startedAt,
+    finishedAt: execRow.finishedAt,
+    nodeRuns,
+    itemLogs,
+  };
+}

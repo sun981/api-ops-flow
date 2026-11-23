@@ -1,0 +1,51 @@
+services:
+  api-ops-flow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: api-ops-flow:latest
+    container_name: api-ops-flow
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      - PORT=4000
+      - DATA_DIR=/app/data
+      # Set a fixed secret key in production so encrypted Header API Keys stay portable across machines
+      - APP_SECRET_KEY=${APP_SECRET_KEY:-change-me-in-production-32chars}
+      # Points starter Demo Connection to the bundled mock-lowcode-api container
+      - DEMO_API_BASE_URL=http://mock-lowcode-api:4100
+    volumes:
+      - api_ops_data:/app/data
+    depends_on:
+      mock-lowcode-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional Mock Low-code Platform API for safe E2E testing & demo
+  # (You can remove this service when deploying strictly for real endpoints)
+  mock-lowcode-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: api-ops-flow:latest
+    container_name: api-ops-mock-lowcode
+    restart: unless-stopped
+    command: ["node", "apps/backend/dist/mock-lowcode-server.js"]
+    ports:
+      - "4100:4100"
+    environment:
+      - MOCK_PORT=4100
+      - MOCK_API_KEY=demo-secret-key-2026
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  api_ops_data:

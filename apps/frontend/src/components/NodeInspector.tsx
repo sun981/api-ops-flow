@@ -1,0 +1,1484 @@
+import { useRef, useState } from 'react';
+import {
+  ArrowRightLeft,
+  ClipboardPaste,
+  Code2,
+  ExternalLink,
+  FileUp,
+  Play,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  CodeNodeConfig,
+  Connection,
+  CustomNodeDefinition,
+  CustomNodeInstanceConfig,
+  ExcelInputConfig,
+  ExportExcelConfig,
+  FieldMapperConfig,
+  HttpRequestConfig,
+  IfConditionConfig,
+  LoopConfig,
+  ManualFormConfig,
+  MergeConfig,
+  NodeType,
+  VariableSuggestion,
+} from '@api-ops/shared';
+import { api } from '../api/client';
+import { NODE_META } from './WorkflowNodeCard';
+import { VariablePickerPopover } from './VariablePickerPopover';
+import { SyntaxEditor } from './SyntaxEditor';
+
+interface NodeInspectorProps {
+  nodeId: string;
+  nodeType: NodeType;
+  label: string;
+  config: Record<string, unknown>;
+  lastOutput: unknown;
+  connections: Connection[];
+  customNodes: CustomNodeDefinition[];
+  variableSuggestions: VariableSuggestion[];
+  isLocked: boolean;
+  onChangeLabel: (label: string) => void;
+  onChangeConfig: (config: Record<string, unknown>) => void;
+  onDeleteNode: () => void;
+  onRunToNode: () => void;
+  onOpenMapper: () => void;
+  onOpenCodeEditor: () => void;
+  onInspectCustomNodeDef: (customNodeId: string) => void;
+  onTestFirstRow: () => void;
+  onClose: () => void;
+}
+
+export function NodeInspector({
+  nodeId,
+  nodeType,
+  label,
+  config,
+  lastOutput,
+  connections,
+  customNodes,
+  variableSuggestions,
+  isLocked,
+  onChangeLabel,
+  onChangeConfig,
+  onDeleteNode,
+  onRunToNode,
+  onOpenMapper,
+  onOpenCodeEditor,
+  onInspectCustomNodeDef,
+  onTestFirstRow,
+  onClose,
+}: NodeInspectorProps) {
+  const [tab, setTab] = useState<'config' | 'output'>('config');
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const lastUploadedFileRef = useRef<File | null>(null);
+
+  const meta = NODE_META[nodeType];
+  const Icon = meta.icon;
+
+  // Allow excel_input upload even when Run-Only lock is enabled (operators upload new Excel!)
+  const configReadOnly = isLocked && nodeType !== 'excel_input' && nodeType !== 'manual_form';
+
+  const handleExcelFile = async (file: File, sheet?: string) => {
+    setUploading(true);
+    setUploadError(null);
+    lastUploadedFileRef.current = file;
+    try {
+      const parsed = await api.parseSpreadsheet(file, sheet);
+      onChangeConfig({
+        ...config,
+        fileName: parsed.fileName,
+        sheets: parsed.sheets,
+        sheetName: parsed.sheetName,
+        columns: parsed.columns,
+        rows: parsed.rows,
+        hasHeader: true,
+      });
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handlePasteTable = () => {
+    const lines = pasteText
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0);
+    if (lines.length < 2) return;
+    const delim = lines[0].includes('\t') ? '\t' : ',';
+    const columns = lines[0].split(delim).map((c, idx) => c.trim() || `Column_${idx + 1}`);
+    const rows = lines.slice(1).map((line) => {
+      const cells = line.split(delim);
+      const row: Record<string, unknown> = {};
+      columns.forEach((col, i) => {
+        row[col] = (cells[i] ?? '').trim();
+      });
+      return row;
+    });
+    onChangeConfig({
+      ...config,
+      fileName: 'pasted-table',
+      sheets: ['Pasted'],
+      sheetName: 'Pasted',
+      columns,
+      rows,
+    });
+    setShowPasteBox(false);
+    setPasteText('');
+  };
+
+  return (
+    <div className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
+            <Icon className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold text-white">{meta.title}</div>
+            <div className="font-mono text-[10px] text-slate-400">ID: {nodeId}</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onRunToNode}
+            title="Run up to this node (Debug)"
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
+          >
+            <Play className="h-3 w-3" />
+            Run here
+          </button>
+          {!isLocked && (
+            <button
+              type="button"
+              onClick={onDeleteNode}
+              title="Delete Node"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex border-b border-slate-800 bg-slate-950/60 px-4 text-xs">
+        <button
+          type="button"
+          onClick={() => setTab('config')}
+          className={`border-b-2 px-3 py-2 font-medium transition ${
+            tab === 'config'
+              ? 'border-indigo-500 text-white'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          Configuration
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('output')}
+          className={`border-b-2 px-3 py-2 font-medium transition ${
+            tab === 'output'
+              ? 'border-emerald-500 text-white'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          Last Output
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
+        {tab === 'output' ? (
+          lastOutput !== undefined && lastOutput !== null ? (
+            <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+              {JSON.stringify(lastOutput, null, 2)}
+            </pre>
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
+              ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> ด้านบนเพื่อดู Output จริงของโหนดนี้
+            </div>
+          )
+        ) : (
+          <div className="space-y-4">
+            {/* Common Label */}
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-400">Node Label</label>
+              <input
+                value={label}
+                disabled={isLocked}
+                onChange={(e) => onChangeLabel(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
+              />
+            </div>
+
+            {/* 1. EXCEL INPUT */}
+            {nodeType === 'excel_input' && (() => {
+              const cfg = config as unknown as ExcelInputConfig;
+              const columns = cfg.columns ?? [];
+              const rows = cfg.rows ?? [];
+
+              return (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <label className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 font-medium text-emerald-200 transition hover:bg-emerald-500/25">
+                      <FileUp className="h-3.5 w-3.5" />
+                      {uploading ? 'Parsing...' : 'Upload .xlsx / .csv'}
+                      <input
+                        type="file"
+                        accept=".xlsx,.xls,.csv,.tsv"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleExcelFile(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowPasteBox((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-2 text-slate-200 hover:bg-slate-700"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5" />
+                      Paste
+                    </button>
+                  </div>
+
+                  {uploadError && (
+                    <div className="rounded-lg bg-rose-950/60 px-2.5 py-1.5 text-rose-300">
+                      {uploadError}
+                    </div>
+                  )}
+
+                  {showPasteBox && (
+                    <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-950 p-2.5">
+                      <textarea
+                        rows={5}
+                        value={pasteText}
+                        onChange={(e) => setPasteText(e.target.value)}
+                        placeholder="วางตารางที่ Copy จาก Excel ที่นี่ (บรรทัดแรกเป็นชื่อคอลัมน์)..."
+                        className="w-full rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-100 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handlePasteTable}
+                        className="w-full rounded-lg bg-emerald-600 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                      >
+                        Load Pasted Table
+                      </button>
+                    </div>
+                  )}
+
+                  {(cfg.sheets?.length ?? 0) > 1 && lastUploadedFileRef.current && (
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Select Sheet</label>
+                      <select
+                        value={cfg.sheetName ?? ''}
+                        onChange={(e) => {
+                          if (lastUploadedFileRef.current) {
+                            void handleExcelFile(lastUploadedFileRef.current, e.target.value);
+                          }
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                      >
+                        {cfg.sheets.map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      File: <strong className="text-slate-200">{cfg.fileName || 'None'}</strong> ({rows.length} rows)
+                    </span>
+                    {columns.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const emptyRow: Record<string, unknown> = {};
+                          columns.forEach((c) => {
+                            emptyRow[c] = '';
+                          });
+                          onChangeConfig({ ...cfg, rows: [...rows, emptyRow] });
+                        }}
+                        className="inline-flex items-center gap-0.5 text-emerald-400 hover:text-emerald-300"
+                      >
+                        <Plus className="h-3 w-3" /> Add Row
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Inline Editable Data Grid */}
+                  {columns.length > 0 && (
+                    <div className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950">
+                      <table className="w-full border-collapse text-[11px]">
+                        <thead className="sticky top-0 bg-slate-900 text-slate-400">
+                          <tr>
+                            <th className="border-b border-slate-800 px-2 py-1 text-left">#</th>
+                            {columns.map((col) => (
+                              <th key={col} className="border-b border-slate-800 px-2 py-1 text-left whitespace-nowrap">
+                                {col}
+                              </th>
+                            ))}
+                            <th className="border-b border-slate-800 px-1 py-1" />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((row, rIdx) => (
+                            <tr key={rIdx} className="border-b border-slate-800/60 hover:bg-slate-900/60">
+                              <td className="px-2 py-1 font-mono text-slate-500">{rIdx + 1}</td>
+                              {columns.map((col) => (
+                                <td key={col} className="px-1 py-0.5">
+                                  <input
+                                    value={String(row[col] ?? '')}
+                                    onChange={(e) => {
+                                      const nextRows = rows.map((r, i) =>
+                                        i === rIdx ? { ...r, [col]: e.target.value } : r
+                                      );
+                                      onChangeConfig({ ...cfg, rows: nextRows });
+                                    }}
+                                    className="w-28 rounded bg-transparent px-1.5 py-0.5 text-slate-100 outline-none focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500"
+                                  />
+                                </td>
+                              ))}
+                              <td className="px-1 py-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeConfig({
+                                      ...cfg,
+                                      rows: rows.filter((_, i) => i !== rIdx),
+                                    })
+                                  }
+                                  className="text-slate-600 hover:text-rose-400"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 2. MANUAL FORM INPUT */}
+            {nodeType === 'manual_form' && (() => {
+              const cfg = config as unknown as ManualFormConfig;
+              const fields = cfg.fields ?? [];
+              return (
+                <div className="space-y-3">
+                  <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                    {(['form', 'json'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => onChangeConfig({ ...cfg, mode: m })}
+                        className={`flex-1 rounded-md py-1 text-xs font-medium capitalize ${
+                          cfg.mode === m ? 'bg-teal-600 text-white' : 'text-slate-400'
+                        }`}
+                      >
+                        {m === 'form' ? 'Form Fields' : 'Raw JSON'}
+                      </button>
+                    ))}
+                  </div>
+
+                  {cfg.mode === 'json' ? (
+                    <SyntaxEditor
+                      value={cfg.rawJson ?? '{}'}
+                      onChange={(next) => onChangeConfig({ ...cfg, rawJson: next })}
+                      language="json"
+                      height="220px"
+                    />
+                  ) : (
+                    <div className="space-y-2">
+                      {fields.map((f, idx) => (
+                        <div key={idx} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950 p-2">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              value={f.name}
+                              disabled={isLocked}
+                              onChange={(e) =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  fields: fields.map((it, i) =>
+                                    i === idx ? { ...it, name: e.target.value } : it
+                                  ),
+                                })
+                              }
+                              placeholder="Field name (e.g. email)"
+                              className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100"
+                            />
+                            <select
+                              value={f.type}
+                              disabled={isLocked}
+                              onChange={(e) =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  fields: fields.map((it, i) =>
+                                    i === idx
+                                      ? { ...it, type: e.target.value as 'string' | 'number' | 'boolean' }
+                                      : it
+                                  ),
+                                })
+                              }
+                              className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300"
+                            >
+                              <option value="string">str</option>
+                              <option value="number">num</option>
+                              <option value="boolean">bool</option>
+                            </select>
+                            {!isLocked && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onChangeConfig({
+                                    ...cfg,
+                                    fields: fields.filter((_, i) => i !== idx),
+                                  })
+                                }
+                                className="text-slate-500 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            value={f.value}
+                            onChange={(e) =>
+                              onChangeConfig({
+                                ...cfg,
+                                fields: fields.map((it, i) =>
+                                  i === idx ? { ...it, value: e.target.value } : it
+                                ),
+                              })
+                            }
+                            placeholder="Value..."
+                            className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-emerald-200"
+                          />
+                        </div>
+                      ))}
+                      {!isLocked && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              fields: [...fields, { name: '', label: '', type: 'string', value: '' }],
+                            })
+                          }
+                          className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:border-teal-500 hover:text-teal-300"
+                        >
+                          <Plus className="h-3.5 w-3.5" /> Add Form Field
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 3. FIELD MAPPER */}
+            {nodeType === 'field_mapper' && (() => {
+              const cfg = config as unknown as FieldMapperConfig;
+              const activeTargets = (cfg.targetFields ?? []).filter((f) => f.included);
+              return (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={onOpenMapper}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-3 text-xs font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:bg-violet-500"
+                  >
+                    <ArrowRightLeft className="h-4 w-4" />
+                    Open Visual Drag & Drop Mapper
+                  </button>
+
+                  <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
+                    <div className="flex justify-between text-slate-400">
+                      <span>GET Schema Path:</span>
+                      <span className="font-mono text-emerald-300">{cfg.schemaSource?.path || '-'}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Data Path:</span>
+                      <span className="font-mono text-amber-300">{cfg.schemaSource?.dataPath || '$'}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Active Target Fields:</span>
+                      <span className="font-semibold text-slate-200">{activeTargets.length}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Mapped Rules:</span>
+                      <span className="font-semibold text-violet-300">{cfg.mappings?.length ?? 0}</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 3b. CODE NODE (JS / PYTHON) */}
+            {nodeType === 'code' && (() => {
+              const cfg = config as unknown as CodeNodeConfig;
+              return (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={onOpenCodeEditor}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-xs font-bold text-slate-950 shadow-lg shadow-amber-900/30 transition hover:bg-amber-400"
+                  >
+                    <Code2 className="h-4 w-4" />
+                    Open Full Code Editor & Tester
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Language</label>
+                      <select
+                        value={cfg.language ?? 'javascript'}
+                        disabled={configReadOnly}
+                        onChange={(e) => onChangeConfig({ ...cfg, language: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      >
+                        <option value="javascript">JavaScript (Node)</option>
+                        <option value="python">Python 3</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Run Mode</label>
+                      <select
+                        value={cfg.mode ?? 'all_items'}
+                        disabled={configReadOnly}
+                        onChange={(e) => onChangeConfig({ ...cfg, mode: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      >
+                        <option value="all_items">All Items (once)</option>
+                        <option value="per_item">Per Item (loop)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Quick Code View</label>
+                    <SyntaxEditor
+                      value={cfg.code ?? ''}
+                      onChange={(next) => onChangeConfig({ ...cfg, code: next })}
+                      language={cfg.language ?? 'javascript'}
+                      readOnly={configReadOnly}
+                      height="240px"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 3c. CUSTOM NODE (Dynamic Form from CustomNodeDefinition) */}
+            {nodeType === 'custom_node' && (() => {
+              const cfg = config as unknown as CustomNodeInstanceConfig;
+              const def = customNodes.find((c) => c.id === cfg.customNodeId) ?? null;
+              const params = cfg.params ?? {};
+
+              const setParamVal = (name: string, val: unknown) => {
+                onChangeConfig({
+                  ...cfg,
+                  params: { ...params, [name]: val },
+                });
+              };
+
+              return (
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Bound Custom Node
+                    </label>
+                    <select
+                      value={cfg.customNodeId ?? ''}
+                      disabled={configReadOnly}
+                      onChange={(e) => {
+                        const chosen = customNodes.find((c) => c.id === e.target.value);
+                        onChangeConfig({
+                          ...cfg,
+                          customNodeId: e.target.value,
+                          customNodeName: chosen?.name ?? '',
+                        });
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    >
+                      <option value="">-- Select Custom Node --</option>
+                      {customNodes.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} [{c.language === 'python' ? 'PY' : 'JS'}]
+                          {c.reviewStatus !== 'approved' ? ` (${c.reviewStatus})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {def && (
+                    <>
+                      <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-[11px]">
+                        <div>
+                          <div className="font-semibold text-fuchsia-300">{def.name}</div>
+                          <div className="text-slate-400">{def.description || def.mode}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onInspectCustomNodeDef(def.id)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-1 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25"
+                        >
+                          <ExternalLink className="h-3 w-3" /> Inspect Code
+                        </button>
+                      </div>
+
+                      {def.reviewStatus !== 'approved' && (
+                        <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-200">
+                          Status: <strong>{def.reviewStatus}</strong> — สามารถทดสอบบน DEV ได้ แต่ต้องกด Approve ก่อนรันบน PROD
+                        </div>
+                      )}
+
+                      {def.paramsSchema.length > 0 && (
+                        <div className="space-y-2.5">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            Node Parameters
+                          </div>
+                          {def.paramsSchema.map((p) => {
+                            const currentVal = params[p.name] ?? p.defaultValue ?? '';
+                            return (
+                              <div key={p.name}>
+                                <div className="mb-1 flex items-center justify-between">
+                                  <label className="text-[11px] text-slate-300">
+                                    {p.label || p.name}{' '}
+                                    {p.required && <span className="text-rose-400">*</span>}
+                                  </label>
+                                  {p.type === 'string' && (
+                                    <VariablePickerPopover
+                                      suggestions={variableSuggestions}
+                                      onInsert={(expr) =>
+                                        setParamVal(p.name, `${String(currentVal)}${expr}`)
+                                      }
+                                      buttonLabel="{x}"
+                                    />
+                                  )}
+                                </div>
+                                {p.type === 'boolean' ? (
+                                  <label className="inline-flex items-center gap-2 text-slate-200">
+                                    <input
+                                      type="checkbox"
+                                      checked={
+                                        typeof currentVal === 'boolean'
+                                          ? currentVal
+                                          : String(currentVal).toLowerCase() === 'true'
+                                      }
+                                      disabled={configReadOnly}
+                                      onChange={(e) => setParamVal(p.name, e.target.checked)}
+                                      className="accent-fuchsia-500"
+                                    />
+                                    <span>{p.description || 'Enabled'}</span>
+                                  </label>
+                                ) : p.type === 'select' ? (
+                                  <select
+                                    value={String(currentVal)}
+                                    disabled={configReadOnly}
+                                    onChange={(e) => setParamVal(p.name, e.target.value)}
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                                  >
+                                    {p.options.map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        {opt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : p.type === 'json' ? (
+                                  <SyntaxEditor
+                                    value={
+                                      typeof currentVal === 'string'
+                                        ? currentVal
+                                        : JSON.stringify(currentVal, null, 2)
+                                    }
+                                    onChange={(next) => setParamVal(p.name, next)}
+                                    language="json"
+                                    readOnly={configReadOnly}
+                                    height="120px"
+                                  />
+                                ) : (
+                                  <input
+                                    type={p.type === 'number' ? 'number' : 'text'}
+                                    value={String(currentVal)}
+                                    disabled={configReadOnly}
+                                    onChange={(e) => setParamVal(p.name, e.target.value)}
+                                    placeholder={p.description || p.defaultValue}
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 4. LOOP */}
+            {nodeType === 'loop' && (() => {
+              const cfg = config as unknown as LoopConfig;
+              return (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={onTestFirstRow}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Test Row 1 Only (Safe Check)
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Concurrency (1-20)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        disabled={configReadOnly}
+                        value={cfg.concurrency ?? 1}
+                        onChange={(e) =>
+                          onChangeConfig({ ...cfg, concurrency: Math.max(1, Number(e.target.value)) })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Delay (ms)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={50}
+                        disabled={configReadOnly}
+                        value={cfg.delayMs ?? 150}
+                        onChange={(e) =>
+                          onChangeConfig({ ...cfg, delayMs: Math.max(0, Number(e.target.value)) })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Auto-Stop after N consecutive errors (0 = disabled)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      disabled={configReadOnly}
+                      value={cfg.stopOnConsecutiveErrors ?? 5}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          stopOnConsecutiveErrors: Math.max(0, Number(e.target.value)),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="text-[11px] text-slate-400">
+                        Custom Source Array (optional)
+                      </label>
+                      <VariablePickerPopover
+                        suggestions={variableSuggestions}
+                        onInsert={(expr) => onChangeConfig({ ...cfg, sourceExpression: expr })}
+                      />
+                    </div>
+                    <input
+                      value={cfg.sourceExpression ?? ''}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, sourceExpression: e.target.value })}
+                      placeholder="Auto from upstream node (leave blank)"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 5. IF CONDITION */}
+            {nodeType === 'if_condition' && (() => {
+              const cfg = config as unknown as IfConditionConfig;
+              const conds = cfg.conditions ?? [];
+              return (
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Combinator</label>
+                    <select
+                      value={cfg.combinator ?? 'AND'}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, combinator: e.target.value })}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    >
+                      <option value="AND">Match ALL (AND)</option>
+                      <option value="OR">Match ANY (OR)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-2">
+                    {conds.map((c, idx) => (
+                      <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
+                        <div className="flex items-center gap-1">
+                          <input
+                            value={c.left}
+                            disabled={configReadOnly}
+                            onChange={(e) =>
+                              onChangeConfig({
+                                ...cfg,
+                                conditions: conds.map((it, i) =>
+                                  i === idx ? { ...it, left: e.target.value } : it
+                                ),
+                              })
+                            }
+                            placeholder="{{http_create_user.status}}"
+                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200"
+                          />
+                          <VariablePickerPopover
+                            suggestions={variableSuggestions}
+                            onInsert={(expr) =>
+                              onChangeConfig({
+                                ...cfg,
+                                conditions: conds.map((it, i) =>
+                                  i === idx ? { ...it, left: expr } : it
+                                ),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={c.operator}
+                            disabled={configReadOnly}
+                            onChange={(e) =>
+                              onChangeConfig({
+                                ...cfg,
+                                conditions: conds.map((it, i) =>
+                                  i === idx ? { ...it, operator: e.target.value } : it
+                                ),
+                              })
+                            }
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            <option value="eq">==</option>
+                            <option value="neq">!=</option>
+                            <option value="in_range">in range (e.g. 200..299)</option>
+                            <option value="gt">&gt;</option>
+                            <option value="gte">&gt;=</option>
+                            <option value="lt">&lt;</option>
+                            <option value="lte">&lt;=</option>
+                            <option value="contains">contains</option>
+                            <option value="not_contains">not contains</option>
+                            <option value="is_empty">is empty</option>
+                            <option value="is_not_empty">is not empty</option>
+                          </select>
+                          {c.operator !== 'is_empty' && c.operator !== 'is_not_empty' && (
+                            <input
+                              value={c.right}
+                              disabled={configReadOnly}
+                              onChange={(e) =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  conditions: conds.map((it, i) =>
+                                    i === idx ? { ...it, right: e.target.value } : it
+                                  ),
+                                })
+                              }
+                              placeholder="200..299"
+                              className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200"
+                            />
+                          )}
+                          {!configReadOnly && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  conditions: conds.filter((_, i) => i !== idx),
+                                })
+                              }
+                              className="text-slate-500 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    {!configReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...cfg,
+                            conditions: [...conds, { left: '', operator: 'eq', right: '' }],
+                          })
+                        }
+                        className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:text-orange-300"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> Add Condition
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 6. MERGE */}
+            {nodeType === 'merge' && (() => {
+              const cfg = config as unknown as MergeConfig;
+              const extras = cfg.extraFields ?? [];
+              return (
+                <div className="space-y-3">
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={cfg.includeOriginalRow ?? true}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, includeOriginalRow: e.target.checked })
+                      }
+                      className="accent-cyan-500"
+                    />
+                    Include Original Input Row
+                  </label>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Extra Extracted Fields</span>
+                      {!configReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              extraFields: [...extras, { key: '', expression: '' }],
+                            })
+                          }
+                          className="text-[11px] text-cyan-400 hover:text-cyan-300"
+                        >
+                          + Add Field
+                        </button>
+                      )}
+                    </div>
+                    {extras.map((ef, idx) => (
+                      <div key={idx} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950 p-2">
+                        <div className="flex items-center gap-1">
+                          <input
+                            value={ef.key}
+                            disabled={configReadOnly}
+                            onChange={(e) =>
+                              onChangeConfig({
+                                ...cfg,
+                                extraFields: extras.map((it, i) =>
+                                  i === idx ? { ...it, key: e.target.value } : it
+                                ),
+                              })
+                            }
+                            placeholder="Field key"
+                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                          />
+                          {!configReadOnly && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  extraFields: extras.filter((_, i) => i !== idx),
+                                })
+                              }
+                              className="text-slate-500 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            value={ef.expression}
+                            disabled={configReadOnly}
+                            onChange={(e) =>
+                              onChangeConfig({
+                                ...cfg,
+                                extraFields: extras.map((it, i) =>
+                                  i === idx ? { ...it, expression: e.target.value } : it
+                                ),
+                              })
+                            }
+                            placeholder="{{http_create_user.body.data.id}}"
+                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200"
+                          />
+                          <VariablePickerPopover
+                            suggestions={variableSuggestions}
+                            onInsert={(expr) =>
+                              onChangeConfig({
+                                ...cfg,
+                                extraFields: extras.map((it, i) =>
+                                  i === idx ? { ...it, expression: expr } : it
+                                ),
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 7. HTTP REQUEST */}
+            {nodeType === 'http_request' && (() => {
+              const cfg = config as unknown as HttpRequestConfig;
+              const headers = cfg.headers ?? [];
+              const queryParams = cfg.queryParams ?? [];
+
+              return (
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Connection (Header Auth & Base URL)
+                    </label>
+                    <select
+                      value={cfg.connectionId ?? ''}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, connectionId: e.target.value || undefined })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    >
+                      <option value="">(None / Use Full URL)</option>
+                      {connections.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <select
+                      value={cfg.method ?? 'POST'}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
+                    >
+                      {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="col-span-2 flex items-center gap-1">
+                      <input
+                        value={cfg.path ?? ''}
+                        disabled={configReadOnly}
+                        onChange={(e) => onChangeConfig({ ...cfg, path: e.target.value })}
+                        placeholder="/api/v1/users"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                      <VariablePickerPopover
+                        suggestions={variableSuggestions}
+                        onInsert={(expr) =>
+                          onChangeConfig({ ...cfg, path: `${cfg.path ?? ''}${expr}` })
+                        }
+                        buttonLabel="{x}"
+                      />
+                    </div>
+                  </div>
+
+                  {cfg.method !== 'GET' && (
+                    <div className="space-y-2">
+                      <label className="block text-[11px] text-slate-400">Request Body Mode</label>
+                      <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                        {(['mapped', 'json', 'none'] as const).map((bm) => (
+                          <button
+                            key={bm}
+                            type="button"
+                            disabled={configReadOnly}
+                            onClick={() => onChangeConfig({ ...cfg, bodyMode: bm })}
+                            className={`flex-1 rounded-md py-1 text-[11px] capitalize ${
+                              cfg.bodyMode === bm ? 'bg-sky-600 font-semibold text-white' : 'text-slate-400'
+                            }`}
+                          >
+                            {bm === 'mapped' ? 'Mapped Item' : bm === 'json' ? 'JSON Template' : 'None'}
+                          </button>
+                        ))}
+                      </div>
+
+                      {cfg.bodyMode === 'mapped' && (
+                        <div className="flex items-center gap-1">
+                          <input
+                            value={cfg.bodyExpression ?? '{{loop.item}}'}
+                            disabled={configReadOnly}
+                            onChange={(e) =>
+                              onChangeConfig({ ...cfg, bodyExpression: e.target.value })
+                            }
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-indigo-200"
+                          />
+                          <VariablePickerPopover
+                            suggestions={variableSuggestions}
+                            onInsert={(expr) => onChangeConfig({ ...cfg, bodyExpression: expr })}
+                          />
+                        </div>
+                      )}
+
+                      {cfg.bodyMode === 'json' && (
+                        <div className="space-y-1">
+                          <div className="flex justify-end">
+                            <VariablePickerPopover
+                              suggestions={variableSuggestions}
+                              onInsert={(expr) =>
+                                onChangeConfig({
+                                  ...cfg,
+                                  rawBody: `${cfg.rawBody ?? ''}${expr}`,
+                                })
+                              }
+                              buttonLabel="Insert Variable"
+                            />
+                          </div>
+                          <SyntaxEditor
+                            value={cfg.rawBody ?? '{}'}
+                            onChange={(next) => onChangeConfig({ ...cfg, rawBody: next })}
+                            language="json"
+                            readOnly={configReadOnly}
+                            height="180px"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Extra Query Params */}
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Query Params</span>
+                      {!configReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              queryParams: [...queryParams, { key: '', value: '', enabled: true }],
+                            })
+                          }
+                          className="text-[11px] text-sky-400"
+                        >
+                          + Add
+                        </button>
+                      )}
+                    </div>
+                    {queryParams.map((q, idx) => (
+                      <div key={idx} className="mb-1 flex items-center gap-1">
+                        <input
+                          value={q.key}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              queryParams: queryParams.map((it, i) =>
+                                i === idx ? { ...it, key: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="key"
+                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                        />
+                        <input
+                          value={q.value}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              queryParams: queryParams.map((it, i) =>
+                                i === idx ? { ...it, value: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="value or {{expr}}"
+                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                        />
+                        {!configReadOnly && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig({
+                                ...cfg,
+                                queryParams: queryParams.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="text-slate-500 hover:text-rose-400"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Extra Headers */}
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Extra Node Headers</span>
+                      {!configReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              headers: [...headers, { key: '', value: '', enabled: true }],
+                            })
+                          }
+                          className="text-[11px] text-sky-400"
+                        >
+                          + Add
+                        </button>
+                      )}
+                    </div>
+                    {headers.map((h, idx) => (
+                      <div key={idx} className="mb-1 flex items-center gap-1">
+                        <input
+                          value={h.key}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              headers: headers.map((it, i) =>
+                                i === idx ? { ...it, key: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="Header"
+                          className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                        />
+                        <input
+                          value={h.value}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              headers: headers.map((it, i) =>
+                                i === idx ? { ...it, value: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="Value"
+                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                        />
+                        {!configReadOnly && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig({
+                                ...cfg,
+                                headers: headers.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="text-slate-500 hover:text-rose-400"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Timeout (ms)</label>
+                      <input
+                        type="number"
+                        disabled={configReadOnly}
+                        value={cfg.timeoutMs ?? 15000}
+                        onChange={(e) =>
+                          onChangeConfig({ ...cfg, timeoutMs: Number(e.target.value) })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Retries (0-5)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={5}
+                        disabled={configReadOnly}
+                        value={cfg.retries ?? 0}
+                        onChange={(e) =>
+                          onChangeConfig({ ...cfg, retries: Math.max(0, Number(e.target.value)) })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 8. EXPORT EXCEL */}
+            {nodeType === 'export_excel' && (() => {
+              const cfg = config as unknown as ExportExcelConfig;
+              const extracts = cfg.extractResponseFields ?? [];
+              return (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Format</label>
+                      <select
+                        value={cfg.format ?? 'xlsx'}
+                        disabled={configReadOnly}
+                        onChange={(e) => onChangeConfig({ ...cfg, format: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                      >
+                        <option value="xlsx">Excel (.xlsx)</option>
+                        <option value="csv">CSV (.csv)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">File Name</label>
+                      <input
+                        value={cfg.fileName ?? 'execution-report'}
+                        disabled={configReadOnly}
+                        onChange={(e) => onChangeConfig({ ...cfg, fileName: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={cfg.includeOriginalFields ?? true}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, includeOriginalFields: e.target.checked })
+                      }
+                      className="accent-pink-500"
+                    />
+                    Include Original Excel Columns
+                  </label>
+
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={cfg.includeMetaColumns ?? true}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, includeMetaColumns: e.target.checked })
+                      }
+                      className="accent-pink-500"
+                    />
+                    Include Status, HTTP Code, Error Columns
+                  </label>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">
+                        Extract Response Fields to Columns
+                      </span>
+                      {!configReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              extractResponseFields: [
+                                ...extracts,
+                                { columnName: 'Created ID', path: 'body.data.id' },
+                              ],
+                            })
+                          }
+                          className="text-[11px] text-pink-400"
+                        >
+                          + Add Column
+                        </button>
+                      )}
+                    </div>
+                    {extracts.map((ex, idx) => (
+                      <div key={idx} className="mb-1.5 flex items-center gap-1">
+                        <input
+                          value={ex.columnName}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              extractResponseFields: extracts.map((it, i) =>
+                                i === idx ? { ...it, columnName: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="Column title"
+                          className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
+                        />
+                        <input
+                          value={ex.path}
+                          disabled={configReadOnly}
+                          onChange={(e) =>
+                            onChangeConfig({
+                              ...cfg,
+                              extractResponseFields: extracts.map((it, i) =>
+                                i === idx ? { ...it, path: e.target.value } : it
+                              ),
+                            })
+                          }
+                          placeholder="body.data.id"
+                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
+                        />
+                        {!configReadOnly && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig({
+                                ...cfg,
+                                extractResponseFields: extracts.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="text-slate-500 hover:text-rose-400"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,23 @@
+{
+  "name": "api-ops-flow",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n backend,frontend -c blue,magenta \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:all": "concurrently -n mock,backend,frontend -c yellow,blue,magenta \"npm run dev:mock\" \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "npm run dev --workspace=@api-ops/backend",
+    "dev:frontend": "npm run dev --workspace=@api-ops/frontend",
+    "dev:mock": "npm run mock --workspace=@api-ops/backend",
+    "build": "npm run build --workspace=@api-ops/shared && npm run build --workspace=@api-ops/backend && npm run build --workspace=@api-ops/frontend",
+    "typecheck": "npm run typecheck --workspace=@api-ops/shared && npm run typecheck --workspace=@api-ops/backend && npm run typecheck --workspace=@api-ops/frontend",
+    "test": "npm run test --workspace=@api-ops/shared && npm run test --workspace=@api-ops/backend"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  }
+}
