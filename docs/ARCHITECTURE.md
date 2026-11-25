@@ -2,6 +2,8 @@
 
 เอกสารอ้างอิงสถาปัตยกรรมระบบ Pipeline, โหนดทั้งหมด, โครงสร้างฐานข้อมูล, Execution Engine, และ MCP Server สำหรับทีมพัฒนาและ AI Agent
 
+> **LLM Wiki (เจาะลึกรายระบบ):** ดูสารบัญคลังความรู้ฉบับเต็มได้ที่ [docs/wiki/index.md](./wiki/index.md) (รองรับทั้งคนและ AI Agent ผ่าน [llms.txt](../llms.txt))
+
 ---
 
 ## 1. ภาพรวมสถาปัตยกรรม (System Architecture)
@@ -41,10 +43,14 @@ flowchart LR
 
 ไฟล์หลัก: `apps/backend/src/engine/executor.ts`
 
-1. **`full`**: รันทั้ง Workflow และส่งความคืบหน้าแบบ Live ผ่าน SSE (`GET /api/executions/:id/stream`)
-2. **`run_to_node`**: รันเฉพาะโหนดต้นน้ำจนถึง `targetNodeId` เพื่อ Debug และ Pin Output โดยไม่ยิงโหนดปลายน้ำ
+1. **`full`**: รันทั้ง Workflow และส่งความคืบหน้าแบบ Live ผ่าน SSE (`GET /api/executions/:id/stream`) พร้อมเก็บ Output จริงแยกของทุกโหนดใน Loop
+2. **`run_to_node`**: รันเฉพาะโหนดต้นน้ำจนถึง `targetNodeId` เพื่อ Debug และ Pin Output โดยไม่ยิงโหนดปลายน้ำ (หาก `targetNodeId` อยู่ใน Loop จะรันเฉพาะ Row 1 และหยุดที่โหนดนั้นอย่างปลอดภัย)
 3. **`test_first_row`**: รัน `Loop` เฉพาะแถวแรก (`slice(0, 1)`) เพื่อยืนยัน `200/201 OK` ก่อนยิงทั้งหมด
 4. **`retry_failed`**: ดึงเฉพาะแถวที่ `status = 'failed'` จาก `parentExecutionId` (รวมถึง Payload ที่แก้ผ่าน `PATCH /api/executions/:id/items/:itemId`) มายิงซ้ำ
+
+### n8n-Style Chaining & Shared Upstream Context
+- **Shared Expression & Upstream Engine (`packages/shared/src/expression.ts`, `upstreamContext.ts`):** รองรับ `{{input}}` (ข้อมูลไหลจากโหนดก่อนหน้าและทะลุผ่าน `If Condition`), `{{nodeId.field}}`, `{{$("Node Label").field}}` / `{{$node["Node Label"].field}}`, bracket keys (`["ชื่อ-นามสกุล"]`), และคงค่า `{{loop.item}}` ไม่ให้ถูกเขียนทับ
+- **UI Variable Authoring:** `VariablePickerPopover.tsx` แยกกลุ่มตามโหนดต้นน้ำพร้อมระยะห่าง, `ExpressionInput.tsx` แสดงป้ายชื่อโหนด + ค่า Preview สด, และแท็บ **`Upstream`** ใน `NodeInspector.tsx` แสดง `DATA FLOW CHAIN` เต็มสาย (ดูรายละเอียดเพิ่มเติมที่ [docs/wiki/concepts/expressions-and-chaining.md](./wiki/concepts/expressions-and-chaining.md))
 
 ### Recursive Nested Loops, Live Visual Feedback & Canvas Layout
 - **Shared Loop Scope Analyzer (`packages/shared/src/loopScope.ts`):** คำนวณ `depth`, `parentLoopId`, `childLoopIds`, `directBodyNodeIds`, `startNodeIds`, `endNodeIds`, `doneNodeIds` และ `colorIndex` ร่วมกันระหว่าง Backend `executor.ts`, Frontend `LoopBoundaryLayer.tsx` และ `graphLayout.ts` เพื่อให้กรอบที่เห็นบน Canvas ตรงกับการรันจริง 100%

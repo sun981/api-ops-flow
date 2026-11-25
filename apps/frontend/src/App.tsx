@@ -38,8 +38,8 @@ import {
 } from 'lucide-react';
 import {
   analyzeLoopScopes,
+  analyzeUpstreamContext,
   createDefaultNodeConfig,
-  flattenObjectPaths,
   type CodeNodeConfig,
   type Connection,
   type CustomNodeDefinition,
@@ -51,7 +51,6 @@ import {
   type FieldMapperConfig,
   type MappingPreset,
   type NodeType,
-  type VariableSuggestion,
   type Workflow,
   type WorkflowGraph,
 } from '@api-ops/shared';
@@ -854,16 +853,39 @@ export default function App() {
     if (!codeNode) return [] as unknown[];
     const incoming = edges.find((e) => e.target === codeNode.id);
     if (!incoming) return [];
-    const lastOut = nodeOutputs[incoming.source] as { items?: unknown[]; rows?: unknown[] } | undefined;
+    const lastOut = nodeOutputs[incoming.source] as
+      | { items?: unknown[]; rows?: unknown[]; item?: unknown; body?: unknown }
+      | undefined;
     if (lastOut) {
       if (Array.isArray(lastOut.items)) return lastOut.items;
       if (Array.isArray(lastOut.rows)) return lastOut.rows;
+      if (lastOut.item !== undefined) return [lastOut.item];
+      return [lastOut];
     }
     const srcNode = nodes.find((n) => n.id === incoming.source);
     if (!srcNode) return [];
     if (srcNode.data.nodeType === 'excel_input') {
       const cfg = srcNode.data.config as { rows?: unknown[] };
       return cfg.rows ?? [];
+    }
+    if (srcNode.data.nodeType === 'manual_form') {
+      const cfg = srcNode.data.config as {
+        mode?: string;
+        fields?: Array<{ name: string; value: string }>;
+        rawJson?: string;
+      };
+      if (cfg.mode === 'json') {
+        try {
+          return [JSON.parse(cfg.rawJson ?? '{}')];
+        } catch {
+          return [];
+        }
+      }
+      const row: Record<string, unknown> = {};
+      (cfg.fields ?? []).forEach((f) => {
+        if (f.name) row[f.name] = f.value;
+      });
+      return Object.keys(row).length > 0 ? [row] : [];
     }
     if (srcNode.data.nodeType === 'loop') {
       const loopIn = edges.find((e) => e.target === srcNode.id);
@@ -879,12 +901,47 @@ export default function App() {
     return [];
   }, [codeNode, edges, nodeOutputs, nodes]);
 
-  // Extract source Excel/Form columns & rows for FieldMapperModal
+  // Extract source Excel/Form/Code/HTTP/Loop columns & rows for FieldMapperModal
   const mapperSourceData = useMemo(() => {
     if (!mapperNode) return { columns: [] as string[], rows: [] as Record<string, unknown>[] };
+    const extractFromOutput = (out: unknown): Record<string, unknown>[] => {
+      if (!out || typeof out !== 'object') return [];
+      const o = out as Record<string, unknown>;
+      const rawArr = Array.isArray(o.rows)
+        ? o.rows
+        : Array.isArray(o.items)
+          ? o.items
+          : Array.isArray(o.body)
+            ? o.body
+            : o.body && typeof o.body === 'object' && Array.isArray((o.body as Record<string, unknown>).items)
+              ? ((o.body as { items: unknown[] }).items)
+              : o.body &&
+                  typeof o.body === 'object' &&
+                  (o.body as Record<string, unknown>).data &&
+                  typeof (o.body as Record<string, unknown>).data === 'object' &&
+                  Array.isArray(((o.body as { data: Record<string, unknown> }).data).items)
+                ? (((o.body as { data: { items: unknown[] } }).data).items)
+                : o.item && typeof o.item === 'object' && !Array.isArray(o.item)
+                  ? [o.item]
+                  : o.body && typeof o.body === 'object' && !Array.isArray(o.body)
+                    ? [o.body]
+                    : [];
+      return rawArr.filter(
+        (r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r))
+      );
+    };
+
     const incoming = edges.find((e) => e.target === mapperNode.id);
-    const srcNode = incoming ? nodes.find((n) => n.id === incoming.source) : null;
+    let srcNode = incoming ? nodes.find((n) => n.id === incoming.source) : null;
     if (!srcNode) return { columns: [], rows: [] };
+
+    // If Field Mapper sits directly inside a Loop, inspect the Loop's own input source
+    if (srcNode.data.nodeType === 'loop') {
+      const loopIn = edges.find((e) => e.target === srcNode!.id);
+      if (loopIn) {
+        srcNode = nodes.find((n) => n.id === loopIn.source) ?? srcNode;
+      }
+    }
 
     if (srcNode.data.nodeType === 'excel_input') {
       const cfg = srcNode.data.config as { columns?: string[]; rows?: Record<string, unknown>[] };
@@ -910,78 +967,62 @@ export default function App() {
       });
       return { columns: Object.keys(row), rows: [row] };
     }
+
+    const liveRows = extractFromOutput(nodeOutputs[srcNode.id]);
+    if (liveRows.length > 0) {
+      const cols = Array.from(new Set(liveRows.slice(0, 5).flatMap((r) => Object.keys(r))));
+      return { columns: cols, rows: liveRows };
+    }
     return { columns: [], rows: [] };
-  }, [edges, mapperNode, nodes]);
+  }, [edges, mapperNode, nodeOutputs, nodes]);
 
-  // Build dynamic Visual Variable Picker suggestions from graph + runtime outputs
-  const variableSuggestions: VariableSuggestion[] = useMemo(() => {
-    const out: VariableSuggestion[] = [];
+  // Shared n8n-style upstream context & grouped variable picker analysis
+  const graphNodesForAnalysis = useMemo(
+    () =>
+      nodes.map((n) => ({
+        id: n.id,
+        type: n.data.nodeType,
+        label: n.data.label,
+        config: n.data.config,
+      })),
+    [nodes]
+  );
 
-    // 1. Add loop.item suggestions from Field Mapper targets or Excel columns
-    const fmNode = nodes.find((n) => n.data.nodeType === 'field_mapper');
-    if (fmNode) {
-      out.push({
-        path: 'loop.item',
-        expression: '{{loop.item}}',
-        samplePreview: 'Full mapped JSON object for current row',
-        valueType: 'object',
-      });
-      const cfg = fmNode.data.config as { targetFields?: Array<{ path: string; included?: boolean; type?: string; sampleValue?: unknown }> };
-      for (const f of (cfg.targetFields ?? []).filter((tf) => tf.included !== false)) {
-        out.push({
-          path: `loop.item.${f.path}`,
-          expression: `{{loop.item.${f.path}}}`,
-          samplePreview: f.sampleValue !== undefined ? String(f.sampleValue) : '(mapped field)',
-          valueType: f.type ?? 'string',
-        });
-      }
-    } else {
-      out.push({
-        path: 'loop.item',
-        expression: '{{loop.item}}',
-        samplePreview: 'Current item in loop',
-        valueType: 'object',
-      });
-    }
+  const graphEdgesForAnalysis = useMemo(
+    () =>
+      edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        sourceHandle: e.sourceHandle ?? null,
+        targetHandle: e.targetHandle ?? null,
+      })),
+    [edges]
+  );
 
-    const excelNode = nodes.find((n) => n.data.nodeType === 'excel_input');
-    if (excelNode) {
-      const cfg = excelNode.data.config as { columns?: string[]; rows?: Record<string, unknown>[] };
-      for (const col of cfg.columns ?? []) {
-        out.push({
-          path: `loop.originalRow.${col}`,
-          expression: `{{loop.originalRow.${col}}}`,
-          samplePreview: String(cfg.rows?.[0]?.[col] ?? ''),
-          valueType: 'string',
-        });
-      }
-    }
+  const upstreamAnalysis = useMemo(
+    () =>
+      analyzeUpstreamContext(
+        graphNodesForAnalysis,
+        graphEdgesForAnalysis,
+        selectedNodeId,
+        nodeOutputs
+      ),
+    [graphEdgesForAnalysis, graphNodesForAnalysis, nodeOutputs, selectedNodeId]
+  );
 
-    // 2. Add HTTP / other nodes' actual run outputs or common HTTP fields
-    for (const n of nodes) {
-      if (n.id === selectedNodeId) continue;
-      if (nodeOutputs[n.id] !== undefined) {
-        flattenObjectPaths(nodeOutputs[n.id], n.id, 3, out);
-      } else if (n.data.nodeType === 'http_request') {
-        out.push(
-          {
-            path: `${n.id}.status`,
-            expression: `{{${n.id}.status}}`,
-            samplePreview: 'HTTP status code (e.g. 201)',
-            valueType: 'number',
-          },
-          {
-            path: `${n.id}.body.data.id`,
-            expression: `{{${n.id}.body.data.id}}`,
-            samplePreview: 'Response JSON body field',
-            valueType: 'string',
-          }
-        );
-      }
-    }
-
-    return out;
-  }, [nodeOutputs, nodes, selectedNodeId]);
+  const codeUpstreamAnalysis = useMemo(
+    () =>
+      codeModalNodeId
+        ? analyzeUpstreamContext(
+            graphNodesForAnalysis,
+            graphEdgesForAnalysis,
+            codeModalNodeId,
+            nodeOutputs
+          )
+        : undefined,
+    [codeModalNodeId, graphEdgesForAnalysis, graphNodesForAnalysis, nodeOutputs]
+  );
 
   const handleToggleLock = async () => {
     const next = !isLocked;
@@ -1595,7 +1636,7 @@ export default function App() {
               lastOutput={nodeOutputs[selectedNode.id]}
               connections={connections}
               customNodes={customNodes}
-              variableSuggestions={variableSuggestions}
+              upstreamAnalysis={upstreamAnalysis}
               isLocked={isLocked}
               onChangeLabel={(label) => {
                 setNodes((prev) =>
@@ -1622,6 +1663,9 @@ export default function App() {
                 setDirty(true);
               }}
               onRunToNode={() => void requestRun('run_to_node', { targetNodeId: selectedNode.id })}
+              onRunUpstreamNode={(targetId) =>
+                void requestRun('run_to_node', { targetNodeId: targetId })
+              }
               onOpenMapper={() => setMapperModalNodeId(selectedNode.id)}
               onOpenCodeEditor={() => setCodeModalNodeId(selectedNode.id)}
               onInspectCustomNodeDef={(cnId) => {
@@ -1629,6 +1673,7 @@ export default function App() {
                 setPageTab('custom_mcp');
               }}
               onTestFirstRow={() => void requestRun('test_first_row')}
+              onNotify={showToast}
               onClose={() => setSelectedNodeId(null)}
             />
           )}
@@ -1679,6 +1724,7 @@ export default function App() {
           }}
           upstreamItems={codeUpstreamItems}
           upstreamNodes={nodeOutputs}
+          upstreamAnalysis={codeUpstreamAnalysis}
           isLocked={isLocked}
         />
       )}

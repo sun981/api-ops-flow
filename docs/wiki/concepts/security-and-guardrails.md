@@ -1,0 +1,68 @@
+---
+title: Security & Production Guardrails
+type: concept
+updated: 2026-11-25
+source_files:
+  - apps/backend/src/security/crypto.ts
+  - apps/backend/src/services/codeRunner.ts
+  - apps/backend/src/engine/executor.ts
+  - apps/backend/src/routes/mcp.ts
+  - apps/backend/src/routes/workflows.ts
+---
+
+# Security & Production Guardrails
+
+กฎความปลอดภัยต่อไปนี้เป็น **Invariants ที่ห้ามลดระดับเด็ดขาด** (สอดคล้องกับ [AGENTS.md](../../../AGENTS.md))
+
+---
+
+## 1. Secret Encryption & Zero-Leak Audit Masking
+
+ไฟล์หลัก: `apps/backend/src/security/crypto.ts`
+
+- **Encryption at Rest (`AES-256-GCM`):**
+  - Header ของทุก Connection (`connection_envs.headers_encrypted`) และ MCP Bearer Token (`app_settings['mcp_token_encrypted']`) ถูกเข้ารหัสด้วย `encryptText()` ในรูปแบบ `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`
+  - Key derivation: ใช้ `SHA-256(process.env.APP_SECRET_KEY)` หากกำหนดใน env; มิฉะนั้นสร้างไฟล์สุ่ม 32-byte ที่ `<DATA_DIR>/.secret.key` (mode `0600`)
+- **Audit Masking (`maskHeadersForAudit`):**
+  - Header ที่ถูกทำเครื่องหมาย `isSecret: true` **หรือ** ชื่อคีย์ตรงกับ regex `/(key|token|auth|secret|password|cookie|signature)/i` จะถูก mask เป็น `abc****wxyz` (หรือ `******` ถ้าสั้น ≤ 6 ตัวอักษร) ก่อนเขียนลง `execution_item_logs` หรือส่งกลับจาก `/api/schema/fetch-sample`
+- **Secret-Safe Exports & MCP:**
+  - `GET /api/workflows/:id/export` ส่งออกเฉพาะ `connectionRefs[].headerKeys` (ชื่อคีย์เท่านั้น ไม่มีค่า Secret) และรองรับ `?stripRows=true` เพื่อล้างข้อมูลแถว Excel (PII)
+  - MCP `list_connections` ส่งคืนเฉพาะชื่อ `headerKeys` เช่นเดียวกัน
+
+---
+
+## 2. Isolated Code Sandbox (`apps/backend/src/services/codeRunner.ts`)
+
+ทั้งโหนด `code` และ `custom_node` รันโค้ดผู้ใช้ใน child process แยก ไม่รัน `eval` ใน main Fastify process:
+
+| Runtime | Command | Env Passed | Protections |
+| :--- | :--- | :--- | :--- |
+| **JavaScript** | `process.execPath` (`node -e ...`) | `{ NODE_NO_WARNINGS: '1', TZ }` *(stripped — ไม่มี `APP_SECRET_KEY`)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `MAX_OUTPUT_BYTES` (15 MB) |
+| **Python 3** | `python3 -I -c ...` *(isolated mode)* | `{ PYTHONIOENCODING: 'utf-8', PATH }` *(stripped)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `MAX_OUTPUT_BYTES` (15 MB) |
+
+---
+
+## 3. Production (`PROD`) Execution Guardrails
+
+บังคับใช้ใน Backend `startWorkflowExecution()` (`apps/backend/src/engine/executor.ts`) — ไม่ใช่แค่ฝั่ง UI:
+
+1. **Human-in-the-Loop Approval Gate:**
+   - เมื่อ `env === 'PROD'`, หาก `workflow.reviewStatus !== 'approved'` หรือมี `custom_node` ใดในกราฟที่ `reviewStatus !== 'approved'` → **Reject ทันที (`HTTP 400`)**
+2. **Explicit Confirmation Gate (`HTTP 409`):**
+   - `inspectProdRisk()` ตรวจหาโหนด `http_request` ที่จะถูกรันและใช้ method `POST`/`PUT`/`PATCH`/`DELETE`
+   - หากพบและไม่ได้ส่ง `confirmProd: true` → คืน **`HTTP 409`** พร้อม `requiresProdConfirmation: true` และรายการ `mutatingActions` ให้ UI แสดง `ProdConfirmModal`
+3. **Run-Only Lock Mode (`workflows.isLocked`):**
+   - เมื่อล็อก Canvas ผู้ปฏิบัติงานอัปโหลดไฟล์ Excel / กรอก Manual Form และสั่งรันได้ แต่ไม่สามารถแก้โครงสร้างกราฟ URL หรือโค้ดได้
+
+---
+
+## 4. MCP Server Guardrails (`apps/backend/src/routes/mcp.ts`)
+
+- **Authentication:** ทุก `POST /mcp` ต้องตรวจ `mcp_enabled === true` และ `Authorization: Bearer <token>` เทียบกับ token ที่ถอดรหัสจาก `app_settings` (ไม่ผ่านคืน `401` / `403`)
+- **Strict `PROD` Block:** Tool `fetch_schema_sample`, `run_workflow_dev`, และ `patch_execution_item` อนุญาตเฉพาะ `DEV` / `UAT` เท่านั้น — ถ้าส่ง `env: 'PROD'` จะคืน `isError: true` ทันที
+- **Mandatory Pending Review:** ทุก Custom Node หรือ Workflow ที่สร้าง/แก้ไขผ่าน MCP (`create_custom_node_draft`, `update_custom_node_draft`, `create_or_update_workflow_draft`) ถูกบังคับตั้งค่า `reviewStatus = 'pending_review'` และ `createdBy = 'mcp-agent'` เสมอ
+
+### Related Pages
+- [REST API & MCP Reference](../architecture/api-and-mcp-reference.md)
+- [Execution Engine & Nested Loops](./execution-and-nested-loops.md)
+- [Database & Storage](../architecture/database-and-storage.md)

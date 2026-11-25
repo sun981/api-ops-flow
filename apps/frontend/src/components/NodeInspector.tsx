@@ -1,35 +1,46 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   ArrowRightLeft,
+  Check,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Code2,
+  Copy,
   ExternalLink,
   FileUp,
   Play,
   Plus,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  CodeNodeConfig,
-  Connection,
-  CustomNodeDefinition,
-  CustomNodeInstanceConfig,
-  ExcelInputConfig,
-  ExportExcelConfig,
-  FieldMapperConfig,
-  HttpRequestConfig,
-  IfConditionConfig,
-  LoopConfig,
-  ManualFormConfig,
-  MergeConfig,
-  NodeType,
-  VariableSuggestion,
+import type { Completion } from '@codemirror/autocomplete';
+import {
+  describeExpressionReferences,
+  resolveJsonTemplate,
+  type CodeNodeConfig,
+  type Connection,
+  type CustomNodeDefinition,
+  type CustomNodeInstanceConfig,
+  type ExcelInputConfig,
+  type ExportExcelConfig,
+  type FieldMapperConfig,
+  type HttpRequestConfig,
+  type IfConditionConfig,
+  type LoopConfig,
+  type ManualFormConfig,
+  type MergeConfig,
+  type NodeType,
+  type UpstreamAnalysisResult,
+  type VariableNodeGroup,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { NODE_META } from './WorkflowNodeCard';
 import { VariablePickerPopover } from './VariablePickerPopover';
-import { SyntaxEditor } from './SyntaxEditor';
+import { ExpressionInput } from './ExpressionInput';
+import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
 
 interface NodeInspectorProps {
   nodeId: string;
@@ -39,16 +50,18 @@ interface NodeInspectorProps {
   lastOutput: unknown;
   connections: Connection[];
   customNodes: CustomNodeDefinition[];
-  variableSuggestions: VariableSuggestion[];
+  upstreamAnalysis: UpstreamAnalysisResult;
   isLocked: boolean;
   onChangeLabel: (label: string) => void;
   onChangeConfig: (config: Record<string, unknown>) => void;
   onDeleteNode: () => void;
   onRunToNode: () => void;
+  onRunUpstreamNode: (targetNodeId: string) => void;
   onOpenMapper: () => void;
   onOpenCodeEditor: () => void;
   onInspectCustomNodeDef: (customNodeId: string) => void;
   onTestFirstRow: () => void;
+  onNotify?: (message: string) => void;
   onClose: () => void;
 }
 
@@ -60,30 +73,51 @@ export function NodeInspector({
   lastOutput,
   connections,
   customNodes,
-  variableSuggestions,
+  upstreamAnalysis,
   isLocked,
   onChangeLabel,
   onChangeConfig,
   onDeleteNode,
   onRunToNode,
+  onRunUpstreamNode,
   onOpenMapper,
   onOpenCodeEditor,
   onInspectCustomNodeDef,
   onTestFirstRow,
+  onNotify,
   onClose,
 }: NodeInspectorProps) {
-  const [tab, setTab] = useState<'config' | 'output'>('config');
+  const [tab, setTab] = useState<'config' | 'input' | 'output'>('config');
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pasteText, setPasteText] = useState('');
+  const [copiedId, setCopiedId] = useState(false);
+  const [copiedExpr, setCopiedExpr] = useState<string | null>(null);
+  const [collapsedInputGroups, setCollapsedInputGroups] = useState<Record<string, boolean>>({});
   const lastUploadedFileRef = useRef<File | null>(null);
+  const jsonEditorRef = useRef<SyntaxEditorHandle | null>(null);
 
   const meta = NODE_META[nodeType];
   const Icon = meta.icon;
 
   // Allow excel_input upload even when Run-Only lock is enabled (operators upload new Excel!)
   const configReadOnly = isLocked && nodeType !== 'excel_input' && nodeType !== 'manual_form';
+
+  const jsonCompletions = useMemo<Completion[]>(() => {
+    return upstreamAnalysis.flatSuggestions.map((s) => ({
+      label: s.expression,
+      type: 'variable',
+      detail: `${s.sourceNodeLabel ?? 'Upstream'} · ${s.samplePreview}`,
+    }));
+  }, [upstreamAnalysis.flatSuggestions]);
+
+  const handleCopyExpr = (expr: string) => {
+    void navigator.clipboard?.writeText(expr);
+    setCopiedExpr(expr);
+    onNotify?.(`Copied ${expr}`);
+    setTimeout(() => setCopiedExpr((cur) => (cur === expr ? null : cur)), 1400);
+  };
 
   const handleExcelFile = async (file: File, sheet?: string) => {
     setUploading(true);
@@ -135,6 +169,23 @@ export function NodeInspector({
     setPasteText('');
   };
 
+  const renderGroupIcon = (group: VariableNodeGroup) => {
+    if (group.nodeType === 'input_scope') {
+      return (
+        <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded border border-cyan-500/40 bg-cyan-500/15 text-cyan-300">
+          <ArrowDownToLine className="h-3 w-3" />
+        </div>
+      );
+    }
+    const m = NODE_META[group.nodeType];
+    const GIcon = m.icon;
+    return (
+      <div className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${m.badgeBg}`}>
+        <GIcon className="h-3 w-3" />
+      </div>
+    );
+  };
+
   return (
     <div className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900">
       {/* Header */}
@@ -145,14 +196,31 @@ export function NodeInspector({
           </div>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-white">{meta.title}</div>
-            <div className="font-mono text-[10px] text-slate-400">ID: {nodeId}</div>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(nodeId);
+                setCopiedId(true);
+                onNotify?.(`Copied node ID: ${nodeId}`);
+                setTimeout(() => setCopiedId(false), 1200);
+              }}
+              title="Click to copy Node ID"
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400 hover:text-indigo-300"
+            >
+              <span>ID: {nodeId}</span>
+              {copiedId ? (
+                <Check className="h-2.5 w-2.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-2.5 w-2.5 opacity-60" />
+              )}
+            </button>
           </div>
         </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={onRunToNode}
-            title="Run up to this node (Debug)"
+            title="Run up to this node (Debug — runs Row 1 safely if inside a Loop)"
             className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
           >
             <Play className="h-3 w-3" />
@@ -178,12 +246,12 @@ export function NodeInspector({
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex border-b border-slate-800 bg-slate-950/60 px-4 text-xs">
+      {/* Tabs (n8n-style: Config | Upstream Input | Last Output) */}
+      <div className="flex border-b border-slate-800 bg-slate-950/60 px-3 text-xs">
         <button
           type="button"
           onClick={() => setTab('config')}
-          className={`border-b-2 px-3 py-2 font-medium transition ${
+          className={`border-b-2 px-2.5 py-2 font-medium transition ${
             tab === 'config'
               ? 'border-indigo-500 text-white'
               : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -193,20 +261,174 @@ export function NodeInspector({
         </button>
         <button
           type="button"
+          onClick={() => setTab('input')}
+          className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
+            tab === 'input'
+              ? 'border-cyan-400 text-white'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          Upstream
+          {upstreamAnalysis.groups.length > 0 && (
+            <span className="rounded-full bg-cyan-500/20 px-1.5 py-0.2 font-mono text-[10px] text-cyan-300">
+              {upstreamAnalysis.groups.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
           onClick={() => setTab('output')}
-          className={`border-b-2 px-3 py-2 font-medium transition ${
+          className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
             tab === 'output'
               ? 'border-emerald-500 text-white'
               : 'border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
-          Last Output
+          Output
+          {lastOutput !== undefined && lastOutput !== null && (
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          )}
         </button>
       </div>
 
       {/* Body */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
-        {tab === 'output' ? (
+        {tab === 'input' ? (
+          <div className="space-y-3">
+            {/* Chain Breadcrumb */}
+            {upstreamAnalysis.chainPath.length > 0 && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Data Flow Chain
+                </div>
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  {upstreamAnalysis.chainPath.map((step, idx) => (
+                    <span key={step.id} className="inline-flex items-center gap-1">
+                      {idx > 0 && <span className="text-slate-600">→</span>}
+                      <span
+                        title={`${step.label} (${step.id})`}
+                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                          step.hasLiveData
+                            ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200'
+                            : 'border-slate-700 bg-slate-900 text-slate-300'
+                        }`}
+                      >
+                        {step.label}
+                      </span>
+                    </span>
+                  ))}
+                  <span className="text-slate-600">→</span>
+                  <span className="rounded-md border border-indigo-500/50 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
+                    {label}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {upstreamAnalysis.groups.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-400">
+                <div className="mb-1 font-semibold text-slate-200">ยังไม่มีโหนดต้นน้ำเชื่อมต่อเข้ามา</div>
+                <div className="text-[11px] text-slate-500">
+                  ต่อเส้นจากโหนดก่อนหน้า (เช่น A → B → C) เพื่อดูข้อมูลและคลิกคัดลอกตัวแปรจากโหนดต้นน้ำทุกตัวได้ที่นี่
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="text-[11px] text-slate-400">
+                  คลิกที่ฟิลด์ใดก็ได้เพื่อคัดลอก Expression (เช่น <code className="text-indigo-300">{'{{node.field}}'}</code>) ไปใช้ในโหนดนี้
+                </div>
+                {upstreamAnalysis.groups.map((group) => {
+                  const isCollapsed = Boolean(collapsedInputGroups[group.id]);
+                  return (
+                    <div
+                      key={group.id}
+                      className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70"
+                    >
+                      <div
+                        onClick={() =>
+                          setCollapsedInputGroups((prev) => ({
+                            ...prev,
+                            [group.id]: !prev[group.id],
+                          }))
+                        }
+                        className="flex cursor-pointer items-center justify-between gap-2 bg-slate-900/90 px-2.5 py-2 hover:bg-slate-800/70"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          {isCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                          )}
+                          {renderGroupIcon(group)}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-[11px] font-semibold text-slate-100">
+                                {group.title}
+                              </span>
+                              {group.hasLiveData && (
+                                <span
+                                  title="Live output loaded"
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                                />
+                              )}
+                            </div>
+                            {group.subtitle && (
+                              <div className="truncate font-mono text-[9.5px] text-slate-500">
+                                {group.subtitle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {!group.hasLiveData && group.nodeId && group.kind === 'upstream_node' && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRunUpstreamNode(group.nodeId!);
+                            }}
+                            title={`Run up to "${group.title}"`}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                          >
+                            <Play className="h-2.5 w-2.5" /> Run
+                          </button>
+                        )}
+                      </div>
+
+                      {!isCollapsed && (
+                        <div className="divide-y divide-slate-800/40 p-1.5">
+                          {group.suggestions.map((s) => (
+                            <button
+                              key={s.path}
+                              type="button"
+                              onClick={() => handleCopyExpr(s.expression)}
+                              title={`Click to copy ${s.expression}`}
+                              className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-indigo-500/15"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-mono text-[11px] font-medium text-indigo-200 group-hover:text-white">
+                                  {s.fieldPath || s.path}
+                                </div>
+                                <div className="truncate text-[10px] text-emerald-300/90">
+                                  {s.samplePreview}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
+                                  {copiedExpr === s.expression ? 'Copied!' : s.expression}
+                                </span>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        ) : tab === 'output' ? (
           lastOutput !== undefined && lastOutput !== null ? (
             <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
               {JSON.stringify(lastOutput, null, 2)}
@@ -667,21 +889,10 @@ export function NodeInspector({
                             const currentVal = params[p.name] ?? p.defaultValue ?? '';
                             return (
                               <div key={p.name}>
-                                <div className="mb-1 flex items-center justify-between">
-                                  <label className="text-[11px] text-slate-300">
-                                    {p.label || p.name}{' '}
-                                    {p.required && <span className="text-rose-400">*</span>}
-                                  </label>
-                                  {p.type === 'string' && (
-                                    <VariablePickerPopover
-                                      suggestions={variableSuggestions}
-                                      onInsert={(expr) =>
-                                        setParamVal(p.name, `${String(currentVal)}${expr}`)
-                                      }
-                                      buttonLabel="{x}"
-                                    />
-                                  )}
-                                </div>
+                                <label className="mb-1 block text-[11px] text-slate-300">
+                                  {p.label || p.name}{' '}
+                                  {p.required && <span className="text-rose-400">*</span>}
+                                </label>
                                 {p.type === 'boolean' ? (
                                   <label className="inline-flex items-center gap-2 text-slate-200">
                                     <input
@@ -722,9 +933,19 @@ export function NodeInspector({
                                     readOnly={configReadOnly}
                                     height="120px"
                                   />
+                                ) : p.type === 'string' ? (
+                                  <ExpressionInput
+                                    value={String(currentVal)}
+                                    onChange={(next) => setParamVal(p.name, next)}
+                                    analysis={upstreamAnalysis}
+                                    onRunUpstreamNode={onRunUpstreamNode}
+                                    insertMode="cursor"
+                                    disabled={configReadOnly}
+                                    placeholder={p.description || p.defaultValue}
+                                  />
                                 ) : (
                                   <input
-                                    type={p.type === 'number' ? 'number' : 'text'}
+                                    type="number"
                                     value={String(currentVal)}
                                     disabled={configReadOnly}
                                     onChange={(e) => setParamVal(p.name, e.target.value)}
@@ -808,21 +1029,18 @@ export function NodeInspector({
                   </div>
 
                   <div>
-                    <div className="mb-1 flex items-center justify-between">
-                      <label className="text-[11px] text-slate-400">
-                        Custom Source Array (optional)
-                      </label>
-                      <VariablePickerPopover
-                        suggestions={variableSuggestions}
-                        onInsert={(expr) => onChangeConfig({ ...cfg, sourceExpression: expr })}
-                      />
-                    </div>
-                    <input
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Custom Source Array (optional)
+                    </label>
+                    <ExpressionInput
                       value={cfg.sourceExpression ?? ''}
+                      onChange={(next) => onChangeConfig({ ...cfg, sourceExpression: next })}
+                      analysis={upstreamAnalysis}
+                      onRunUpstreamNode={onRunUpstreamNode}
+                      insertMode="replace"
                       disabled={configReadOnly}
-                      onChange={(e) => onChangeConfig({ ...cfg, sourceExpression: e.target.value })}
                       placeholder="Auto from upstream node (leave blank)"
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                      buttonLabel="Vars"
                     />
                   </div>
                 </div>
@@ -851,34 +1069,26 @@ export function NodeInspector({
                   <div className="space-y-2">
                     {conds.map((c, idx) => (
                       <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
-                        <div className="flex items-center gap-1">
-                          <input
-                            value={c.left}
-                            disabled={configReadOnly}
-                            onChange={(e) =>
-                              onChangeConfig({
-                                ...cfg,
-                                conditions: conds.map((it, i) =>
-                                  i === idx ? { ...it, left: e.target.value } : it
-                                ),
-                              })
-                            }
-                            placeholder="{{http_create_user.status}}"
-                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200"
-                          />
-                          <VariablePickerPopover
-                            suggestions={variableSuggestions}
-                            onInsert={(expr) =>
-                              onChangeConfig({
-                                ...cfg,
-                                conditions: conds.map((it, i) =>
-                                  i === idx ? { ...it, left: expr } : it
-                                ),
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="flex items-center gap-1.5">
+                        <ExpressionInput
+                          value={c.left}
+                          disabled={configReadOnly}
+                          onChange={(next) =>
+                            onChangeConfig({
+                              ...cfg,
+                              conditions: conds.map((it, i) =>
+                                i === idx ? { ...it, left: next } : it
+                              ),
+                            })
+                          }
+                          analysis={upstreamAnalysis}
+                          onRunUpstreamNode={onRunUpstreamNode}
+                          insertMode="replace"
+                          placeholder="{{input.status}} or {{nodeA.body.id}}"
+                          buttonLabel="Vars"
+                          inputClassName="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
+                        />
+
+                        <div className="flex items-start gap-1.5">
                           <select
                             value={c.operator}
                             disabled={configReadOnly}
@@ -905,19 +1115,24 @@ export function NodeInspector({
                             <option value="is_not_empty">is not empty</option>
                           </select>
                           {c.operator !== 'is_empty' && c.operator !== 'is_not_empty' && (
-                            <input
+                            <ExpressionInput
                               value={c.right}
                               disabled={configReadOnly}
-                              onChange={(e) =>
+                              onChange={(next) =>
                                 onChangeConfig({
                                   ...cfg,
                                   conditions: conds.map((it, i) =>
-                                    i === idx ? { ...it, right: e.target.value } : it
+                                    i === idx ? { ...it, right: next } : it
                                   ),
                                 })
                               }
-                              placeholder="200..299"
-                              className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200"
+                              analysis={upstreamAnalysis}
+                              onRunUpstreamNode={onRunUpstreamNode}
+                              insertMode="cursor"
+                              placeholder="200..299 or {{expr}}"
+                              buttonLabel="{x}"
+                              className="min-w-0 flex-1"
+                              inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200 outline-none focus:border-indigo-500"
                             />
                           )}
                           {!configReadOnly && (
@@ -929,7 +1144,7 @@ export function NodeInspector({
                                   conditions: conds.filter((_, i) => i !== idx),
                                 })
                               }
-                              className="text-slate-500 hover:text-rose-400"
+                              className="mt-1 text-slate-500 hover:text-rose-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -994,7 +1209,7 @@ export function NodeInspector({
                       )}
                     </div>
                     {extras.map((ef, idx) => (
-                      <div key={idx} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950 p-2">
+                      <div key={idx} className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-2">
                         <div className="flex items-center gap-1">
                           <input
                             value={ef.key}
@@ -1025,33 +1240,24 @@ export function NodeInspector({
                             </button>
                           )}
                         </div>
-                        <div className="flex items-center gap-1">
-                          <input
-                            value={ef.expression}
-                            disabled={configReadOnly}
-                            onChange={(e) =>
-                              onChangeConfig({
-                                ...cfg,
-                                extraFields: extras.map((it, i) =>
-                                  i === idx ? { ...it, expression: e.target.value } : it
-                                ),
-                              })
-                            }
-                            placeholder="{{http_create_user.body.data.id}}"
-                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200"
-                          />
-                          <VariablePickerPopover
-                            suggestions={variableSuggestions}
-                            onInsert={(expr) =>
-                              onChangeConfig({
-                                ...cfg,
-                                extraFields: extras.map((it, i) =>
-                                  i === idx ? { ...it, expression: expr } : it
-                                ),
-                              })
-                            }
-                          />
-                        </div>
+                        <ExpressionInput
+                          value={ef.expression}
+                          disabled={configReadOnly}
+                          onChange={(next) =>
+                            onChangeConfig({
+                              ...cfg,
+                              extraFields: extras.map((it, i) =>
+                                i === idx ? { ...it, expression: next } : it
+                              ),
+                            })
+                          }
+                          analysis={upstreamAnalysis}
+                          onRunUpstreamNode={onRunUpstreamNode}
+                          insertMode="cursor"
+                          placeholder="{{nodeA.body.data.id}}"
+                          buttonLabel="Vars"
+                          inputClassName="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
+                        />
                       </div>
                     ))}
                   </div>
@@ -1064,6 +1270,27 @@ export function NodeInspector({
               const cfg = config as unknown as HttpRequestConfig;
               const headers = cfg.headers ?? [];
               const queryParams = cfg.queryParams ?? [];
+              const isInsideLoop = upstreamAnalysis.enclosingLoops.length > 0;
+              const parentIsHttp = upstreamAnalysis.immediateParent?.type === 'http_request';
+
+              // Live JSON Template preview
+              const jsonRefs =
+                cfg.bodyMode === 'json' && (cfg.rawBody ?? '').includes('{{')
+                  ? describeExpressionReferences(cfg.rawBody ?? '', upstreamAnalysis)
+                  : [];
+              let jsonPreviewText: string | null = null;
+              let jsonPreviewErr: string | null = null;
+              if (cfg.bodyMode === 'json' && jsonRefs.length > 0) {
+                try {
+                  const resolved = resolveJsonTemplate(
+                    cfg.rawBody ?? '{}',
+                    upstreamAnalysis.previewContext
+                  );
+                  jsonPreviewText = JSON.stringify(resolved, null, 2);
+                } catch (err) {
+                  jsonPreviewErr = err instanceof Error ? err.message : 'Invalid JSON template';
+                }
+              }
 
               return (
                 <div className="space-y-3">
@@ -1088,34 +1315,32 @@ export function NodeInspector({
                     </select>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <select
-                      value={cfg.method ?? 'POST'}
-                      disabled={configReadOnly}
-                      onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
-                    >
-                      {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="col-span-2 flex items-center gap-1">
-                      <input
-                        value={cfg.path ?? ''}
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <select
+                        value={cfg.method ?? 'POST'}
                         disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, path: e.target.value })}
-                        placeholder="/api/v1/users"
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                      <VariablePickerPopover
-                        suggestions={variableSuggestions}
-                        onInsert={(expr) =>
-                          onChangeConfig({ ...cfg, path: `${cfg.path ?? ''}${expr}` })
-                        }
-                        buttonLabel="{x}"
-                      />
+                        onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
+                      >
+                        {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="col-span-2">
+                        <ExpressionInput
+                          value={cfg.path ?? ''}
+                          disabled={configReadOnly}
+                          onChange={(next) => onChangeConfig({ ...cfg, path: next })}
+                          analysis={upstreamAnalysis}
+                          onRunUpstreamNode={onRunUpstreamNode}
+                          insertMode="cursor"
+                          placeholder="/api/v1/users/{{nodeA.body.id}}"
+                          buttonLabel="{x}"
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -1133,49 +1358,152 @@ export function NodeInspector({
                               cfg.bodyMode === bm ? 'bg-sky-600 font-semibold text-white' : 'text-slate-400'
                             }`}
                           >
-                            {bm === 'mapped' ? 'Mapped Item' : bm === 'json' ? 'JSON Template' : 'None'}
+                            {bm === 'mapped' ? 'Object Expr' : bm === 'json' ? 'JSON Template' : 'None'}
                           </button>
                         ))}
                       </div>
 
                       {cfg.bodyMode === 'mapped' && (
-                        <div className="flex items-center gap-1">
-                          <input
-                            value={cfg.bodyExpression ?? '{{loop.item}}'}
+                        <div className="space-y-1.5">
+                          <ExpressionInput
+                            value={cfg.bodyExpression ?? '{{input}}'}
                             disabled={configReadOnly}
-                            onChange={(e) =>
-                              onChangeConfig({ ...cfg, bodyExpression: e.target.value })
+                            onChange={(next) =>
+                              onChangeConfig({ ...cfg, bodyExpression: next })
                             }
-                            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-indigo-200"
+                            analysis={upstreamAnalysis}
+                            onRunUpstreamNode={onRunUpstreamNode}
+                            insertMode="replace"
+                            placeholder="{{input}} or pick any upstream node"
+                            buttonLabel="Pick"
+                            inputClassName="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-indigo-200 outline-none focus:border-indigo-500"
                           />
-                          <VariablePickerPopover
-                            suggestions={variableSuggestions}
-                            onInsert={(expr) => onChangeConfig({ ...cfg, bodyExpression: expr })}
-                          />
+                          {!configReadOnly && (
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="text-slate-500">Quick:</span>
+                              {upstreamAnalysis.immediateParent && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeConfig({ ...cfg, bodyExpression: '{{input}}' })
+                                  }
+                                  className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                                    (cfg.bodyExpression ?? '{{input}}') === '{{input}}'
+                                      ? 'border-cyan-500/60 bg-cyan-500/20 text-cyan-200'
+                                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {'{{input}}'} ({upstreamAnalysis.immediateParent.label})
+                                </button>
+                              )}
+                              {parentIsHttp && upstreamAnalysis.immediateParent && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeConfig({
+                                      ...cfg,
+                                      bodyExpression: `{{${upstreamAnalysis.immediateParent!.id}.body}}`,
+                                    })
+                                  }
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-slate-400 hover:border-sky-500/50 hover:text-sky-200"
+                                >
+                                  Prev Body
+                                </button>
+                              )}
+                              {isInsideLoop && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeConfig({ ...cfg, bodyExpression: '{{loop.item}}' })
+                                  }
+                                  className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                                    cfg.bodyExpression === '{{loop.item}}'
+                                      ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
+                                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-amber-200'
+                                  }`}
+                                >
+                                  {'{{loop.item}}'}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
                       {cfg.bodyMode === 'json' && (
-                        <div className="space-y-1">
-                          <div className="flex justify-end">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] text-slate-400">
+                            <span>พิมพ์ {'{{'} เพื่อ Autocomplete หรือกดปุ่มแทรกที่เคอร์เซอร์</span>
                             <VariablePickerPopover
-                              suggestions={variableSuggestions}
-                              onInsert={(expr) =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  rawBody: `${cfg.rawBody ?? ''}${expr}`,
-                                })
-                              }
-                              buttonLabel="Insert Variable"
+                              groups={upstreamAnalysis.groups}
+                              chainPath={upstreamAnalysis.chainPath}
+                              onRunUpstreamNode={onRunUpstreamNode}
+                              disabled={configReadOnly}
+                              onInsert={(expr) => {
+                                if (jsonEditorRef.current) {
+                                  jsonEditorRef.current.insertAtCursor(expr);
+                                } else {
+                                  onChangeConfig({
+                                    ...cfg,
+                                    rawBody: `${cfg.rawBody ?? ''}${expr}`,
+                                  });
+                                }
+                              }}
+                              buttonLabel="Insert Var"
                             />
                           </div>
                           <SyntaxEditor
+                            ref={jsonEditorRef}
                             value={cfg.rawBody ?? '{}'}
                             onChange={(next) => onChangeConfig({ ...cfg, rawBody: next })}
                             language="json"
                             readOnly={configReadOnly}
+                            completions={jsonCompletions}
                             height="180px"
                           />
+
+                          {/* Source Attribution & Resolved JSON Preview */}
+                          {jsonRefs.length > 0 && (
+                            <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2">
+                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                <span className="text-slate-500">Sources:</span>
+                                {jsonRefs.map((r, i) => (
+                                  <span
+                                    key={`${r.raw}_${i}`}
+                                    title={`{{${r.raw}}}`}
+                                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 ${
+                                      r.isUnknownNode
+                                        ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                        : r.isResolved
+                                          ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-200'
+                                          : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                                    }`}
+                                  >
+                                    <span>{r.sourceLabel}</span>
+                                    <span className="text-slate-500">›</span>
+                                    <span className="font-mono text-[9.5px]">{r.fieldPath}</span>
+                                  </span>
+                                ))}
+                              </div>
+
+                              {jsonPreviewErr ? (
+                                <div className="text-[10px] text-rose-300">
+                                  JSON Preview Error: {jsonPreviewErr}
+                                </div>
+                              ) : (
+                                jsonPreviewText && (
+                                  <div>
+                                    <div className="mb-1 flex items-center gap-1 text-[10px] font-medium text-emerald-400">
+                                      <Sparkles className="h-2.5 w-2.5" /> Live Payload Preview
+                                    </div>
+                                    <pre className="max-h-32 overflow-auto rounded-lg border border-slate-800 bg-slate-900/90 p-2 font-mono text-[10px] text-emerald-300">
+                                      {jsonPreviewText}
+                                    </pre>
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1201,7 +1529,7 @@ export function NodeInspector({
                       )}
                     </div>
                     {queryParams.map((q, idx) => (
-                      <div key={idx} className="mb-1 flex items-center gap-1">
+                      <div key={idx} className="mb-1.5 flex items-start gap-1">
                         <input
                           value={q.key}
                           disabled={configReadOnly}
@@ -1214,21 +1542,26 @@ export function NodeInspector({
                             })
                           }
                           placeholder="key"
-                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                          className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
                         />
-                        <input
+                        <ExpressionInput
                           value={q.value}
                           disabled={configReadOnly}
-                          onChange={(e) =>
+                          onChange={(next) =>
                             onChangeConfig({
                               ...cfg,
                               queryParams: queryParams.map((it, i) =>
-                                i === idx ? { ...it, value: e.target.value } : it
+                                i === idx ? { ...it, value: next } : it
                               ),
                             })
                           }
+                          analysis={upstreamAnalysis}
+                          onRunUpstreamNode={onRunUpstreamNode}
+                          insertMode="cursor"
                           placeholder="value or {{expr}}"
-                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                          buttonLabel="{x}"
+                          className="min-w-0 flex-1"
+                          inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
                         />
                         {!configReadOnly && (
                           <button
@@ -1239,7 +1572,7 @@ export function NodeInspector({
                                 queryParams: queryParams.filter((_, i) => i !== idx),
                               })
                             }
-                            className="text-slate-500 hover:text-rose-400"
+                            className="mt-1 text-slate-500 hover:text-rose-400"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -1268,7 +1601,7 @@ export function NodeInspector({
                       )}
                     </div>
                     {headers.map((h, idx) => (
-                      <div key={idx} className="mb-1 flex items-center gap-1">
+                      <div key={idx} className="mb-1.5 flex items-start gap-1">
                         <input
                           value={h.key}
                           disabled={configReadOnly}
@@ -1281,21 +1614,26 @@ export function NodeInspector({
                             })
                           }
                           placeholder="Header"
-                          className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
                         />
-                        <input
+                        <ExpressionInput
                           value={h.value}
                           disabled={configReadOnly}
-                          onChange={(e) =>
+                          onChange={(next) =>
                             onChangeConfig({
                               ...cfg,
                               headers: headers.map((it, i) =>
-                                i === idx ? { ...it, value: e.target.value } : it
+                                i === idx ? { ...it, value: next } : it
                               ),
                             })
                           }
-                          placeholder="Value"
-                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                          analysis={upstreamAnalysis}
+                          onRunUpstreamNode={onRunUpstreamNode}
+                          insertMode="cursor"
+                          placeholder="Bearer {{nodeA.body.token}}"
+                          buttonLabel="{x}"
+                          className="min-w-0 flex-1"
+                          inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
                         />
                         {!configReadOnly && (
                           <button
@@ -1306,7 +1644,7 @@ export function NodeInspector({
                                 headers: headers.filter((_, i) => i !== idx),
                               })
                             }
-                            className="text-slate-500 hover:text-rose-400"
+                            className="mt-1 text-slate-500 hover:text-rose-400"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -1440,7 +1778,7 @@ export function NodeInspector({
                             })
                           }
                           placeholder="Column title"
-                          className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
+                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
                         />
                         <input
                           value={ex.path}
@@ -1454,7 +1792,25 @@ export function NodeInspector({
                             })
                           }
                           placeholder="body.data.id"
-                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
+                          className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
+                        />
+                        <VariablePickerPopover
+                          groups={upstreamAnalysis.groups}
+                          chainPath={upstreamAnalysis.chainPath}
+                          disabled={configReadOnly}
+                          buttonLabel="{x}"
+                          onInsert={(expr) => {
+                            // Strip {{nodeId. prefix to relative response path (e.g. body.data.id)
+                            const cleaned = expr.replace(/^\{\{\s*|\s*\}\}$/g, '');
+                            const dotIdx = cleaned.indexOf('.');
+                            const relPath = dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
+                            onChangeConfig({
+                              ...cfg,
+                              extractResponseFields: extracts.map((it, i) =>
+                                i === idx ? { ...it, path: relPath } : it
+                              ),
+                            });
+                          }}
                         />
                         {!configReadOnly && (
                           <button

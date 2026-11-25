@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { basicSetup } from 'codemirror';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
@@ -10,6 +10,11 @@ import { json } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 
 export type EditorLanguage = 'javascript' | 'python' | 'json';
+
+export interface SyntaxEditorHandle {
+  insertAtCursor: (text: string) => void;
+  focus: () => void;
+}
 
 interface SyntaxEditorProps {
   value: string;
@@ -87,18 +92,21 @@ function buildCustomTheme(height?: string, minHeight?: string): Extension {
   );
 }
 
-export function SyntaxEditor({
-  value,
-  onChange,
-  language,
-  readOnly = false,
-  height,
-  minHeight,
-  placeholder,
-  completions = [],
-  onRunShortcut,
-  className = '',
-}: SyntaxEditorProps) {
+export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(function SyntaxEditor(
+  {
+    value,
+    onChange,
+    language,
+    readOnly = false,
+    height,
+    minHeight,
+    placeholder,
+    completions = [],
+    onRunShortcut,
+    className = '',
+  },
+  ref
+) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
@@ -113,6 +121,22 @@ export function SyntaxEditor({
   const readOnlyCompartment = useRef(new Compartment());
   const themeCompartment = useRef(new Compartment());
 
+  useImperativeHandle(ref, () => ({
+    insertAtCursor(text: string) {
+      const view = viewRef.current;
+      if (!view) return;
+      const sel = view.state.selection.main;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: text },
+        selection: { anchor: sel.from + text.length },
+      });
+      view.focus();
+    },
+    focus() {
+      viewRef.current?.focus();
+    },
+  }));
+
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -120,6 +144,17 @@ export function SyntaxEditor({
     const workflowCompletionSource = (ctx: CompletionContext) => {
       const list = completionsRef.current;
       if (!list || list.length === 0) return null;
+
+      // Support `{{...` template autocomplete (e.g. inside HTTP JSON Template editor)
+      const braceWord = ctx.matchBefore(/\{\{[^}\n]*/);
+      if (braceWord) {
+        return {
+          from: braceWord.from,
+          options: list,
+          validFor: /^\{\{[^}\n]*\}?\}?$/,
+        };
+      }
+
       const word = ctx.matchBefore(/[\w.$]+/);
       if (!word || (word.from === word.to && !ctx.explicit)) return null;
       return {
@@ -226,4 +261,4 @@ export function SyntaxEditor({
       className={`overflow-hidden rounded-xl border border-slate-700/80 bg-[#090f1d] focus-within:border-indigo-500/80 ${className}`}
     />
   );
-}
+});

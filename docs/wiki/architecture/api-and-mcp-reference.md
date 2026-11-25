@@ -1,0 +1,98 @@
+---
+title: REST API & MCP Reference
+type: architecture
+updated: 2026-11-25
+source_files:
+  - apps/backend/src/server.ts
+  - apps/backend/src/routes/connections.ts
+  - apps/backend/src/routes/workflows.ts
+  - apps/backend/src/routes/executions.ts
+  - apps/backend/src/routes/customNodes.ts
+  - apps/backend/src/routes/code.ts
+  - apps/backend/src/routes/presets.ts
+  - apps/backend/src/routes/excel.ts
+  - apps/backend/src/routes/mcp.ts
+---
+
+# REST API & MCP Reference
+
+Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Server (`/mcp`), และ Frontend SPA (`/`) บนพอร์ต `4000` (body limit 25 MB, multipart upload 20 MB)
+
+---
+
+## 1. REST Endpoints
+
+### Health & Utilities
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Liveness check (`{ ok: true, service, timestamp }`) |
+| `POST` | `/api/excel/parse` | Upload `.xlsx`/`.xls`/`.csv`/`.tsv` (optional sheet) → คืน `columns`, `rows`, `sheets` |
+| `POST` | `/api/schema/fetch-sample` | ยิง `GET` ผ่าน Connection เพื่อสกัด `targetFields`, `dataPath`, `candidatePaths` (mask secret headers เสมอ) |
+
+### Connections & Mapping Presets
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET / POST` | `/api/connections` | แสดงรายการ / สร้าง Connection (encrypt headers ด้วย AES-256-GCM) |
+| `GET / PUT / DELETE` | `/api/connections/:id` | อ่าน / แก้ไข / ลบ Connection |
+| `GET / POST` | `/api/presets` | แสดงรายการ / บันทึก Field Mapping Preset |
+| `DELETE` | `/api/presets/:id` | ลบ Mapping Preset |
+
+### Workflows & Portable JSON Bundle (`schemaVersion: "1.0"`)
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET / POST` | `/api/workflows` | แสดงรายการ / สร้าง Workflow |
+| `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / ลบ Workflow |
+| `POST` | `/api/workflows/:id/duplicate` | คัดลอก Workflow |
+| `POST` | `/api/workflows/:id/review` | อนุมัติหรือปฏิเสธ AI Draft (`approved` / `rejected` + `reviewNote`) |
+| `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
+| `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, นำเข้า Custom Nodes และ auto-remap Connections ตาม ID/ชื่อ |
+
+### Executions & Live Audit
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `POST` | `/api/executions/inspect-risk` | ตรวจจับ Mutating HTTP requests และประมาณจำนวนแถวก่อนยิง `PROD` |
+| `POST` | `/api/executions/run` | เริ่มรัน (`full` / `run_to_node` / `test_first_row` / `retry_failed`) คืน `202` พร้อม `execution` (หรือ `409` หาก PROD ขาด `confirmProd`) |
+| `POST` | `/api/executions/:id/stop` | ส่งสัญญาณ `AbortController.abort()` หยุดการรันทันที |
+| `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time |
+| `GET` | `/api/executions` | ประวัติ Execution ทั้งหมด (Audit Logs) |
+| `GET` | `/api/executions/:id` | รายละเอียดเต็ม (`nodeRuns` + `itemLogs`) |
+| `PATCH` | `/api/executions/:id/items/:itemId` | แก้ `mappedPayload` ของแถวที่ failed เพื่อเตรียม `retry_failed` |
+| `GET` | `/api/executions/:id/export` | ดาวน์โหลดรายงาน `.xlsx` / `.csv` |
+
+### Code Sandbox & Custom Nodes
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/code/runtimes` | ตรวจความพร้อมของ Node.js & Python 3 runtime |
+| `POST` | `/api/code/test` | รันทดสอบ JS / Python ใน sandbox ชั่วคราว |
+| `GET / POST` | `/api/custom-nodes` | รายการ / สร้าง Custom Node |
+| `GET / PUT / DELETE` | `/api/custom-nodes/:id` | อ่าน / แก้ไข / ลบ Custom Node |
+| `POST` | `/api/custom-nodes/:id/test` | ทดสอบ Custom Node กับ `sampleInput` และ `params` |
+| `POST` | `/api/custom-nodes/:id/review` | Human review (`approved` / `rejected`) |
+
+### MCP Settings & Server
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET / PUT` | `/api/mcp/settings` | ดู/เปิด-ปิด MCP Server และอ่าน token |
+| `POST` | `/api/mcp/settings/rotate-token` | หมุนสร้าง `mcp_...` Bearer token ใหม่ |
+| `GET / POST` | `/mcp` | Streamable HTTP JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) |
+
+---
+
+## 2. Built-in MCP Tools (12 Tools at `POST /mcp`)
+
+ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
+
+| Tool | Purpose | Guardrail |
+| :--- | :--- | :--- |
+| `list_connections` | ดู Connection, Base URL และชื่อ `headerKeys` | **ไม่คืนค่า Secret** |
+| `fetch_schema_sample` | ยิง `GET` สกัด Target Fields และ Data Path | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `list_custom_nodes` | ดูรายการ Custom Nodes (กรองตาม `status` ได้) | Read-only |
+| `create_custom_node_draft` | สร้าง Custom Node พร้อม `paramsSchema` | บังคับ `reviewStatus = 'pending_review'` |
+| `update_custom_node_draft` | แก้ไขโค้ด/สคีมาของ Custom Node | รีเซ็ตเป็น `pending_review` เสมอ |
+| `test_custom_node` | รันทดสอบ Custom Node ใน Sandbox | Stripped env + Timeout |
+| `list_workflows` | ดูรายการ Workflow | Read-only |
+| `get_workflow` | อ่าน Workflow Graph JSON เต็ม | Read-only |
+| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph | บังคับ `reviewStatus = 'pending_review'` |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
+| `patch_execution_item` | แก้ payload แถวที่ failed ก่อน `retry_failed` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |

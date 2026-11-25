@@ -7,6 +7,7 @@ import {
   applyFieldMappings,
   CodeNodeConfigSchema,
   CustomNodeInstanceConfigSchema,
+  deriveFlowOutput,
   evaluateIfCondition,
   ExcelInputConfigSchema,
   ExportExcelConfigSchema,
@@ -417,11 +418,11 @@ async function executeHttpRequestNode(
   let requestBody: unknown = undefined;
   if (cfg.method !== 'GET' && cfg.bodyMode !== 'none') {
     if (cfg.bodyMode === 'mapped') {
-      const expr = cfg.bodyExpression?.trim() || '{{loop.item}}';
+      const expr = cfg.bodyExpression?.trim() || '{{input}}';
       requestBody = resolveExpressionValue(expr, runtimeContext);
       if (requestBody === undefined) {
         const loopObj = runtimeContext.loop as { item?: unknown } | undefined;
-        requestBody = loopObj?.item;
+        requestBody = runtimeContext.input ?? loopObj?.item;
       }
     } else if (cfg.bodyMode === 'json') {
       requestBody = resolveJsonTemplate(cfg.rawBody, runtimeContext);
@@ -537,8 +538,39 @@ async function executeGraphAsync(
 ): Promise<void> {
   const executionId = summary.id;
   const nodeOutputs: Record<string, unknown> = {};
+  const topDollarNode: Record<string, unknown> = {};
+  const topFlowOutputs = new Map<string, unknown>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+
+  const buildTopContext = (flowInput: unknown): Record<string, unknown> => ({
+    ...nodeOutputs,
+    $node: topDollarNode,
+    ...(flowInput !== undefined ? { input: flowInput, $input: flowInput } : {}),
+  });
+
+  const extractArrayFromOutput = (srcOutput: unknown): unknown[] => {
+    if (Array.isArray(srcOutput)) return srcOutput;
+    if (srcOutput && typeof srcOutput === 'object') {
+      const src = srcOutput as Record<string, unknown>;
+      if (Array.isArray(src.items)) return src.items;
+      if (Array.isArray(src.rows)) return src.rows;
+      if (Array.isArray(src.item)) return src.item;
+      if (src.body !== undefined) {
+        if (Array.isArray(src.body)) return src.body;
+        if (src.body && typeof src.body === 'object') {
+          const b = src.body as Record<string, unknown>;
+          if (Array.isArray(b.items)) return b.items;
+          if (Array.isArray(b.data)) return b.data;
+          if (b.data && typeof b.data === 'object' && Array.isArray((b.data as Record<string, unknown>).items)) {
+            return (b.data as { items: unknown[] }).items;
+          }
+        }
+      }
+    }
+    return [];
+  };
 
   try {
     // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
@@ -559,16 +591,22 @@ async function executeGraphAsync(
       }
     }
 
-    // Track cumulative run counts for body nodes across nested loop invocations
+    // If run_to_node, compute allowed node set (works both top-level and inside loops!)
+    const allowedNodeIds =
+      summary.mode === 'run_to_node' && summary.targetNodeId
+        ? getUpstreamAncestors(graph, summary.targetNodeId)
+        : new Set(graph.nodes.map((n) => n.id));
+
+    // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
       string,
-      { count: number; failed: number; lastSample: ExecutionItemLog | null }
+      { count: number; failed: number; lastOutput: unknown }
     >();
-    const bumpNestedStat = (nodeId: string, failed: boolean, sample: ExecutionItemLog | null) => {
-      const prev = nestedNodeStats.get(nodeId) ?? { count: 0, failed: 0, lastSample: null };
+    const bumpNestedStat = (nodeId: string, failed: boolean, output: unknown) => {
+      const prev = nestedNodeStats.get(nodeId) ?? { count: 0, failed: 0, lastOutput: undefined };
       prev.count += 1;
       if (failed) prev.failed += 1;
-      if (sample) prev.lastSample = sample;
+      if (output !== undefined) prev.lastOutput = output;
       nestedNodeStats.set(nodeId, prev);
     };
 
@@ -577,6 +615,7 @@ async function executeGraphAsync(
     const executeLoopRecursive = async (
       loopNode: WorkflowNode,
       parentContext: Record<string, unknown>,
+      parentFlowOutputs: Map<string, unknown>,
       primarySrcId: string | undefined,
       primarySrcOutput: unknown,
       depth: number,
@@ -623,25 +662,14 @@ async function executeGraphAsync(
         if (cfg.sourceExpression.trim()) {
           const resolved = resolveExpressionValue(cfg.sourceExpression, parentContext);
           if (Array.isArray(resolved)) rawItems = resolved;
-        } else if (Array.isArray(primarySrcOutput)) {
-          rawItems = primarySrcOutput;
-        } else if (primarySrcOutput && typeof primarySrcOutput === 'object') {
-          const src = primarySrcOutput as {
-            items?: unknown[];
-            rows?: unknown[];
-            item?: unknown;
-            originalRows?: Record<string, unknown>[];
-          };
-          rawItems = Array.isArray(src.items)
-            ? src.items
-            : Array.isArray(src.rows)
-              ? src.rows
-              : Array.isArray(src.item)
-                ? src.item
-                : [];
-          originalRows =
-            src.originalRows ??
-            (primarySrcId ? nodeOriginalRows[primarySrcId] ?? [] : []);
+        } else {
+          rawItems = extractArrayFromOutput(primarySrcOutput);
+          if (primarySrcOutput && typeof primarySrcOutput === 'object' && !Array.isArray(primarySrcOutput)) {
+            const src = primarySrcOutput as { originalRows?: Record<string, unknown>[] };
+            originalRows =
+              src.originalRows ??
+              (primarySrcId ? nodeOriginalRows[primarySrcId] ?? [] : []);
+          }
         }
 
         entries = rawItems.map((item, idx) => ({
@@ -655,7 +683,13 @@ async function executeGraphAsync(
         }));
       }
 
-      if (depth === 0 && summary.mode === 'test_first_row') {
+      const scope = loopScopeMap.get(loopNode.id);
+      const isDebugTargetInThisLoop =
+        summary.mode === 'run_to_node' &&
+        Boolean(summary.targetNodeId) &&
+        Boolean(scope?.bodyNodeIds.includes(summary.targetNodeId!));
+
+      if ((depth === 0 && summary.mode === 'test_first_row') || isDebugTargetInThisLoop) {
         entries = entries.slice(0, 1);
       }
 
@@ -666,11 +700,16 @@ async function executeGraphAsync(
         .where(eq(executions.id, executionId))
         .run();
 
-      const scope = loopScopeMap.get(loopNode.id);
       const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
-      const bodyNodes = graph.nodes.filter((n) => directBodyIds.has(n.id));
+      const bodyNodes = graph.nodes.filter(
+        (n) => directBodyIds.has(n.id) && allowedNodeIds.has(n.id)
+      );
       const bodyEdges = graph.edges.filter(
-        (e) => directBodyIds.has(e.source) && directBodyIds.has(e.target)
+        (e) =>
+          directBodyIds.has(e.source) &&
+          directBodyIds.has(e.target) &&
+          allowedNodeIds.has(e.source) &&
+          allowedNodeIds.has(e.target)
       );
       const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
 
@@ -685,25 +724,38 @@ async function executeGraphAsync(
         if (signal.aborted || autoStoppedReason) return;
 
         const iterPath = `${parentPathPrefix}${depth === 0 ? 'Row' : 'Sub'} ${entry.itemIndex + 1}/${entries.length}`;
+        const iterDollarNode: Record<string, unknown> = {
+          ...((parentContext.$node as Record<string, unknown> | undefined) ?? {}),
+        };
+        const iterFlowOutputs = new Map<string, unknown>(parentFlowOutputs);
+
+        const loopState = {
+          item: entry.item,
+          index: entry.itemIndex,
+          rowNumber: entry.itemIndex + 1,
+          total: entries.length,
+          originalRow: entry.originalRow,
+          depth,
+        };
+        iterDollarNode[loopNode.id] = loopState;
+        iterDollarNode[loopNode.data.label] = loopState;
+        iterFlowOutputs.set(loopNode.id, entry.item);
+
         const iterContext: Record<string, unknown> = {
           ...parentContext,
+          $node: iterDollarNode,
           ...(parentContext.loop ? { parentLoop: parentContext.loop } : {}),
-          loop: {
-            item: entry.item,
-            index: entry.itemIndex,
-            rowNumber: entry.itemIndex + 1,
-            total: entries.length,
-            originalRow: entry.originalRow,
-            depth,
-          },
-          [loopNode.id]: {
-            item: entry.item,
-            index: entry.itemIndex,
-            rowNumber: entry.itemIndex + 1,
-            total: entries.length,
-            originalRow: entry.originalRow,
-            depth,
-          },
+          loop: loopState,
+          [loopNode.id]: loopState,
+          input: entry.item,
+          $input: entry.item,
+        };
+
+        const recordIterOutput = (bNode: WorkflowNode, outVal: unknown, flowVal: unknown) => {
+          iterContext[bNode.id] = outVal;
+          iterDollarNode[bNode.id] = outVal;
+          iterDollarNode[bNode.data.label] = outVal;
+          iterFlowOutputs.set(bNode.id, flowVal);
         };
 
         const iterSkipped = new Set<string>();
@@ -720,24 +772,34 @@ async function executeGraphAsync(
 
           // Transitive branch pruning: skip if not directly fed by Loop and ALL incoming body edges are skipped/disabled
           const directFromLoop = graph.edges.some(
-            (e) => e.source === loopNode.id && e.target === bNode.id
+            (e) => e.source === loopNode.id && e.sourceHandle !== 'done' && e.target === bNode.id
           );
           const incomingInBody = bodyEdges.filter((e) => e.target === bNode.id);
+          const activeIncomingInBody = incomingInBody.filter(
+            (e) => !iterSkipped.has(e.source) && !iterDisabledEdges.has(e.id)
+          );
           if (
             !directFromLoop &&
             incomingInBody.length > 0 &&
-            incomingInBody.every(
-              (e) => iterSkipped.has(e.source) || iterDisabledEdges.has(e.id)
-            )
+            activeIncomingInBody.length === 0
           ) {
             iterSkipped.add(bNode.id);
             continue;
           }
 
+          // Resolve flowing input (`{{input}}` / `{{$input}}`) from immediate active upstream node
+          const activeSrcEdge = activeIncomingInBody[0];
+          const activeSrcId = activeSrcEdge?.source ?? (directFromLoop ? loopNode.id : undefined);
+          const activeSrcNode = activeSrcId ? nodeById.get(activeSrcId) : undefined;
+          const stepInput =
+            activeSrcId !== undefined && iterFlowOutputs.has(activeSrcId)
+              ? iterFlowOutputs.get(activeSrcId)
+              : entry.item;
+          iterContext.input = stepInput;
+          iterContext.$input = stepInput;
+
           const stepStartedMs = Date.now();
-          const currentItemHint = summarizeDataPreview(
-            (iterContext.loop as { item?: unknown } | undefined)?.item ?? entry.item
-          );
+          const currentItemHint = summarizeDataPreview(stepInput ?? entry.item);
           runRegistry.emit(executionId, {
             type: 'loop:node_step',
             loopNodeId: loopNode.id,
@@ -754,21 +816,21 @@ async function executeGraphAsync(
 
           if (bNode.type === 'loop') {
             // Recursive Nested Loop Execution!
-            const childIncoming = incomingInBody[0];
-            const childPrimaryId = childIncoming?.source;
+            const childPrimaryId = activeSrcEdge?.source;
             const childPrimaryOut = childPrimaryId ? iterContext[childPrimaryId] : undefined;
             const childCfg = LoopConfigSchema.parse(bNode.data.config);
             const childRes = await executeLoopRecursive(
               bNode,
               iterContext,
+              iterFlowOutputs,
               childPrimaryId,
               childPrimaryOut,
               depth + 1,
               `${iterPath} › `,
               new Date().toISOString()
             );
-            iterContext[bNode.id] = childRes;
-            bumpNestedStat(bNode.id, childRes.failedCount > 0 && childRes.successCount === 0, null);
+            recordIterOutput(bNode, childRes, childRes);
+            bumpNestedStat(bNode.id, childRes.failedCount > 0 && childRes.successCount === 0, childRes);
             if (childRes.failedCount > 0 && !childCfg.continueOnError) {
               itemFailed = true;
               itemError = `Nested loop "${bNode.data.label}" had ${childRes.failedCount} error(s)`;
@@ -791,20 +853,23 @@ async function executeGraphAsync(
             });
           } else if (bNode.type === 'http_request') {
             const res = await executeHttpRequestNode(ctx, bNode, summary.env, iterContext, signal);
-            iterContext[bNode.id] = {
+            const httpOut = {
               ok: res.ok,
               status: res.status,
               body: res.body,
               headers: res.headers,
               durationMs: res.durationMs,
+              url: res.url,
+              method: res.method,
               error: res.errorMessage,
             };
+            recordIterOutput(bNode, httpOut, httpOut);
             lastHttp = res;
             if (!res.ok) {
               itemFailed = true;
               itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
             }
-            bumpNestedStat(bNode.id, !res.ok, null);
+            bumpNestedStat(bNode.id, !res.ok, httpOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -825,14 +890,16 @@ async function executeGraphAsync(
             const ifCfg = IfConditionConfigSchema.parse(bNode.data.config);
             const passed = evaluateIfCondition(ifCfg, iterContext);
             const branch: 'true' | 'false' = passed ? 'true' : 'false';
-            iterContext[bNode.id] = { passed, branch };
+            const ifOut = { passed, branch };
+            // If Condition transparently passes through the incoming `stepInput` for downstream nodes!
+            recordIterOutput(bNode, ifOut, stepInput);
             const disabledHandle = passed ? 'false' : 'true';
             for (const e of bodyEdges) {
               if (e.source === bNode.id && e.sourceHandle === disabledHandle) {
                 iterDisabledEdges.add(e.id);
               }
             }
-            bumpNestedStat(bNode.id, false, null);
+            bumpNestedStat(bNode.id, false, ifOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -851,13 +918,31 @@ async function executeGraphAsync(
             });
           } else if (bNode.type === 'field_mapper') {
             const fmCfg = FieldMapperConfigSchema.parse(bNode.data.config);
-            const rowObj =
-              typeof entry.item === 'object' && entry.item !== null
-                ? (entry.item as Record<string, unknown>)
-                : {};
+            let rowObj: Record<string, unknown> = {};
+            if (
+              activeSrcNode?.type === 'http_request' &&
+              stepInput &&
+              typeof stepInput === 'object' &&
+              'body' in (stepInput as Record<string, unknown>) &&
+              (stepInput as { body?: unknown }).body &&
+              typeof (stepInput as { body?: unknown }).body === 'object' &&
+              !Array.isArray((stepInput as { body?: unknown }).body)
+            ) {
+              rowObj = (stepInput as { body: Record<string, unknown> }).body;
+            } else if (stepInput && typeof stepInput === 'object' && !Array.isArray(stepInput)) {
+              rowObj = stepInput as Record<string, unknown>;
+            } else if (typeof entry.item === 'object' && entry.item !== null && !Array.isArray(entry.item)) {
+              rowObj = entry.item as Record<string, unknown>;
+            }
             const mapped = applyFieldMappings([rowObj], fmCfg);
-            iterContext[bNode.id] = { item: mapped.items[0], items: mapped.items };
-            bumpNestedStat(bNode.id, false, null);
+            const mappedItem = mapped.items[0] ?? {};
+            const fmOut = {
+              ...mappedItem,
+              item: mappedItem,
+              items: mapped.items,
+            };
+            recordIterOutput(bNode, fmOut, mappedItem);
+            bumpNestedStat(bNode.id, false, fmOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -871,23 +956,18 @@ async function executeGraphAsync(
               phase: 'completed',
               status: 'success',
               durationMs: Date.now() - stepStartedMs,
-              dataPreview: summarizeDataPreview(mapped.items[0]),
+              dataPreview: summarizeDataPreview(mappedItem),
             });
           } else if (bNode.type === 'code') {
             const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
             try {
-              const loopObj = iterContext.loop as {
-                item: unknown;
-                index: number;
-                originalRow: Record<string, unknown> | null;
-              };
               const codeRes = await runUserCode({
                 language: codeCfg.language,
                 mode: 'per_item',
                 singleItemMode: true,
                 code: codeCfg.code,
                 timeoutMs: codeCfg.timeoutMs,
-                item: loopObj.item,
+                item: stepInput,
                 index: entry.itemIndex,
                 originalRow: entry.originalRow,
                 nodes: iterContext,
@@ -900,17 +980,14 @@ async function executeGraphAsync(
                 !Array.isArray(codeRes.result)
                   ? (codeRes.result as Record<string, unknown>)
                   : {};
-              iterContext[bNode.id] = {
+              const codeOut = {
                 ...resObj,
                 item: codeRes.result,
                 result: codeRes.result,
                 logs: codeRes.logs,
               };
-              if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
-                loopObj.item = codeRes.result;
-                entry.item = codeRes.result;
-              }
-              bumpNestedStat(bNode.id, false, null);
+              recordIterOutput(bNode, codeOut, codeRes.result);
+              bumpNestedStat(bNode.id, false, codeOut);
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
                 loopNodeId: loopNode.id,
@@ -929,7 +1006,7 @@ async function executeGraphAsync(
             } catch (codeErr) {
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
-              bumpNestedStat(bNode.id, true, null);
+              bumpNestedStat(bNode.id, true, { error: itemError });
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
                 loopNodeId: loopNode.id,
@@ -954,11 +1031,6 @@ async function executeGraphAsync(
               if (!def) {
                 throw new Error(`Custom node "${instCfg.customNodeId}" not found`);
               }
-              const loopObj = iterContext.loop as {
-                item: unknown;
-                index: number;
-                originalRow: Record<string, unknown> | null;
-              };
               const resolvedParams = resolveCustomNodeParams(
                 def.paramsSchema,
                 instCfg.params ?? {},
@@ -970,7 +1042,7 @@ async function executeGraphAsync(
                 singleItemMode: true,
                 code: def.code,
                 timeoutMs: def.timeoutMs,
-                item: loopObj.item,
+                item: stepInput,
                 index: entry.itemIndex,
                 originalRow: entry.originalRow,
                 params: resolvedParams,
@@ -984,17 +1056,14 @@ async function executeGraphAsync(
                 !Array.isArray(codeRes.result)
                   ? (codeRes.result as Record<string, unknown>)
                   : {};
-              iterContext[bNode.id] = {
+              const customOut = {
                 ...resObj,
                 item: codeRes.result,
                 result: codeRes.result,
                 logs: codeRes.logs,
               };
-              if (!lastHttp && codeRes.result !== undefined && codeRes.result !== null) {
-                loopObj.item = codeRes.result;
-                entry.item = codeRes.result;
-              }
-              bumpNestedStat(bNode.id, false, null);
+              recordIterOutput(bNode, customOut, codeRes.result);
+              bumpNestedStat(bNode.id, false, customOut);
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
                 loopNodeId: loopNode.id,
@@ -1013,7 +1082,7 @@ async function executeGraphAsync(
             } catch (codeErr) {
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
-              bumpNestedStat(bNode.id, true, null);
+              bumpNestedStat(bNode.id, true, { error: itemError });
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
                 loopNodeId: loopNode.id,
@@ -1040,13 +1109,14 @@ async function executeGraphAsync(
               }
             }
             mergedExtra = extra;
-            iterContext[bNode.id] = {
+            const mergeOut = {
               ...(mCfg.includeOriginalRow && entry.originalRow ? entry.originalRow : {}),
               ...extra,
               status: itemFailed ? 'failed' : 'success',
               httpStatus: lastHttp?.status ?? null,
             };
-            bumpNestedStat(bNode.id, itemFailed, null);
+            recordIterOutput(bNode, mergeOut, mergeOut);
+            bumpNestedStat(bNode.id, itemFailed, mergeOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -1146,25 +1216,21 @@ async function executeGraphAsync(
         await Promise.all(workers);
       }
 
-      // At top-level loop completion, persist one clean summary node_run for every descendant body node
+      // At top-level loop completion, persist EACH body node's own actual last output!
       if (depth === 0) {
-        const allScopeBodyIds = scope?.bodyNodeIds ?? [];
+        const allScopeBodyIds = (scope?.bodyNodeIds ?? []).filter((bId) => allowedNodeIds.has(bId));
         for (const bId of allScopeBodyIds) {
           const bNode = graph.nodes.find((n) => n.id === bId);
           if (!bNode) continue;
           const st = nestedNodeStats.get(bNode.id);
-          const runCount = st?.count ?? completed;
-          const bStatus =
-            st && st.failed > 0 && st.failed === st.count ? 'failed' : 'success';
-          const lastSample = allItemLogs[allItemLogs.length - 1];
-          const bOut =
-            bNode.type === 'http_request' && lastSample
-              ? {
-                  status: lastSample.httpStatus,
-                  body: lastSample.responseBody,
-                  url: lastSample.requestUrl,
-                }
-              : { processed: runCount };
+          if (!st) continue;
+          const runCount = st.count;
+          const bStatus = st.failed > 0 && st.failed === st.count ? 'failed' : 'success';
+          const bOut = st.lastOutput !== undefined ? st.lastOutput : { processed: runCount };
+          nodeOutputs[bNode.id] = bOut;
+          topDollarNode[bNode.id] = bOut;
+          topDollarNode[bNode.data.label] = bOut;
+
           await ctx.db
             .insert(executionNodeRuns)
             .values({
@@ -1188,6 +1254,7 @@ async function executeGraphAsync(
             itemCount: runCount,
             outputPreview: makePreview(bOut),
             output: bOut,
+            dataPreview: summarizeDataPreview(bOut),
           });
         }
       }
@@ -1201,12 +1268,6 @@ async function executeGraphAsync(
         autoStoppedReason,
       };
     };
-
-    // If run_to_node, compute allowed node set
-    const allowedNodeIds =
-      summary.mode === 'run_to_node' && summary.targetNodeId
-        ? getUpstreamAncestors(graph, summary.targetNodeId)
-        : new Set(graph.nodes.map((n) => n.id));
 
     const topLevelNodes = graph.nodes.filter(
       (n) => !allLoopBodyNodeIds.has(n.id) && allowedNodeIds.has(n.id)
@@ -1270,7 +1331,12 @@ async function executeGraphAsync(
         let output: unknown = null;
         let itemCount = 0;
 
-        const incomingEdges = graph.edges.filter((e) => e.target === node.id);
+        const incomingEdges = graph.edges.filter(
+          (e) =>
+            e.target === node.id &&
+            !skippedNodeIds.has(e.source) &&
+            !disabledTopEdgeIds.has(e.id)
+        );
         // Prefer an incoming source that carries an items/rows array when a node has multiple inputs (e.g. HTTP GET + Excel -> Code)
         const arrayEdge = incomingEdges.find((e) => {
           const out = nodeOutputs[e.source] as { items?: unknown[]; rows?: unknown[] } | undefined;
@@ -1278,6 +1344,11 @@ async function executeGraphAsync(
         });
         const primarySourceId = (arrayEdge ?? incomingEdges[0])?.source;
         const primarySourceOutput = primarySourceId ? nodeOutputs[primarySourceId] : undefined;
+        const flowInput =
+          primarySourceId !== undefined && topFlowOutputs.has(primarySourceId)
+            ? topFlowOutputs.get(primarySourceId)
+            : primarySourceOutput;
+        const nodeContext = buildTopContext(flowInput);
 
         switch (node.type) {
           case 'excel_input': {
@@ -1308,6 +1379,7 @@ async function executeGraphAsync(
               }
             }
             output = {
+              ...record,
               item: record,
               items: [record],
               rows: [record],
@@ -1319,17 +1391,26 @@ async function executeGraphAsync(
 
           case 'field_mapper': {
             const cfg = FieldMapperConfigSchema.parse(node.data.config);
-            const srcObj = (primarySourceOutput ?? {}) as {
-              rows?: Record<string, unknown>[];
-              items?: Record<string, unknown>[];
-            };
-            const rows: Record<string, unknown>[] = Array.isArray(srcObj.rows)
-              ? srcObj.rows
-              : Array.isArray(srcObj.items)
-                ? srcObj.items
-                : [];
+            const extractedArr = extractArrayFromOutput(primarySourceOutput);
+            let rows: Record<string, unknown>[] = [];
+            if (extractedArr.length > 0) {
+              rows = extractedArr.map((r) =>
+                r && typeof r === 'object' && !Array.isArray(r)
+                  ? (r as Record<string, unknown>)
+                  : { value: r }
+              );
+            } else if (primarySourceOutput && typeof primarySourceOutput === 'object') {
+              const srcObj = primarySourceOutput as Record<string, unknown>;
+              if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
+                rows = [srcObj.body as Record<string, unknown>];
+              } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
+                rows = [srcObj.item as Record<string, unknown>];
+              }
+            }
             const mapped = applyFieldMappings(rows, cfg);
             output = {
+              ...(mapped.items[0] ?? {}),
+              item: mapped.items[0],
               items: mapped.items,
               rows: mapped.items,
               originalRows: rows,
@@ -1345,13 +1426,18 @@ async function executeGraphAsync(
             const srcObj = (primarySourceOutput ?? {}) as {
               rows?: unknown[];
               items?: unknown[];
+              item?: unknown;
               originalRows?: Record<string, unknown>[];
             };
             const inputItems = Array.isArray(srcObj.items)
               ? srcObj.items
               : Array.isArray(srcObj.rows)
                 ? srcObj.rows
-                : [];
+                : srcObj.item !== undefined
+                  ? [srcObj.item]
+                  : primarySourceOutput !== undefined
+                    ? [primarySourceOutput]
+                    : [];
             const origRows =
               srcObj.originalRows ??
               (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
@@ -1364,7 +1450,7 @@ async function executeGraphAsync(
               items: inputItems,
               originalRows: origRows,
               nodes: nodeOutputs,
-              context: nodeOutputs,
+              context: nodeContext,
               signal,
             });
 
@@ -1400,7 +1486,14 @@ async function executeGraphAsync(
             } else {
               const singleList =
                 codeRes.result !== undefined && codeRes.result !== null ? [codeRes.result] : [];
+              const resObj =
+                codeRes.result !== null &&
+                typeof codeRes.result === 'object' &&
+                !Array.isArray(codeRes.result)
+                  ? (codeRes.result as Record<string, unknown>)
+                  : {};
               output = {
+                ...resObj,
                 result: codeRes.result,
                 item: codeRes.result,
                 items: singleList,
@@ -1426,20 +1519,25 @@ async function executeGraphAsync(
             const srcObj = (primarySourceOutput ?? {}) as {
               rows?: unknown[];
               items?: unknown[];
+              item?: unknown;
               originalRows?: Record<string, unknown>[];
             };
             const inputItems = Array.isArray(srcObj.items)
               ? srcObj.items
               : Array.isArray(srcObj.rows)
                 ? srcObj.rows
-                : [];
+                : srcObj.item !== undefined
+                  ? [srcObj.item]
+                  : primarySourceOutput !== undefined
+                    ? [primarySourceOutput]
+                    : [];
             const origRows =
               srcObj.originalRows ??
               (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
             const resolvedParams = resolveCustomNodeParams(
               def.paramsSchema,
               instCfg.params ?? {},
-              nodeOutputs
+              nodeContext
             );
 
             const codeRes = await runUserCode({
@@ -1451,7 +1549,7 @@ async function executeGraphAsync(
               originalRows: origRows,
               params: resolvedParams,
               nodes: nodeOutputs,
-              context: nodeOutputs,
+              context: nodeContext,
               signal,
             });
 
@@ -1487,7 +1585,14 @@ async function executeGraphAsync(
             } else {
               const singleList =
                 codeRes.result !== undefined && codeRes.result !== null ? [codeRes.result] : [];
+              const resObj =
+                codeRes.result !== null &&
+                typeof codeRes.result === 'object' &&
+                !Array.isArray(codeRes.result)
+                  ? (codeRes.result as Record<string, unknown>)
+                  : {};
               output = {
+                ...resObj,
                 result: codeRes.result,
                 item: codeRes.result,
                 items: singleList,
@@ -1503,7 +1608,7 @@ async function executeGraphAsync(
 
           case 'if_condition': {
             const cfg = IfConditionConfigSchema.parse(node.data.config);
-            const passed = evaluateIfCondition(cfg, nodeOutputs);
+            const passed = evaluateIfCondition(cfg, nodeContext);
             output = { passed, branch: passed ? 'true' : 'false' };
             itemCount = 1;
             const disabledHandle = passed ? 'false' : 'true';
@@ -1526,20 +1631,22 @@ async function executeGraphAsync(
                 collected.push(srcVal);
               }
             }
-            output = { items: collected, count: collected.length, mode: cfg.mode };
+            const extra: Record<string, unknown> = {};
+            for (const ef of cfg.extraFields) {
+              if (ef.key.trim()) {
+                extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, nodeContext);
+              }
+            }
+            output = { ...extra, items: collected, count: collected.length, mode: cfg.mode };
             itemCount = collected.length;
             break;
           }
 
           case 'http_request': {
-            const singleContext: Record<string, unknown> = { ...nodeOutputs };
-            // If upstream provided single item (e.g., Manual Form → HTTP directly)
-            if (primarySourceOutput && typeof primarySourceOutput === 'object') {
-              const src = primarySourceOutput as { item?: unknown; items?: unknown[] };
-              const singleItem = src.item ?? (Array.isArray(src.items) ? src.items[0] : undefined);
-              if (singleItem !== undefined) {
-                singleContext.loop = { item: singleItem, index: 0, total: 1, originalRow: singleItem };
-              }
+            const singleContext: Record<string, unknown> = { ...nodeContext };
+            // Backward compatibility: if upstream provided a single item (e.g. Manual Form -> HTTP directly with {{loop.item}})
+            if (flowInput !== undefined) {
+              singleContext.loop = { item: flowInput, index: 0, rowNumber: 1, total: 1, originalRow: flowInput };
             }
 
             const res = await executeHttpRequestNode(ctx, node, summary.env, singleContext, signal);
@@ -1556,15 +1663,17 @@ async function executeGraphAsync(
             itemCount = 1;
 
             // Log standalone HTTP request to permanent audit log too!
+            const origRowObj =
+              flowInput && typeof flowInput === 'object' && !Array.isArray(flowInput)
+                ? (flowInput as Record<string, unknown>)
+                : null;
             const itemLog: ExecutionItemLog = {
               id: `item_${nanoid(12)}`,
               executionId,
               loopNodeId: node.id,
               itemIndex: 0,
               status: res.ok ? 'success' : 'failed',
-              originalRow:
-                (singleContext.loop as { originalRow?: Record<string, unknown> } | undefined)
-                  ?.originalRow ?? null,
+              originalRow: origRowObj,
               mappedPayload: res.requestBody ?? null,
               httpMethod: res.method,
               requestUrl: res.url,
@@ -1588,7 +1697,8 @@ async function executeGraphAsync(
           case 'loop': {
             const loopRes = await executeLoopRecursive(
               node,
-              nodeOutputs,
+              nodeContext,
+              topFlowOutputs,
               primarySourceId,
               primarySourceOutput,
               0,
@@ -1622,6 +1732,19 @@ async function executeGraphAsync(
         }
 
         nodeOutputs[node.id] = output;
+        topDollarNode[node.id] = output;
+        topDollarNode[node.data.label] = output;
+        if (node.type === 'if_condition') {
+          topFlowOutputs.set(node.id, flowInput);
+        } else {
+          topFlowOutputs.set(
+            node.id,
+            deriveFlowOutput(node.type, output, {
+              viaHandle: node.type === 'loop' ? 'done' : undefined,
+              insideLoop: false,
+            })
+          );
+        }
         const preview = makePreview(output);
         const nodeFinishedAt = new Date().toISOString();
 

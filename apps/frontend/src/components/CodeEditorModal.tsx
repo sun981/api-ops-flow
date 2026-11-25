@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Code2,
@@ -14,12 +14,15 @@ import {
   DEFAULT_JS_PER_ITEM_CODE,
   DEFAULT_PY_ALL_ITEMS_CODE,
   DEFAULT_PY_PER_ITEM_CODE,
+  parsePathSegments,
   type CodeExecutionMode,
   type CodeLanguage,
   type CodeNodeConfig,
+  type UpstreamAnalysisResult,
 } from '@api-ops/shared';
 import { api } from '../api/client';
-import { SyntaxEditor } from './SyntaxEditor';
+import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
+import { VariablePickerPopover } from './VariablePickerPopover';
 
 interface CodeEditorModalProps {
   open: boolean;
@@ -28,6 +31,7 @@ interface CodeEditorModalProps {
   onChange: (next: CodeNodeConfig) => void;
   upstreamItems: unknown[];
   upstreamNodes: Record<string, unknown>;
+  upstreamAnalysis?: UpstreamAnalysisResult;
   isLocked?: boolean;
 }
 
@@ -144,8 +148,10 @@ export function CodeEditorModal({
   onChange,
   upstreamItems,
   upstreamNodes,
+  upstreamAnalysis,
   isLocked = false,
 }: CodeEditorModalProps) {
+  const editorRef = useRef<SyntaxEditorHandle | null>(null);
   const [running, setRunning] = useState(false);
   const [testResult, setTestResult] = useState<{
     result: unknown;
@@ -260,9 +266,24 @@ export function CodeEditorModal({
             { label: 'context', type: 'variable', detail: 'Full workflow context' },
           ];
 
-    // Add live upstream node IDs and item keys to autocomplete!
+    // Add live upstream node IDs with their human-readable Labels to autocomplete!
+    const seenNodeKeys = new Set<string>();
+    const labelById = upstreamAnalysis?.nodeLabelById ?? {};
+    for (const uid of upstreamAnalysis?.upstreamNodeIds ?? []) {
+      seenNodeKeys.add(uid);
+      base.push({
+        label: `nodes.${uid}`,
+        type: 'property',
+        detail: `${labelById[uid] ?? uid} (Upstream)`,
+      });
+    }
     for (const nodeKey of Object.keys(upstreamNodes)) {
-      base.push({ label: `nodes.${nodeKey}`, type: 'property', detail: 'Upstream node output' });
+      if (seenNodeKeys.has(nodeKey)) continue;
+      base.push({
+        label: `nodes.${nodeKey}`,
+        type: 'property',
+        detail: `${labelById[nodeKey] ?? 'Upstream node'} output`,
+      });
     }
     const sample = upstreamItems[0];
     if (sample && typeof sample === 'object' && !Array.isArray(sample)) {
@@ -277,7 +298,51 @@ export function CodeEditorModal({
       }
     }
     return base;
-  }, [config.language, config.mode, upstreamItems, upstreamNodes]);
+  }, [config.language, config.mode, upstreamAnalysis, upstreamItems, upstreamNodes]);
+
+  const expressionToCodeAccessor = (expr: string): string => {
+    const raw = expr.replace(/^\{\{\s*|\s*\}\}$/g, '').trim();
+    const segs = parsePathSegments(raw);
+    if (segs.length === 0) return 'context';
+    const root = String(segs[0]);
+    const rest = segs.slice(1);
+
+    if (config.language === 'python') {
+      const pyBase =
+        root === 'input' || root === '$input'
+          ? 'context.get("input")'
+          : root === 'loop' || root === 'parentLoop'
+            ? `context.get(${JSON.stringify(root)}, {})`
+            : `nodes.get(${JSON.stringify(root)}, {})`;
+      if (rest.length === 0) return pyBase;
+      return rest.reduce<string>(
+        (acc, seg) =>
+          typeof seg === 'number'
+            ? `${acc}[${seg}]`
+            : `${acc}.get(${JSON.stringify(seg)})`,
+        pyBase
+      );
+    }
+
+    const isJsIdent = (s: string) => /^[a-zA-Z_$][\w$]*$/.test(s);
+    const jsBase =
+      root === 'input' || root === '$input'
+        ? 'context.input'
+        : root === 'loop' || root === 'parentLoop'
+          ? `context.${root}`
+          : isJsIdent(root)
+            ? `nodes.${root}`
+            : `nodes[${JSON.stringify(root)}]`;
+    return rest.reduce<string>(
+      (acc, seg) =>
+        typeof seg === 'number'
+          ? `${acc}?.[${seg}]`
+          : isJsIdent(seg)
+            ? `${acc}?.${seg}`
+            : `${acc}?.[${JSON.stringify(seg)}]`,
+      jsBase
+    );
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
@@ -432,20 +497,34 @@ export function CodeEditorModal({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span>Timeout (ms):</span>
-            <input
-              type="number"
-              min={500}
-              max={60000}
-              step={1000}
-              disabled={isLocked}
-              value={config.timeoutMs}
-              onChange={(e) =>
-                onChange({ ...config, timeoutMs: Math.max(500, Number(e.target.value)) })
-              }
-              className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-xs text-slate-100"
-            />
+          <div className="flex items-center gap-2">
+            {upstreamAnalysis && upstreamAnalysis.groups.length > 0 && (
+              <VariablePickerPopover
+                groups={upstreamAnalysis.groups}
+                chainPath={upstreamAnalysis.chainPath}
+                disabled={isLocked}
+                buttonLabel="Insert Upstream Var"
+                onInsert={(expr) => {
+                  const snippet = expressionToCodeAccessor(expr);
+                  editorRef.current?.insertAtCursor(snippet);
+                }}
+              />
+            )}
+            <div className="flex items-center gap-1.5">
+              <span>Timeout (ms):</span>
+              <input
+                type="number"
+                min={500}
+                max={60000}
+                step={1000}
+                disabled={isLocked}
+                value={config.timeoutMs}
+                onChange={(e) =>
+                  onChange({ ...config, timeoutMs: Math.max(500, Number(e.target.value)) })
+                }
+                className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-xs text-slate-100"
+              />
+            </div>
           </div>
         </div>
 
@@ -454,6 +533,7 @@ export function CodeEditorModal({
           {/* Code Editor */}
           <div className="col-span-7 flex min-h-0 flex-col border-r border-slate-800 bg-[#090f1d] p-2">
             <SyntaxEditor
+              ref={editorRef}
               value={config.code}
               onChange={(next) => onChange({ ...config, code: next })}
               language={config.language}

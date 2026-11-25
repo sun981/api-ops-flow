@@ -48,6 +48,18 @@ describe('@api-ops/backend E2E integration', () => {
       return reply.code(201).send({ status: 'ok', data: created });
     });
 
+    mockServer.post('/api/v1/users/:id/roles', async (req, reply) => {
+      if (req.headers['x-api-key'] !== 'demo-secret-key-2026') {
+        return reply.code(401).send({ message: 'Unauthorized' });
+      }
+      const { id } = req.params as { id: string };
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      return reply.code(200).send({
+        status: 'ok',
+        data: { userId: id, assignedRole: body.role, ownerEmail: body.ownerEmail, tag: body.tag },
+      });
+    });
+
     await mockServer.listen({ port: 0, host: '127.0.0.1' });
     const addr = mockServer.server.address();
     mockPort = typeof addr === 'object' && addr ? addr.port : 0;
@@ -490,5 +502,292 @@ describe('@api-ops/backend E2E integration', () => {
     expect(importData.item.name).toBe('Imported Thai User Sync');
     expect(importData.importedCustomNodesCount).toBe(1);
     expect(importData.remappedConnectionsCount).toBe(1);
+  });
+
+  it('chains nodes A -> B -> C both top-level and inside Loops with {{input}}, $("Label"), per-node outputs, and safe run_to_node inside loops', async () => {
+    // 1. Top-level chain A (Manual Form) -> B (POST User) -> C (POST Role referencing A, B, $("..."), and {{input}})
+    const createTopWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Chain A -> B -> C (Top-level)',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'form_a',
+              type: 'manual_form',
+              position: { x: 40, y: 100 },
+              data: {
+                label: 'Node A Form',
+                config: {
+                  mode: 'form',
+                  fields: [
+                    { name: 'email', label: 'Email', type: 'string', value: 'chain.top@company.th' },
+                    { name: 'targetRole', label: 'Role', type: 'string', value: 'ROLE_LEAD' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'http_b',
+              type: 'http_request',
+              position: { x: 340, y: 100 },
+              data: {
+                label: 'Node B Create User',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+            {
+              id: 'http_c',
+              type: 'http_request',
+              position: { x: 640, y: 100 },
+              data: {
+                label: 'Node C Assign Role',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users/{{input.body.data.id}}/roles',
+                  bodyMode: 'json',
+                  rawBody: JSON.stringify({
+                    role: '{{form_a.targetRole}}',
+                    ownerEmail: '{{$("Node A Form").email}}',
+                    tag: '{{$("Node B Create User").body.data.id}}',
+                  }),
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e_ab', source: 'form_a', target: 'http_b' },
+            { id: 'e_bc', source: 'http_b', target: 'http_c' },
+          ],
+        },
+      },
+    });
+    expect(createTopWf.statusCode).toBe(201);
+    const topWfId = createTopWf.json().item.id as string;
+
+    const topRunRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: topWfId, env: 'DEV', mode: 'full' },
+    });
+    expect(topRunRes.statusCode).toBe(202);
+    const topDetail = (await waitForExecutionDone(topRunRes.json().execution.id)) as {
+      status: string;
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+    };
+    expect(topDetail.status).toBe('completed');
+    const nodeBOut = topDetail.nodeRuns.find((r) => r.nodeId === 'http_b')!.output as {
+      body: { data: { id: string } };
+    };
+    const nodeCOut = topDetail.nodeRuns.find((r) => r.nodeId === 'http_c')!.output as {
+      status: number;
+      body: { data: { userId: string; assignedRole: string; ownerEmail: string; tag: string } };
+    };
+    expect(nodeCOut.status).toBe(200);
+    expect(nodeCOut.body.data.userId).toBe(nodeBOut.body.data.id);
+    expect(nodeCOut.body.data.assignedRole).toBe('ROLE_LEAD');
+    expect(nodeCOut.body.data.ownerEmail).toBe('chain.top@company.th');
+    expect(nodeCOut.body.data.tag).toBe(nodeBOut.body.data.id);
+
+    // 2. Inside-Loop chain: Excel (2 rows) -> Loop -> HTTP A -> Code B -> HTTP C
+    const createLoopWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Loop Chain A -> B -> C',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'excel_chain',
+              type: 'excel_input',
+              position: { x: 40, y: 100 },
+              data: {
+                label: 'Batch Users',
+                config: {
+                  columns: ['email', 'role'],
+                  rows: [
+                    { email: 'loop.one@company.th', role: 'ROLE_ADMIN' },
+                    { email: 'loop.two@company.th', role: 'ROLE_USER' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'loop_chain',
+              type: 'loop',
+              position: { x: 300, y: 100 },
+              data: {
+                label: 'User Loop',
+                config: { concurrency: 1, delayMs: 0, stopOnConsecutiveErrors: 5 },
+              },
+            },
+            {
+              id: 'http_step_a',
+              type: 'http_request',
+              position: { x: 560, y: 100 },
+              data: {
+                label: 'Step A Create User',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+            {
+              id: 'code_step_b',
+              type: 'code',
+              position: { x: 820, y: 100 },
+              data: {
+                label: 'Step B Build Tag',
+                config: {
+                  language: 'javascript',
+                  mode: 'per_item',
+                  code: `
+                    // item comes from immediate previous node (Step A HTTP output),
+                    // while context.loop.item remains the untouched Loop item!
+                    return {
+                      userIdFromPrev: item.body.data.id,
+                      loopEmailUntouched: context.loop.item.email,
+                      computedTag: 'TAG_' + context.loop.item.role,
+                    };
+                  `,
+                },
+              },
+            },
+            {
+              id: 'http_step_c',
+              type: 'http_request',
+              position: { x: 1080, y: 100 },
+              data: {
+                label: 'Step C Assign Role',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users/{{http_step_a.body.data.id}}/roles',
+                  bodyMode: 'json',
+                  rawBody: JSON.stringify({
+                    role: '{{loop.item.role}}',
+                    ownerEmail: '{{input.loopEmailUntouched}}',
+                    tag: '{{code_step_b.computedTag}}',
+                  }),
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'lc1', source: 'excel_chain', target: 'loop_chain' },
+            { id: 'lc2', source: 'loop_chain', sourceHandle: 'item', target: 'http_step_a' },
+            { id: 'lc3', source: 'http_step_a', target: 'code_step_b' },
+            { id: 'lc4', source: 'code_step_b', target: 'http_step_c' },
+          ],
+        },
+      },
+    });
+    expect(createLoopWf.statusCode).toBe(201);
+    const loopWfId = createLoopWf.json().item.id as string;
+
+    // 2a. run_to_node targeting Step A inside the Loop must run ONLY Row 1 and NOT execute Step B or Step C!
+    const dbgLoopRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: loopWfId,
+        env: 'DEV',
+        mode: 'run_to_node',
+        targetNodeId: 'http_step_a',
+      },
+    });
+    expect(dbgLoopRes.statusCode).toBe(202);
+    const dbgLoopDetail = (await waitForExecutionDone(dbgLoopRes.json().execution.id)) as {
+      status: string;
+      totalItems: number;
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+    };
+    expect(dbgLoopDetail.status).toBe('completed');
+    expect(dbgLoopDetail.totalItems).toBe(1);
+    expect(dbgLoopDetail.nodeRuns.some((r) => r.nodeId === 'http_step_a')).toBe(true);
+    expect(dbgLoopDetail.nodeRuns.some((r) => r.nodeId === 'code_step_b')).toBe(false);
+    expect(dbgLoopDetail.nodeRuns.some((r) => r.nodeId === 'http_step_c')).toBe(false);
+    const stepADbgOut = dbgLoopDetail.nodeRuns.find((r) => r.nodeId === 'http_step_a')!.output as {
+      status: number;
+      body: { data: { email: string; id: string } };
+    };
+    expect(stepADbgOut.status).toBe(201);
+    expect(stepADbgOut.body.data.email).toBe('loop.one@company.th');
+
+    // 2b. Full run on row 2 (using fresh email so no 409) verifies distinct per-node outputs for Step A, B, and C!
+    const fullLoopRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: loopWfId,
+        env: 'DEV',
+        mode: 'full',
+        graphOverride: {
+          ...createLoopWf.json().item.graph,
+          nodes: createLoopWf.json().item.graph.nodes.map((n: { id: string; data: { config: Record<string, unknown> } }) =>
+            n.id === 'excel_chain'
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    config: {
+                      columns: ['email', 'role'],
+                      rows: [{ email: 'loop.full@company.th', role: 'ROLE_OPS' }],
+                    },
+                  },
+                }
+              : n
+          ),
+        },
+      },
+    });
+    expect(fullLoopRes.statusCode).toBe(202);
+    const fullLoopDetail = (await waitForExecutionDone(fullLoopRes.json().execution.id)) as {
+      status: string;
+      successCount: number;
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+    };
+    expect(fullLoopDetail.status).toBe('completed');
+    expect(fullLoopDetail.successCount).toBe(1);
+
+    const stepAOut = fullLoopDetail.nodeRuns.find((r) => r.nodeId === 'http_step_a')!.output as {
+      status: number;
+      body: { data: { id: string; email: string } };
+    };
+    const stepBOut = fullLoopDetail.nodeRuns.find((r) => r.nodeId === 'code_step_b')!.output as {
+      userIdFromPrev: string;
+      loopEmailUntouched: string;
+      computedTag: string;
+    };
+    const stepCOut = fullLoopDetail.nodeRuns.find((r) => r.nodeId === 'http_step_c')!.output as {
+      status: number;
+      body: { data: { userId: string; assignedRole: string; ownerEmail: string; tag: string } };
+    };
+
+    // Every body node kept its OWN distinct real output!
+    expect(stepAOut.status).toBe(201);
+    expect(stepAOut.body.data.email).toBe('loop.full@company.th');
+    expect(stepBOut.userIdFromPrev).toBe(stepAOut.body.data.id);
+    expect(stepBOut.loopEmailUntouched).toBe('loop.full@company.th');
+    expect(stepBOut.computedTag).toBe('TAG_ROLE_OPS');
+    expect(stepCOut.status).toBe(200);
+    expect(stepCOut.body.data.userId).toBe(stepAOut.body.data.id);
+    expect(stepCOut.body.data.assignedRole).toBe('ROLE_OPS');
+    expect(stepCOut.body.data.ownerEmail).toBe('loop.full@company.th');
+    expect(stepCOut.body.data.tag).toBe('TAG_ROLE_OPS');
   });
 });

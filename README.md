@@ -4,6 +4,10 @@
 
 ## ฟีเจอร์หลัก
 - **Visual Node Workflow (Full Control Graph):** ลากต่อโหนดอิสระ 10 โหนดหลัก (`Excel/CSV Input`, `Manual Form Input`, `Field Mapper`, `Code (JS / Python)`, `Custom Node`, `Loop`, `If Condition`, `Merge/Collect`, `HTTP Request`, `Export Excel/CSV`) พร้อมช่องค้นหา Workflow (`Filter workflows...`)
+- **n8n-Style Chaining & Grouped Variable Picker (`A → B → C`):**
+  - ต่อสายโหนดได้ต่อเนื่องทั้งในและนอก Loop โดยใช้ `{{input}}` (ข้อมูลจากโหนดก่อนหน้าและทะลุผ่าน `If` อัตโนมัติ), อ้างอิงโหนดต้นน้ำตัวไหนก็ได้ทั้งแบบ ID (`{{http_a.body.id}}`) และแบบชื่อโหนด (`{{$("Node A").body.id}}`), และคงค่า `{{loop.item}}` ให้ตรงเสมอ
+  - ตัวเลือกตัวแปรแยกกลุ่มตามชื่อโหนดต้นน้ำ + ระยะห่าง (`INPUT`, `LOOP`, `PREV NODE`, `STEP -2...`), แท็บ **Upstream** ดูสายข้อมูลทั้งหมด (`DATA FLOW CHAIN`), แทรกตัวแปรตรงเคอร์เซอร์ + Autocomplete `{{` ใน JSON Template พร้อม **Live Source Badges & Preview** ใต้ช่องกรอก
+  - เก็บ Output จริงแยกของทุกโหนดใน Loop และกด **Run here** บนโหนดใน Loop ได้อย่างปลอดภัย (รันเฉพาะ Row 1 และหยุดที่โหนดนั้น)
 - **Recursive Nested Loops, Multi-Color Loop Boundaries & Auto-Layout (`Shift+L`):**
   - รองรับ **Loop ซ้อน Loop** แบบ Recursive (สูงสุด 4 ชั้น) พร้อมตัวแปรข้ามชั้น (`{{loop.item}}`, `{{parentLoop.item}}`, `{{loop_id.item}}`) และต่อสายงานหลายชั้นหลังขา `Done` ได้อิสระ
   - แสดงกรอบเส้นประ **Loop Boundary** แยกสีอัตโนมัติตามลำดับและความลึก (**Amber → Fuchsia → Cyan → Violet**) พร้อมป้าย **`▶ Loop Start`** / **`↩ Loop End`** และแถบ `Start → End` บนหัวกรอบ
@@ -60,6 +64,7 @@ npm run build
 ---
 
 ## เอกสารเพิ่มเติม
+- **[docs/wiki/index.md](./docs/wiki/index.md)** — **LLM Wiki** คลังความรู้แบบเชื่อมโยงสำหรับคนและ AI Agent (ครอบคลุม Expressions/Chaining, Execution & Loops, Security, 10 Node Catalog, DB Schema, API/MCP Reference และ ADR) + [llms.txt](./llms.txt)
 - **[AGENTS.md](./AGENTS.md)** — คู่มือและกฎความปลอดภัยสำหรับ AI Coding Agents (Antigravity, Cursor, Claude Code, Codex)
-- **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — สถาปัตยกรรมระบบ, รายละเอียด 10 โหนด, DB Schema, Execution Engine และ MCP Server Reference
+- **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — สรุปสถาปัตยกรรมระบบ, รายละเอียด 10 โหนด, DB Schema, Execution Engine และ MCP Server Reference
 

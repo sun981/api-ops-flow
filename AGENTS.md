@@ -7,6 +7,7 @@ Instructions and architectural invariants for AI coding agents working in this r
 
 Core capabilities:
 - **Visual Node Workflow (Full Control Graph):** 10 node types (`excel_input`, `manual_form`, `field_mapper`, `code`, `custom_node`, `loop`, `if_condition`, `merge`, `http_request`, `export_excel`), recursive nested loops (up to depth 4), multi-color Loop Boundaries (`LoopBoundaryLayer.tsx` + shared `analyzeLoopScopes`), and Waterfall/Nested Auto-Layout (`graphLayout.ts`, `Shift+L`).
+- **n8n-Style Chaining, Expressions & Upstream Picker:** Seamless `A -> B -> C` chaining with flowing `{{input}}` (passes through `If Condition`), immutable `{{loop.item}}`, cross-node `{{nodeId.field}}` & `{{$("Node Label").field}}` references, per-node loop output capture, safe Row-1 `run_to_node` inside loops, grouped `VariablePickerPopover`, live `ExpressionInput` source badges/previews, and an `Upstream` tab in `NodeInspector.tsx`.
 - **Real-Time Visual Execution Feedback:** Live Execution HUD, multi-node parallel `RUNNING` glow, animated active edges, per-node `loop:node_step` SSE events (`Row X/Y › Sub A/B`), and chronological **Live Node Trace** tab in `ExecutionDrawer.tsx`.
 - **GET Schema Discovery + Drag & Drop Field Mapper:** Fetch sample JSON from a `GET` endpoint via backend proxy, pick nested data paths, exclude read-only fields, drag-and-drop map Excel columns to nested API fields with transforms & lookup tables, and save reusable Mapping Presets.
 - **Sandboxed Code & Reusable Custom Nodes:** Isolated JavaScript (Node.js) and Python 3 (`-I`) execution with dynamic form parameters (`paramsSchema`) and human-in-the-loop review (`pending_review` / `approved` / `rejected`).
@@ -25,7 +26,9 @@ api-management/
 │   ├── backend/                # @api-ops/backend — Fastify 5 API, Drizzle + node:sqlite (WAL), Recursive Execution Engine, SSE, Code Runner, MCP Server, Stateful Mock Server
 │   └── frontend/               # @api-ops/frontend — React 19, Vite 6, Tailwind v4, @xyflow/react (React Flow), CodeMirror 6, LoopBoundaryLayer, Waterfall Auto-Layout
 ├── docs/
-│   └── ARCHITECTURE.md         # Detailed system design, DB schema, execution flow, and MCP tool reference
+│   ├── ARCHITECTURE.md         # Detailed system design, DB schema, execution flow, and MCP tool reference
+│   └── wiki/                   # Living LLM Wiki (SCHEMA.md, index.md, log.md, concepts/, architecture/, decisions/)
+├── llms.txt                    # Root LLM/Agent entrypoint linking to AGENTS.md & docs/wiki/index.md
 ├── Dockerfile                  # Multi-stage node:24-slim build (includes python3 stdlib runtime)
 └── docker-compose.yml          # Runs api-ops-flow (:4000) + optional mock-lowcode-api (:4100)
 ```
@@ -52,10 +55,13 @@ api-management/
    - Because `node:sqlite` expects SQLite primitives, booleans are converted to `0`/`1` in `sanitizeParams()` and `stmt.setReturnArrays(true)` is used for Drizzle proxy rows.
 3. **Frontend Editors:** Always use `apps/frontend/src/components/SyntaxEditor.tsx` (CodeMirror 6 + One Dark, fully bundled offline) for JavaScript, Python, and JSON editing—never raw unstyled `<textarea>` for code/JSON.
 4. **Adding a New Built-in Node Type:** Update all 4 places together:
-   - `packages/shared/src/types.ts` (`NodeTypeSchema`, config Zod schema, `NodeConfigMap`, `createDefaultNodeConfig`)
+   - `packages/shared/src/types.ts` (`NodeTypeSchema`, config Zod schema, `NodeConfigMap`, `createDefaultNodeConfig`) & `packages/shared/src/upstreamContext.ts` (`deriveFlowOutput` / `inferStaticNodeOutput`)
    - `apps/backend/src/engine/executor.ts` (top-level switch + loop body handler if applicable)
    - `apps/frontend/src/components/WorkflowNodeCard.tsx` (`NODE_META` + `getNodeSummary`)
    - `apps/frontend/src/components/NodeInspector.tsx` + `apps/frontend/src/App.tsx` (`NODE_TYPES_LIST`)
+5. **Living LLM Wiki (`docs/wiki/` + `llms.txt`):**
+   - Start architectural lookups from `docs/wiki/index.md` (follow `docs/wiki/SCHEMA.md`).
+   - Whenever you add features, change execution/expression contracts, modify DB schema, add API/MCP routes, or make key technical decisions, update the affected page(s) in `docs/wiki/` (and `docs/wiki/decisions/adr-log.md` if applicable) and append an entry to `docs/wiki/log.md`.
 
 ---
 

@@ -1,0 +1,53 @@
+---
+title: Architecture Decision Records (ADR)
+type: decision
+updated: 2026-11-25
+---
+
+# Architecture Decision Records (ADR)
+
+บันทึกเหตุผลของการตัดสินใจทางสถาปัตยกรรมสำคัญ เพื่อให้คนและ AI Agent เข้าใจ "ทำไมถึงออกแบบแบบนี้" ก่อนแก้ไขโค้ด
+
+---
+
+## ADR-001: Built-in `node:sqlite` + Drizzle `sqlite-proxy`
+- **Status:** Accepted
+- **Context:** แอปต้อง build Docker (`node:24-slim`) ได้เร็วและย้ายข้าม Windows/Linux ได้โดยไม่ติดปัญหา compile native C++ addon (`better-sqlite3` / `node-gyp`).
+- **Decision:** ใช้ `DatabaseSync` จาก built-in `node:sqlite` ของ Node.js 24 คู่กับ `drizzle-orm/sqlite-proxy` + WAL mode และทำ idempotent `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE` migration ตอน boot ใน `apps/backend/src/db/index.ts`.
+- **Consequences:** Zero native build, Docker image เล็กและเสถียร; ต้องคง `sanitizeParams()` (แปลง boolean → `0`/`1`) และ `stmt.setReturnArrays(true)` ไว้เสมอ.
+
+---
+
+## ADR-002: Shared-First Logic in `@api-ops/shared`
+- **Status:** Accepted
+- **Context:** Frontend ต้องแสดง Dry-run preview (Field Mapper, Loop Boundaries, Upstream Variables, Live Expression Preview) ให้ตรงกับผลรันจริงของ Backend 100%.
+- **Decision:** วาง pure logic ทั้งหมดไว้ใน `packages/shared/src/` (`types`, `expression`, `upstreamContext`, `loopScope`, `schemaExtractor`, `fieldMapperEngine`, `conditionEvaluator`) แล้ว import ใช้ร่วมกันทั้ง Backend และ Frontend.
+- **Consequences:** ไม่เกิด drift ระหว่าง UI กับ Engine; ทุกครั้งที่แก้ `packages/shared/src/` ต้อง rebuild `@api-ops/shared` (`npm run build`).
+
+---
+
+## ADR-003: Immutable `loop.item` + Flowing `{{input}}` + n8n-Style Upstream Context
+- **Status:** Accepted (2026-11-25)
+- **Context:** เดิม `HTTP Request` default `bodyExpression` เป็น `{{loop.item}}` ทำให้พังเมื่อต่อสายนอก Loop (`A → B → C`) และใน Loop โหนด `Code` เคยแอบเขียนทับ `loop.item` แบบมีเงื่อนไข (`!lastHttp`) อีกทั้งจบ Loop ไม่ได้เก็บ `lastOutput` แยกต่อโหนดและ Variable Picker โชว์แค่รหัส ID แบบแบน.
+- **Decision:**
+  1. เพิ่ม `{{input}}` / `{{$input}}` แทนข้อมูลที่ไหลมาจากโหนดก่อนหน้าโดยตรง (คำนวณร่วมกันผ่าน `deriveFlowOutput()` และ pass-through ผ่าน `if_condition`) และตั้งเป็น default `bodyExpression` ของ `http_request` ใหม่
+  2. คง `{{loop.item}}` ให้เป็น item แท้ของ Loop เสมอ (ไม่ถูกโหนดอื่นทับ)
+  3. ใช้ `{{nodeId.path}}` เป็น canonical expression ใน Picker เพื่อไม่ให้พังเมื่อเปลี่ยน Label พร้อมรองรับ `{{$("Node Label").path}}` / `{{$node["Node Label"].path}}` ด้วย
+  4. เก็บ `lastOutput` แยกต่อทุก body node ใน Loop และจำกัด `run_to_node` ภายใน Loop ให้รันเฉพาะ Row 1 ถึง `targetNodeId`
+- **Consequences:** ต่อสาย `A → B → C` ได้เหมือน n8n ทั้งใน/นอก Loop, ย้อนดู/เลือกค่าจากโหนด A ได้ง่ายจากชื่อ Label, และยังคง backward compatibility 100% กับ workflow เดิมที่ใช้ `{{loop.item}}`.
+
+---
+
+## ADR-004: Strict Human-in-the-Loop & `PROD` Isolation for AI/MCP
+- **Status:** Accepted
+- **Context:** ระบบมี Built-in MCP Server ให้ AI Agent ภายนอกช่วยร่าง Custom Node, ร่าง Workflow และทดสอบ API อัตโนมัติได้ จึงต้องกันไม่ให้ AI ยิงหรือแก้ระบบ `PROD` โดยพลการ.
+- **Decision:** บล็อก `env === 'PROD'` ที่ชั้น MCP tools เสมอ, บังคับ `reviewStatus = 'pending_review'` ทุกครั้งที่ AI สร้าง/แก้, และบังคับเช็ก `reviewStatus === 'approved'` + `confirmProd: true` (`HTTP 409`) ใน `startWorkflowExecution()` บน Backend.
+- **Consequences:** AI Agent ทำงาน end-to-end บน `DEV`/`UAT` ได้อิสระ แต่ Production มี human gate ครบทุกชั้น.
+
+---
+
+## ADR-005: Child-Process Sandbox with Stripped Env for Code Execution
+- **Status:** Accepted
+- **Context:** ผู้ใช้และ AI สามารถเขียนโค้ด JS/Python รันในโหนด `code` และ `custom_node` ได้ ซึ่งต้องป้องกันไม่ให้โค้ดอ่าน `APP_SECRET_KEY` หรือค้าง infinite loop จน server ล่ม.
+- **Decision:** รันโค้ดผ่าน `child_process.spawn` (`node -e` / `python3 -I -c`) ด้วย stripped environment variables, บังคับ `timeoutMs`, `AbortSignal`, และจำกัด stdout สูงสุด 15 MB.
+- **Consequences:** ปลอดภัยจาก secret env leak และ hang; Python 3 ถูกติดตั้งแบบ lightweight ใน `Dockerfile` runtime stage.

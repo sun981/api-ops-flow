@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeLoopScopes,
+  analyzeUpstreamContext,
   applyFieldMappings,
   autoMatchColumns,
+  describeExpressionReferences,
   detectCandidateDataPaths,
   evaluateIfCondition,
   extractFieldsFromSample,
@@ -279,5 +281,112 @@ describe('@api-ops/shared', () => {
     expect(inner.endNodeIds).toEqual(['post_r']);
     expect(inner.doneNodeIds).toEqual(['patch_u', 'merge_u']);
     expect(inner.colorIndex).not.toBe(outer.colorIndex);
+  });
+
+  it('supports quoted bracket keys and n8n-style $("Node Label") expressions', () => {
+    const ctx = {
+      excel_1: { rows: [{ 'อีเมล (บริษัท)': 'boss@corp.th', 'user.code': 'EMP-01' }] },
+      $node: {
+        'Login API': { status: 200, body: { token: 'tok_xyz' } },
+      },
+    };
+
+    expect(
+      resolveTemplateString('Bearer {{$("Login API").body.token}}', ctx)
+    ).toBe('Bearer tok_xyz');
+    expect(
+      resolveTemplateString("Bearer {{$node['Login API'].body.token}}", ctx)
+    ).toBe('Bearer tok_xyz');
+    expect(
+      resolveJsonTemplate(
+        '{"email":"{{excel_1.rows[0][\\"อีเมล (บริษัท)\\"]}}","code":"{{excel_1.rows[0][\\"user.code\\"]}}"}',
+        ctx
+      )
+    ).toEqual({
+      email: 'boss@corp.th',
+      code: 'EMP-01',
+    });
+  });
+
+  it('analyzes upstream chains A -> B -> C without leaking downstream nodes or fake loop.item', () => {
+    const nodes = [
+      {
+        id: 'form_a',
+        type: 'manual_form' as const,
+        label: 'Node A (Input)',
+        config: {
+          mode: 'form',
+          fields: [{ name: 'email', label: 'Email', type: 'string', value: 'alice@corp.th' }],
+        },
+      },
+      { id: 'http_b', type: 'http_request' as const, label: 'Node B (Create User)', config: {} },
+      { id: 'http_c', type: 'http_request' as const, label: 'Node C (Assign Role)', config: {} },
+      { id: 'http_d', type: 'http_request' as const, label: 'Node D (Downstream)', config: {} },
+    ];
+    const edges = [
+      { id: 'e1', source: 'form_a', target: 'http_b' },
+      { id: 'e2', source: 'http_b', target: 'http_c' },
+      { id: 'e3', source: 'http_c', target: 'http_d' },
+    ];
+    const liveOutputs = {
+      http_b: { ok: true, status: 201, body: { data: { id: 'usr_77' } } },
+    };
+
+    const analysis = analyzeUpstreamContext(nodes, edges, 'http_c', liveOutputs);
+
+    // Must NOT include loop group (not inside a loop!) and must NOT include downstream Node D
+    expect(analysis.groups.some((g) => g.kind === 'loop')).toBe(false);
+    expect(analysis.upstreamNodeIds).toEqual(['http_b', 'form_a']);
+    expect(analysis.upstreamNodeIds).not.toContain('http_d');
+
+    // Previous Input should mirror Node B's live output, while Node A is also accessible!
+    expect(getByPath(analysis.previewContext, 'input.body.data.id')).toBe('usr_77');
+    expect(getByPath(analysis.previewContext, 'http_b.body.data.id')).toBe('usr_77');
+    expect(getByPath(analysis.previewContext, 'form_a.email')).toBe('alice@corp.th');
+    expect(getByPath(analysis.previewContext, '$("Node B (Create User)").body.data.id')).toBe('usr_77');
+
+    // Expression attribution maps raw node IDs back to readable labels!
+    const refs = describeExpressionReferences(
+      '/users/{{http_b.body.data.id}}?email={{form_a.email}}',
+      analysis
+    );
+    expect(refs).toHaveLength(2);
+    expect(refs[0].sourceLabel).toBe('Node B (Create User)');
+    expect(refs[0].resolvedValue).toBe('usr_77');
+    expect(refs[0].isUnknownNode).toBe(false);
+    expect(refs[1].sourceLabel).toBe('Node A (Input)');
+    expect(refs[1].resolvedValue).toBe('alice@corp.th');
+  });
+
+  it('passes input through If Condition inside Loop and exposes enclosing loop scope', () => {
+    const nodes = [
+      {
+        id: 'excel_1',
+        type: 'excel_input' as const,
+        label: 'HR Sheet',
+        config: { columns: ['email'], rows: [{ email: 'bob@corp.th' }] },
+      },
+      { id: 'loop_1', type: 'loop' as const, label: 'Users Loop', config: {} },
+      { id: 'http_a', type: 'http_request' as const, label: 'POST User', config: {} },
+      { id: 'if_1', type: 'if_condition' as const, label: '201?', config: {} },
+      { id: 'http_b', type: 'http_request' as const, label: 'POST Role', config: {} },
+    ];
+    const edges = [
+      { id: 'e1', source: 'excel_1', target: 'loop_1' },
+      { id: 'e2', source: 'loop_1', sourceHandle: 'item', target: 'http_a' },
+      { id: 'e3', source: 'http_a', target: 'if_1' },
+      { id: 'e4', source: 'if_1', sourceHandle: 'true', target: 'http_b' },
+    ];
+    const liveOutputs = {
+      http_a: { ok: true, status: 201, body: { data: { id: 'usr_901' } } },
+    };
+
+    const analysis = analyzeUpstreamContext(nodes, edges, 'http_b', liveOutputs);
+    expect(analysis.enclosingLoops).toHaveLength(1);
+    expect(analysis.groups.some((g) => g.kind === 'loop')).toBe(true);
+    // Input transparently passes through `if_1` from `http_a`
+    expect(getByPath(analysis.previewContext, 'input.body.data.id')).toBe('usr_901');
+    expect(getByPath(analysis.previewContext, 'loop.item.email')).toBe('bob@corp.th');
+    expect(getByPath(analysis.previewContext, 'http_a.body.data.id')).toBe('usr_901');
   });
 });

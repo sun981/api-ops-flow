@@ -1,0 +1,54 @@
+---
+title: Database & Storage
+type: architecture
+updated: 2026-11-25
+source_files:
+  - apps/backend/src/db/schema.ts
+  - apps/backend/src/db/index.ts
+  - apps/backend/src/db/seed.ts
+---
+
+# Database & Storage
+
+ใช้ built-in **`node:sqlite`** (`DatabaseSync` ของ Node.js 24+) คู่กับ **`drizzle-orm/sqlite-proxy`** โดยเปิด WAL mode (`PRAGMA journal_mode = WAL`) และ Foreign Keys (`PRAGMA foreign_keys = ON`) — ไม่ต้อง compile native C++ addon (`better-sqlite3`)
+
+---
+
+## 1. Storage Layout (`<DATA_DIR>`)
+
+```text
+data/ (Docker: /app/data — volume api_ops_data)
+├── api-ops.db        # Main SQLite database (WAL mode)
+├── .secret.key       # Auto-generated 32-byte AES-256-GCM key (fallback if APP_SECRET_KEY unset)
+└── exports/          # Generated .xlsx / .csv execution reports
+```
+
+---
+
+## 2. Implementation Invariants (`apps/backend/src/db/index.ts`)
+
+1. **Boolean Sanitization:** `node:sqlite` รับเฉพาะ SQLite primitives (`string`, `number`, `null`, `Uint8Array`) — `sanitizeParams()` แปลง `boolean` เป็น `1`/`0` และ `undefined` เป็น `null` อัตโนมัติก่อน bind
+2. **Array Rows for Drizzle Proxy:** เรียก `stmt.setReturnArrays(true)` เพื่อให้โครงสร้างแถวตรงกับ Drizzle `sqlite-proxy`
+3. **Zero-Step Idempotent Boot Migrations:** `createDatabase()` รัน `CREATE TABLE IF NOT EXISTS` และ `ALTER TABLE` แบบตรวจคอลัมน์ก่อนเสมอ เพื่อให้ Docker volume เดิม (`api_ops_data`) อัปเกรดได้อัตโนมัติตอนบูตโดยไม่ต้องรัน migration CLI แยก
+4. **Starter Seeding (`seedStarterData`):** สร้าง Demo Connection (`conn_demo_lowcode`), Demo Mapping Preset (`preset_hr_users`), Demo Workflow (`wf_demo_add_users`), ตัวอย่าง Custom Nodes และ default MCP settings ครั้งแรกที่ DB ว่าง
+
+---
+
+## 3. Tables Schema (9 Tables — `apps/backend/src/db/schema.ts`)
+
+| Table | Primary Key | Purpose & Notable Columns |
+| :--- | :--- | :--- |
+| `connections` | `id` | Platform connection profile (`name`, `description`, timestamps) |
+| `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), FK `connection_id` cascade |
+| `workflows` | `id` | `name`, `description`, `graph_json`, `is_locked`, `default_env`, `review_status` (`approved`/`pending_review`/`rejected`), `review_note`, `created_by` |
+| `custom_nodes` | `id` | Reusable JS/Python nodes (`language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
+| `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`) |
+| `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`) |
+| `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |
+| `execution_node_runs` | `id` | Per-node execution audit (`execution_id` FK cascade, `node_id`, `node_type`, `node_label`, `status`, `item_count`, `output_preview_json`, `output_json`, `error`) |
+| `execution_item_logs` | `id` | Permanent per-item HTTP audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`) |
+
+### Related Pages
+- [Security & Production Guardrails](../concepts/security-and-guardrails.md)
+- [Execution Engine & Nested Loops](../concepts/execution-and-nested-loops.md)
+- [ADR-001: Built-in `node:sqlite` + Drizzle Proxy](../decisions/adr-log.md#adr-001-built-in-nodesqlite--drizzle-sqlite-proxy)

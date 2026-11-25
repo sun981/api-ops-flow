@@ -308,7 +308,7 @@ export const HttpRequestConfigSchema = z.object({
   queryParams: z.array(KeyValuePairSchema).default([]),
   headers: z.array(KeyValuePairSchema).default([]),
   bodyMode: z.enum(['mapped', 'json', 'none']).default('mapped'),
-  bodyExpression: z.string().default('{{loop.item}}'),
+  bodyExpression: z.string().default('{{input}}'),
   rawBody: z.string().default('{}'),
   timeoutMs: z.number().int().min(500).max(120000).default(15000),
   retries: z.number().int().min(0).max(5).default(0),

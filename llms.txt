@@ -1,0 +1,22 @@
+# API Ops Flow
+
+> Visual Production API Runner (n8n-inspired workflow canvas + Postman-style API operations + Excel bulk runner + built-in MCP Server) built with TypeScript, React 19, Fastify 5, Node 24 (`node:sqlite`), and Python 3 sandbox.
+
+## Agent & LLM Entrypoints
+- [AGENTS.md](./AGENTS.md): Architectural invariants, engineering conventions, security guardrails, and verification checklist for coding agents.
+- [LLM Wiki Index](./docs/wiki/index.md): Structured, interlinked knowledge base covering every subsystem, data contract, API route, and architecture decision.
+- [Wiki Maintenance Schema](./docs/wiki/SCHEMA.md): Rules for reading, updating, and linting the wiki whenever code changes.
+- [Wiki Activity Log](./docs/wiki/log.md): Chronological record of feature additions, architectural changes, and wiki updates.
+
+## Core Concept Pages
+- [Expressions, Chaining & Upstream Context](./docs/wiki/concepts/expressions-and-chaining.md): `A -> B -> C` chaining, `{{input}}`, `{{$("Node Label")}}`, `{{loop.item}}`, n8n-style Variable Picker, and live previews.
+- [Execution Engine & Nested Loops](./docs/wiki/concepts/execution-and-nested-loops.md): Execution modes (`full`, `run_to_node`, `test_first_row`, `retry_failed`), recursive nested loops, SSE events, and per-node output capture.
+- [Security & Production Guardrails](./docs/wiki/concepts/security-and-guardrails.md): AES-256-GCM encryption, audit masking, isolated JS/Python sandbox, human approval gates, and PROD protection.
+
+## Architecture & Reference Pages
+- [System Overview & Deployment](./docs/wiki/architecture/system-overview.md): Monorepo layout, shared-first contract, local dev, and Docker single-container runtime.
+- [Node Catalog (10 Built-in Types)](./docs/wiki/architecture/node-catalog.md): Full config/output contract for all 10 node types and checklist for adding a new node.
+- [Database & Storage](./docs/wiki/architecture/database-and-storage.md): `node:sqlite` WAL + Drizzle `sqlite-proxy` and all 9 table schemas.
+- [REST API & MCP Reference](./docs/wiki/architecture/api-and-mcp-reference.md): All Fastify REST endpoints, SSE protocol, 12 MCP tools, and Portable Workflow JSON v1.0.
+- [Frontend Canvas & UX](./docs/wiki/architecture/frontend-canvas-and-ux.md): React Flow canvas, Loop Boundaries, Waterfall Auto-Layout, 3-tab Node Inspector, and CodeMirror 6.
+- [Architecture Decision Records (ADR)](./docs/wiki/decisions/adr-log.md): Rationale behind core technical choices.

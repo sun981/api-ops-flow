@@ -1,19 +1,66 @@
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+/**
+ * Normalizes n8n-style `$("Node Name").body.id` or `$('Node Name').body.id`
+ * into `$node["Node Name"].body.id` before parsing path segments.
+ */
+function normalizeExpressionSyntax(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  const n8nCallMatch = trimmed.match(/^\$\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')\s*\)(.*)$/);
+  if (n8nCallMatch) {
+    const label = (n8nCallMatch[1] ?? n8nCallMatch[2] ?? '').replace(/\\(["'\\])/g, '$1');
+    const rest = n8nCallMatch[3] ?? '';
+    return `$node[${JSON.stringify(label)}]${rest}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Parses dot paths, numeric indices, and quoted bracket keys:
+ * - `http_1.body.data.id` -> ['http_1', 'body', 'data', 'id']
+ * - `items[0].email` -> ['items', 0, 'email']
+ * - `excel_1.rows[0]["ชื่อ-นามสกุล"]` -> ['excel_1', 'rows', 0, 'ชื่อ-นามสกุล']
+ * - `$node["Login API"].body.token` -> ['$node', 'Login API', 'body', 'token']
+ * - `$("Login API").body.token` -> ['$node', 'Login API', 'body', 'token']
+ */
 export function parsePathSegments(path: string): Array<string | number> {
   if (!path || path === '$') return [];
-  const cleaned = path.startsWith('$.') ? path.slice(2) : path.startsWith('$') ? path.slice(1) : path;
+  const normalized = normalizeExpressionSyntax(path);
+  const cleaned = normalized.startsWith('$.')
+    ? normalized.slice(2)
+    : normalized.startsWith('$[')
+      ? normalized.slice(1)
+      : normalized;
+
   const segments: Array<string | number> = [];
-  const regex = /([^.[\]]+)|\[(\d+)\]/g;
+  const regex =
+    /\[\s*"((?:\\.|[^"\\])*)"\s*\]|\[\s*'((?:\\.|[^'\\])*)'\s*\]|\[\s*(\d+)\s*\]|([^.[\]]+)/g;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(cleaned)) !== null) {
     if (match[1] !== undefined) {
-      segments.push(match[1]);
+      segments.push(match[1].replace(/\\(["\\])/g, '$1'));
     } else if (match[2] !== undefined) {
-      segments.push(Number(match[2]));
+      segments.push(match[2].replace(/\\(['\\])/g, '$1'));
+    } else if (match[3] !== undefined) {
+      segments.push(Number(match[3]));
+    } else if (match[4] !== undefined) {
+      const key = match[4].trim();
+      if (key) segments.push(key);
     }
   }
   return segments;
+}
+
+/**
+ * Appends a property key onto a path prefix, switching to `["..."]` bracket
+ * notation automatically whenever the key contains dots, spaces, brackets, or quotes.
+ */
+export function appendPathSegment(prefix: string, key: string): string {
+  const needsBrackets = /[.[\]\s"'\\()]/.test(key) || key.length === 0;
+  if (!prefix) {
+    return needsBrackets ? `[${JSON.stringify(key)}]` : key;
+  }
+  return needsBrackets ? `${prefix}[${JSON.stringify(key)}]` : `${prefix}.${key}`;
 }
 
 export function getByPath(obj: unknown, path: string): unknown {
@@ -59,6 +106,17 @@ export function setByPath(target: Record<string, unknown>, path: string, value: 
 const SINGLE_EXPR_REGEX = /^\{\{\s*([^}]+?)\s*\}\}$/;
 const TEMPLATE_REGEX = /\{\{\s*([^}]+?)\s*\}\}/g;
 
+export function extractTemplateExpressions(template: string): string[] {
+  const matches: string[] = [];
+  const re = new RegExp(TEMPLATE_REGEX.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(template)) !== null) {
+    const expr = m[1]?.trim();
+    if (expr) matches.push(expr);
+  }
+  return matches;
+}
+
 export function resolveExpressionValue(expression: string, context: Record<string, unknown>): unknown {
   const trimmed = expression.trim();
   const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
@@ -87,7 +145,7 @@ export function resolveJsonTemplate(rawJson: string, context: Record<string, unk
   const trimmed = rawJson.trim();
   if (!trimmed) return undefined;
 
-  // If entire body is a single expression like {{loop.item}}
+  // If entire body is a single expression like {{input}} or {{loop.item}}
   const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
   if (singleMatch) {
     return getByPath(context, singleMatch[1].trim());
@@ -128,26 +186,61 @@ function walkAndResolve(node: unknown, context: Record<string, unknown>): unknow
 
 export interface VariableSuggestion {
   path: string;
+  /** Short field path relative to the source node/scope (e.g. `body.data.id`) */
+  fieldPath?: string;
   expression: string;
   samplePreview: string;
   valueType: string;
+  /** Which node or scope owns this variable */
+  sourceNodeId?: string;
+  sourceNodeLabel?: string;
+}
+
+export function formatSamplePreview(value: unknown, maxLen = 52): string {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'string') {
+    return value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `Array(${value.length})`;
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>);
+    const preview = `{${keys.slice(0, 4).join(', ')}${keys.length > 4 ? ', …' : ''}}`;
+    return preview.length > maxLen ? `${preview.slice(0, maxLen)}…` : preview;
+  }
+  return String(value);
 }
 
 export function flattenObjectPaths(
   value: unknown,
   prefix = '',
   maxDepth = 4,
-  results: VariableSuggestion[] = []
+  results: VariableSuggestion[] = [],
+  basePrefix?: string
 ): VariableSuggestion[] {
+  const rootPrefix = basePrefix ?? prefix;
   if (maxDepth < 0 || value === undefined) return results;
+
+  const computeFieldPath = (fullPath: string): string => {
+    if (!rootPrefix) return fullPath;
+    if (fullPath === rootPrefix) return '(whole object)';
+    if (fullPath.startsWith(`${rootPrefix}.`)) return fullPath.slice(rootPrefix.length + 1);
+    if (fullPath.startsWith(rootPrefix)) return fullPath.slice(rootPrefix.length);
+    return fullPath;
+  };
 
   if (value === null || typeof value !== 'object') {
     if (prefix) {
-      const preview = String(value);
       results.push({
         path: prefix,
+        fieldPath: computeFieldPath(prefix),
         expression: `{{${prefix}}}`,
-        samplePreview: preview.length > 48 ? `${preview.slice(0, 48)}...` : preview,
+        samplePreview: formatSamplePreview(value),
         valueType: value === null ? 'null' : typeof value,
       });
     }
@@ -158,13 +251,32 @@ export function flattenObjectPaths(
     if (prefix) {
       results.push({
         path: prefix,
+        fieldPath: computeFieldPath(prefix),
         expression: `{{${prefix}}}`,
         samplePreview: `Array(${value.length})`,
         valueType: 'array',
       });
     }
-    if (value.length > 0 && typeof value[0] === 'object' && value[0] !== null) {
-      flattenObjectPaths(value[0], prefix ? `${prefix}[0]` : '[0]', maxDepth - 1, results);
+    if (value.length > 0) {
+      const first = value[0];
+      if (typeof first === 'object' && first !== null) {
+        flattenObjectPaths(
+          first,
+          prefix ? `${prefix}[0]` : '[0]',
+          maxDepth - 1,
+          results,
+          rootPrefix
+        );
+      } else if (prefix) {
+        const firstPath = `${prefix}[0]`;
+        results.push({
+          path: firstPath,
+          fieldPath: computeFieldPath(firstPath),
+          expression: `{{${firstPath}}}`,
+          samplePreview: formatSamplePreview(first),
+          valueType: first === null ? 'null' : typeof first,
+        });
+      }
     }
     return results;
   }
@@ -172,16 +284,17 @@ export function flattenObjectPaths(
   if (prefix) {
     results.push({
       path: prefix,
+      fieldPath: computeFieldPath(prefix),
       expression: `{{${prefix}}}`,
-      samplePreview: `{${Object.keys(value).slice(0, 4).join(', ')}}`,
+      samplePreview: formatSamplePreview(value),
       valueType: 'object',
     });
   }
 
   for (const [key, val] of Object.entries(value)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
-    const nextPrefix = prefix ? `${prefix}.${key}` : key;
-    flattenObjectPaths(val, nextPrefix, maxDepth - 1, results);
+    const nextPrefix = appendPathSegment(prefix, key);
+    flattenObjectPaths(val, nextPrefix, maxDepth - 1, results, rootPrefix);
   }
   return results;
 }
