@@ -40,6 +40,8 @@ import {
   analyzeLoopScopes,
   analyzeUpstreamContext,
   createDefaultNodeConfig,
+  getNextNodeNumber,
+  resolveNodeNumbers,
   type CodeNodeConfig,
   type Connection,
   type CustomNodeDefinition,
@@ -109,6 +111,15 @@ function graphToReactFlow(
   onOpenMapper: (nodeId: string) => void,
   onOpenCodeEditor: (nodeId: string) => void
 ): { rfNodes: Node<CanvasNodeData>[]; rfEdges: Edge[] } {
+  const numMap = resolveNodeNumbers(
+    graph.nodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      position: n.position,
+      nodeNumber: n.data.nodeNumber,
+    })),
+    graph.edges
+  );
   const rfNodes: Node<CanvasNodeData>[] = graph.nodes.map((n) => ({
     id: n.id,
     type: 'workflowNode',
@@ -116,6 +127,7 @@ function graphToReactFlow(
     draggable: !isLocked,
     data: {
       label: n.data.label,
+      nodeNumber: numMap[n.id],
       nodeType: n.type,
       config: n.data.config,
       runtime: runtimeByNode[n.id],
@@ -153,6 +165,18 @@ function graphToReactFlow(
 }
 
 function reactFlowToGraph(nodes: Node<CanvasNodeData>[], edges: Edge[]): WorkflowGraph {
+  const numMap = resolveNodeNumbers(
+    nodes.map((n) => ({
+      id: n.id,
+      type: n.data.nodeType,
+      position: n.position,
+    })),
+    edges.map((e) => ({
+      source: e.source,
+      target: e.target,
+      sourceHandle: e.sourceHandle ?? null,
+    }))
+  );
   return {
     nodes: nodes.map((n) => ({
       id: n.id,
@@ -160,6 +184,7 @@ function reactFlowToGraph(nodes: Node<CanvasNodeData>[], edges: Edge[]): Workflo
       position: n.position,
       data: {
         label: n.data.label,
+        nodeNumber: numMap[n.id],
         config: n.data.config,
       },
     })),
@@ -196,6 +221,7 @@ export default function App() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<CanvasNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
   const [mapperModalNodeId, setMapperModalNodeId] = useState<string | null>(null);
   const [codeModalNodeId, setCodeModalNodeId] = useState<string | null>(null);
 
@@ -301,39 +327,65 @@ export default function App() {
     [nodes, edges]
   );
 
+  // Live execution-flow node numbering (#1, #2, #3...) — updates instantly on add/delete/rewire!
+  const nodeNumberById = useMemo(
+    () =>
+      resolveNodeNumbers(
+        nodes.map((n) => ({
+          id: n.id,
+          type: n.data.nodeType,
+          position: n.position,
+        })),
+        edges.map((e) => ({
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle ?? null,
+        }))
+      ),
+    [edges, nodes]
+  );
+
   const renderedNodes = useMemo(() => {
-    if (!showLoopBoundaries || loopScopes.length === 0) {
-      return nodes.map((n) =>
-        n.data.loopBadge || n.data.loopColorIndex !== undefined
-          ? { ...n, data: { ...n.data, loopBadge: undefined, loopColorIndex: undefined } }
-          : n
-      );
-    }
     const badgeMap = new Map<string, { badge: 'start' | 'end' | 'start_end'; colorIndex: number }>();
-    // Sort shallow-to-deep so innermost loop owns the badge on shared nodes
-    const sortedScopes = [...loopScopes].sort((a, b) => a.depth - b.depth);
-    for (const s of sortedScopes) {
-      const startSet = new Set(s.startNodeIds);
-      const endSet = new Set(s.endNodeIds);
-      for (const id of s.directBodyNodeIds) {
-        const isStart = startSet.has(id);
-        const isEnd = endSet.has(id);
-        if (isStart && isEnd) badgeMap.set(id, { badge: 'start_end', colorIndex: s.colorIndex });
-        else if (isStart) badgeMap.set(id, { badge: 'start', colorIndex: s.colorIndex });
-        else if (isEnd) badgeMap.set(id, { badge: 'end', colorIndex: s.colorIndex });
+    if (showLoopBoundaries && loopScopes.length > 0) {
+      // Sort shallow-to-deep so innermost loop owns the badge on shared nodes
+      const sortedScopes = [...loopScopes].sort((a, b) => a.depth - b.depth);
+      for (const s of sortedScopes) {
+        const startSet = new Set(s.startNodeIds);
+        const endSet = new Set(s.endNodeIds);
+        for (const id of s.directBodyNodeIds) {
+          const isStart = startSet.has(id);
+          const isEnd = endSet.has(id);
+          if (isStart && isEnd) badgeMap.set(id, { badge: 'start_end', colorIndex: s.colorIndex });
+          else if (isStart) badgeMap.set(id, { badge: 'start', colorIndex: s.colorIndex });
+          else if (isEnd) badgeMap.set(id, { badge: 'end', colorIndex: s.colorIndex });
+        }
       }
     }
     return nodes.map((n) => {
       const info = badgeMap.get(n.id);
-      if (n.data.loopBadge === info?.badge && n.data.loopColorIndex === info?.colorIndex) {
+      const isHighlighted = highlightedNodeId === n.id;
+      const liveNum = nodeNumberById[n.id];
+      if (
+        n.data.loopBadge === info?.badge &&
+        n.data.loopColorIndex === info?.colorIndex &&
+        Boolean(n.data.isHighlighted) === isHighlighted &&
+        n.data.nodeNumber === liveNum
+      ) {
         return n;
       }
       return {
         ...n,
-        data: { ...n.data, loopBadge: info?.badge, loopColorIndex: info?.colorIndex },
+        data: {
+          ...n.data,
+          nodeNumber: liveNum,
+          loopBadge: info?.badge,
+          loopColorIndex: info?.colorIndex,
+          isHighlighted,
+        },
       };
     });
-  }, [nodes, loopScopes, showLoopBoundaries]);
+  }, [highlightedNodeId, loopScopes, nodeNumberById, nodes, showLoopBoundaries]);
 
   const handleAutoLayout = useCallback(() => {
     if (isLocked || nodes.length === 0) return;
@@ -749,6 +801,7 @@ export default function App() {
     if (isLocked) return;
     const count = nodes.filter((n) => n.data.nodeType === type).length + 1;
     const id = `${type.split('_')[0]}_${Date.now().toString(36).slice(-4)}`;
+    const nextNum = getNextNodeNumber(nodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
     const newNode: Node<CanvasNodeData> = {
       id,
       type: 'workflowNode',
@@ -756,6 +809,7 @@ export default function App() {
       draggable: !isLocked,
       data: {
         label: `${NODE_META[type].title} ${count}`,
+        nodeNumber: nextNum,
         nodeType: type,
         config: createDefaultNodeConfig(type),
         isLocked,
@@ -772,6 +826,7 @@ export default function App() {
   const handleAddCustomNode = (def: CustomNodeDefinition) => {
     if (isLocked || !activeWorkflowId) return;
     const id = `cnode_${Date.now().toString(36).slice(-4)}`;
+    const nextNum = getNextNodeNumber(nodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
     const defaultParams: Record<string, unknown> = {};
     for (const p of def.paramsSchema) {
       if (p.defaultValue !== '') defaultParams[p.name] = p.defaultValue;
@@ -783,6 +838,7 @@ export default function App() {
       draggable: !isLocked,
       data: {
         label: def.name,
+        nodeNumber: nextNum,
         nodeType: 'custom_node',
         config: {
           customNodeId: def.id,
@@ -983,9 +1039,11 @@ export default function App() {
         id: n.id,
         type: n.data.nodeType,
         label: n.data.label,
+        nodeNumber: nodeNumberById[n.id],
+        position: n.position,
         config: n.data.config,
       })),
-    [nodes]
+    [nodeNumberById, nodes]
   );
 
   const graphEdgesForAnalysis = useMemo(
@@ -1630,6 +1688,7 @@ export default function App() {
           {selectedNode && (
             <NodeInspector
               nodeId={selectedNode.id}
+              nodeNumber={nodeNumberById[selectedNode.id]}
               nodeType={selectedNode.data.nodeType}
               label={selectedNode.data.label}
               config={selectedNode.data.config}
@@ -1660,12 +1719,14 @@ export default function App() {
                   prev.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id)
                 );
                 setSelectedNodeId(null);
+                setHighlightedNodeId(null);
                 setDirty(true);
               }}
               onRunToNode={() => void requestRun('run_to_node', { targetNodeId: selectedNode.id })}
               onRunUpstreamNode={(targetId) =>
                 void requestRun('run_to_node', { targetNodeId: targetId })
               }
+              onHoverNode={setHighlightedNodeId}
               onOpenMapper={() => setMapperModalNodeId(selectedNode.id)}
               onOpenCodeEditor={() => setCodeModalNodeId(selectedNode.id)}
               onInspectCustomNodeDef={(cnId) => {
@@ -1674,7 +1735,10 @@ export default function App() {
               }}
               onTestFirstRow={() => void requestRun('test_first_row')}
               onNotify={showToast}
-              onClose={() => setSelectedNodeId(null)}
+              onClose={() => {
+                setSelectedNodeId(null);
+                setHighlightedNodeId(null);
+              }}
             />
           )}
         </div>

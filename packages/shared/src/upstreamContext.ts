@@ -21,6 +21,8 @@ export interface UpstreamGraphNode {
   id: string;
   type: NodeType;
   label: string;
+  nodeNumber?: number;
+  position?: { x: number; y: number };
   config: Record<string, unknown>;
 }
 
@@ -38,6 +40,7 @@ export interface VariableNodeGroup {
   title: string;
   subtitle?: string;
   nodeId?: string;
+  nodeNumber?: number;
   nodeType: NodeType | 'input_scope';
   badge?: string;
   hasLiveData: boolean;
@@ -48,6 +51,7 @@ export interface VariableNodeGroup {
 export interface UpstreamChainNode {
   id: string;
   label: string;
+  nodeNumber: number;
   type: NodeType;
   distance: number;
   hasLiveData: boolean;
@@ -61,12 +65,14 @@ export interface UpstreamAnalysisResult {
   immediateParent: {
     id: string;
     label: string;
+    nodeNumber: number;
     type: NodeType;
     sourceHandle?: string | null;
   } | null;
   previewContext: Record<string, unknown>;
   nodeLabelById: Record<string, string>;
   nodeTypeById: Record<string, NodeType>;
+  nodeNumberById: Record<string, number>;
   upstreamNodeIds: string[];
 }
 
@@ -74,12 +80,161 @@ export interface ExpressionRefInfo {
   raw: string;
   rootKey: string;
   sourceNodeId?: string;
+  sourceNodeNumber?: number;
   sourceLabel: string;
   sourceType: NodeType | 'input_scope' | 'unknown';
   fieldPath: string;
   resolvedValue: unknown;
   isResolved: boolean;
   isUnknownNode: boolean;
+}
+
+export interface NumberableGraphNode {
+  id: string;
+  type?: string;
+  nodeNumber?: number;
+  position?: { x: number; y: number };
+}
+
+/**
+ * Computes sequential execution-flow node numbers (`#1`, `#2`, `#3`...)
+ * dynamically in topological order:
+ * - Walks from entry/root nodes following directed edges.
+ * - For Loop nodes, numbers the loop's `item` body (recursively for nested loops)
+ *   immediately after the Loop node and BEFORE the Loop's `done` branch.
+ * - Breaks ties visually left-to-right (`x`), then top-to-bottom (`y`), then array index.
+ * - Deleting, adding, or rewiring nodes always keeps numbers contiguous `1..N`
+ *   matching the real flow order without breaking canonical `{{nodeId.field}}` expressions.
+ */
+export function resolveNodeNumbers(
+  nodes: readonly NumberableGraphNode[],
+  edges: readonly UpstreamGraphEdge[] = []
+): Record<string, number> {
+  if (nodes.length === 0) return {};
+
+  const indexById = new Map<string, number>();
+  const nodeById = new Map<string, NumberableGraphNode>();
+  nodes.forEach((n, idx) => {
+    indexById.set(n.id, idx);
+    nodeById.set(n.id, n);
+  });
+
+  const compareVisual = (idA: string, idB: string): number => {
+    const a = nodeById.get(idA);
+    const b = nodeById.get(idB);
+    const ax = a?.position?.x ?? 0;
+    const bx = b?.position?.x ?? 0;
+    if (Math.abs(ax - bx) > 10) return ax - bx;
+    const ay = a?.position?.y ?? 0;
+    const by = b?.position?.y ?? 0;
+    if (Math.abs(ay - by) > 10) return ay - by;
+    return (indexById.get(idA) ?? 0) - (indexById.get(idB) ?? 0);
+  };
+
+  // Analyze Loop scopes so each Loop's `item` body is numbered right after the Loop, before `done`
+  const loopScopes = analyzeLoopScopes(
+    nodes.map((n) => ({ id: n.id, type: n.type ?? 'unknown' })),
+    edges
+  );
+  const scopeByLoopId = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
+  const allLoopBodyIds = new Set<string>();
+  for (const s of loopScopes) {
+    for (const bid of s.bodyNodeIds) allLoopBodyIds.add(bid);
+  }
+
+  const orderedIds: string[] = [];
+  const emitted = new Set<string>();
+
+  const emitOrderedSubset = (subsetIds: Set<string>) => {
+    const subNodes = Array.from(subsetIds).filter((id) => !emitted.has(id));
+    if (subNodes.length === 0) return;
+
+    const subSet = new Set(subNodes);
+    const inDeg = new Map<string, number>();
+    const outgoing = new Map<string, Array<{ target: string; handlePriority: number }>>();
+
+    for (const id of subNodes) {
+      inDeg.set(id, 0);
+      outgoing.set(id, []);
+    }
+
+    for (const e of edges) {
+      if (!subSet.has(e.source) || !subSet.has(e.target) || e.source === e.target) continue;
+      // Handle priority: `item` / `true` first, `false` / `done` later
+      const prio =
+        e.sourceHandle === 'item'
+          ? 0
+          : e.sourceHandle === 'true'
+            ? 1
+            : e.sourceHandle === 'false'
+              ? 2
+              : e.sourceHandle === 'done'
+                ? 3
+                : 1;
+      outgoing.get(e.source)!.push({ target: e.target, handlePriority: prio });
+      inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
+    }
+
+    const ready = subNodes.filter((id) => (inDeg.get(id) ?? 0) === 0).sort(compareVisual);
+
+    const visit = (id: string) => {
+      if (emitted.has(id)) return;
+      emitted.add(id);
+      orderedIds.push(id);
+
+      // If this node is a Loop, number its direct `item` body immediately (recursively for nested loops)
+      const scope = scopeByLoopId.get(id);
+      if (scope && scope.directBodyNodeIds.length > 0) {
+        emitOrderedSubset(new Set(scope.directBodyNodeIds));
+      }
+
+      const outs = [...(outgoing.get(id) ?? [])].sort(
+        (a, b) => a.handlePriority - b.handlePriority || compareVisual(a.target, b.target)
+      );
+      for (const edge of outs) {
+        const nextDeg = (inDeg.get(edge.target) ?? 1) - 1;
+        inDeg.set(edge.target, nextDeg);
+        if (nextDeg === 0 && !emitted.has(edge.target)) {
+          ready.push(edge.target);
+        }
+      }
+      ready.sort(compareVisual);
+    };
+
+    while (ready.length > 0) {
+      const next = ready.shift()!;
+      visit(next);
+    }
+
+    // Fallback for any cyclic or unreachable remnants inside this subset
+    const leftovers = subNodes.filter((id) => !emitted.has(id)).sort(compareVisual);
+    for (const id of leftovers) {
+      visit(id);
+    }
+  };
+
+  // Start from top-level nodes (outside any loop body)
+  const topLevelIds = new Set(nodes.filter((n) => !allLoopBodyIds.has(n.id)).map((n) => n.id));
+  emitOrderedSubset(topLevelIds);
+
+  // Catch any orphaned nodes (e.g. disconnected cycle inside a malformed graph)
+  const remaining = new Set(nodes.filter((n) => !emitted.has(n.id)).map((n) => n.id));
+  if (remaining.size > 0) {
+    emitOrderedSubset(remaining);
+  }
+
+  const result: Record<string, number> = {};
+  orderedIds.forEach((id, idx) => {
+    result[id] = idx + 1;
+  });
+  return result;
+}
+
+/**
+ * Returns the next sequential node number (count + 1).
+ */
+export function getNextNodeNumber(nodes: readonly { nodeNumber?: number }[]): number {
+  return nodes.length + 1;
 }
 
 /**
@@ -529,6 +684,7 @@ export function analyzeUpstreamContext(
   const nodesById = new Map<string, UpstreamGraphNode>();
   const nodeLabelById: Record<string, string> = {};
   const nodeTypeById: Record<string, NodeType> = {};
+  const nodeNumberById = resolveNodeNumbers(nodes, edges);
 
   for (const n of nodes) {
     nodesById.set(n.id, n);
@@ -546,6 +702,7 @@ export function analyzeUpstreamContext(
       previewContext: {},
       nodeLabelById,
       nodeTypeById,
+      nodeNumberById,
       upstreamNodeIds: [],
     };
   }
@@ -610,6 +767,7 @@ export function analyzeUpstreamContext(
       previewContext[uid] = eff;
       dollarNodeMap[uid] = eff;
       dollarNodeMap[uNode.label] = eff;
+      dollarNodeMap[`#${nodeNumberById[uid]}`] = eff;
     }
   }
 
@@ -649,6 +807,7 @@ export function analyzeUpstreamContext(
     previewContext[scope.loopNodeId] = loopState;
     dollarNodeMap[scope.loopNodeId] = loopState;
     dollarNodeMap[loopNode.label] = loopState;
+    dollarNodeMap[`#${nodeNumberById[scope.loopNodeId]}`] = loopState;
     effectiveOutputs.set(scope.loopNodeId, loopState);
   }
 
@@ -664,6 +823,7 @@ export function analyzeUpstreamContext(
     immediateParent = {
       id: directParentNode.id,
       label: directParentNode.label,
+      nodeNumber: nodeNumberById[directParentNode.id],
       type: directParentNode.type,
       sourceHandle: primaryEdge.sourceHandle ?? null,
     };
@@ -757,9 +917,10 @@ export function analyzeUpstreamContext(
       title: `Previous Input (${effectiveInputSourceNode.label})`,
       subtitle:
         immediateParent && immediateParent.id !== effectiveInputSourceNode.id
-          ? `input · via ${immediateParent.label}`
-          : `input · direct from ${effectiveInputSourceNode.id}`,
+          ? `input · via #${immediateParent.nodeNumber} ${immediateParent.label}`
+          : `input · from #${nodeNumberById[effectiveInputSourceNode.id]}`,
       nodeId: effectiveInputSourceNode.id,
+      nodeNumber: nodeNumberById[effectiveInputSourceNode.id],
       nodeType: 'input_scope',
       badge: 'INPUT',
       hasLiveData: inputHasLiveData,
@@ -767,7 +928,7 @@ export function analyzeUpstreamContext(
       suggestions: tagSuggestions(
         inputSugs,
         effectiveInputSourceNode.id,
-        `Input (${effectiveInputSourceNode.label})`
+        `Input (#${nodeNumberById[effectiveInputSourceNode.id]} ${effectiveInputSourceNode.label})`
       ),
     });
   }
@@ -839,8 +1000,9 @@ export function analyzeUpstreamContext(
       title: isInnermost
         ? `Current Loop: ${loopNode.label}`
         : `Outer Loop: ${loopNode.label}`,
-      subtitle: `${prefix} · ${scope.loopNodeId} (depth ${scope.depth})`,
+      subtitle: `${prefix} · #${nodeNumberById[scope.loopNodeId]} (depth ${scope.depth})`,
       nodeId: scope.loopNodeId,
+      nodeNumber: nodeNumberById[scope.loopNodeId],
       nodeType: 'loop',
       badge: isInnermost ? 'LOOP' : `OUTER L${scope.depth}`,
       hasLiveData: Boolean(sample?.hasLiveData),
@@ -875,8 +1037,9 @@ export function analyzeUpstreamContext(
       id: uid,
       kind: 'upstream_node',
       title: uNode.label || uid,
-      subtitle: `${uid} · ${dist === 1 ? '1 step before' : `${dist} steps before`}`,
+      subtitle: `#${nodeNumberById[uid]} · ${uid} · ${dist === 1 ? '1 step before' : `${dist} steps before`}`,
       nodeId: uid,
+      nodeNumber: nodeNumberById[uid],
       nodeType: uNode.type,
       badge: dist === 1 ? 'PREV NODE' : `STEP -${dist}`,
       hasLiveData: hasLive,
@@ -891,6 +1054,7 @@ export function analyzeUpstreamContext(
     return {
       id: uid,
       label: uNode.label || uid,
+      nodeNumber: nodeNumberById[uid],
       type: uNode.type,
       distance: distanceById.get(uid) ?? 1,
       hasLiveData: liveSet.has(uid),
@@ -918,13 +1082,14 @@ export function analyzeUpstreamContext(
     previewContext,
     nodeLabelById,
     nodeTypeById,
+    nodeNumberById,
     upstreamNodeIds: upstreamNearestFirst.map(([id]) => id),
   };
 }
 
 /**
  * Inspects every `{{...}}` expression inside a string and maps each one back
- * to its human-readable source node label + live resolved value.
+ * to its human-readable source node label, permanent `#N` badge, and live resolved value.
  */
 export function describeExpressionReferences(
   template: string,
@@ -935,6 +1100,10 @@ export function describeExpressionReferences(
 
   const upstreamSet = new Set(analysis.upstreamNodeIds);
   const enclosingIds = new Set(analysis.enclosingLoops.map((l) => l.loopNodeId));
+  const idByNodeNumber = new Map<string, string>();
+  for (const [nid, num] of Object.entries(analysis.nodeNumberById)) {
+    idByNodeNumber.set(`#${num}`, nid);
+  }
 
   return exprs.map((raw) => {
     const segments = parsePathSegments(raw);
@@ -945,12 +1114,14 @@ export function describeExpressionReferences(
 
     if (rootKey === 'input' || rootKey === '$input') {
       const parentLabel = analysis.immediateParent?.label;
+      const parentId = analysis.immediateParent?.id;
       const fieldPath = segments.length > 1 ? segments.slice(1).join('.') : '(whole input)';
       return {
         raw,
         rootKey,
-        sourceNodeId: analysis.immediateParent?.id,
-        sourceLabel: parentLabel ? `Previous Input (${parentLabel})` : 'Previous Input',
+        sourceNodeId: parentId,
+        sourceNodeNumber: parentId ? analysis.nodeNumberById[parentId] : undefined,
+        sourceLabel: parentLabel ? `Input (${parentLabel})` : 'Previous Input',
         sourceType: 'input_scope',
         fieldPath,
         resolvedValue,
@@ -966,6 +1137,7 @@ export function describeExpressionReferences(
         raw,
         rootKey,
         sourceNodeId: inner?.loopNodeId,
+        sourceNodeNumber: inner ? analysis.nodeNumberById[inner.loopNodeId] : undefined,
         sourceLabel: inner ? `Loop: ${inner.loopLabel}` : 'Current Loop',
         sourceType: 'loop',
         fieldPath,
@@ -982,6 +1154,7 @@ export function describeExpressionReferences(
         raw,
         rootKey,
         sourceNodeId: outer?.loopNodeId,
+        sourceNodeNumber: outer ? analysis.nodeNumberById[outer.loopNodeId] : undefined,
         sourceLabel: outer ? `Outer Loop: ${outer.loopLabel}` : 'Outer Loop',
         sourceType: 'loop',
         fieldPath,
@@ -994,14 +1167,16 @@ export function describeExpressionReferences(
     if (rootKey === '$node' && segments.length >= 2) {
       const targetName = String(segments[1]);
       const matchedId =
-        analysis.nodeLabelById[targetName] !== undefined
+        idByNodeNumber.get(targetName) ??
+        (analysis.nodeLabelById[targetName] !== undefined
           ? targetName
-          : Object.entries(analysis.nodeLabelById).find(([, lbl]) => lbl === targetName)?.[0];
+          : Object.entries(analysis.nodeLabelById).find(([, lbl]) => lbl === targetName)?.[0]);
       const fieldPath = segments.length > 2 ? segments.slice(2).join('.') : '(output)';
       return {
         raw,
         rootKey: '$node',
         sourceNodeId: matchedId,
+        sourceNodeNumber: matchedId ? analysis.nodeNumberById[matchedId] : undefined,
         sourceLabel: matchedId ? analysis.nodeLabelById[matchedId] : targetName,
         sourceType: matchedId ? analysis.nodeTypeById[matchedId] : 'unknown',
         fieldPath,
@@ -1018,6 +1193,7 @@ export function describeExpressionReferences(
         raw,
         rootKey,
         sourceNodeId: rootKey,
+        sourceNodeNumber: analysis.nodeNumberById[rootKey],
         sourceLabel: analysis.nodeLabelById[rootKey],
         sourceType: analysis.nodeTypeById[rootKey],
         fieldPath,

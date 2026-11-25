@@ -9,9 +9,12 @@ import {
   evaluateIfCondition,
   extractFieldsFromSample,
   getByPath,
+  getNextNodeNumber,
   resolveJsonTemplate,
+  resolveNodeNumbers,
   resolveTemplateString,
   setByPath,
+  splitTemplateSegments,
 } from './index.js';
 
 describe('@api-ops/shared', () => {
@@ -388,5 +391,86 @@ describe('@api-ops/shared', () => {
     expect(getByPath(analysis.previewContext, 'input.body.data.id')).toBe('usr_901');
     expect(getByPath(analysis.previewContext, 'loop.item.email')).toBe('bob@corp.th');
     expect(getByPath(analysis.previewContext, 'http_a.body.data.id')).toBe('usr_901');
+    // Permanent #N node number shorthand also resolves identically!
+    expect(getByPath(analysis.previewContext, '#3.body.data.id')).toBe('usr_901');
+  });
+
+  it('numbers nodes dynamically in nested-loop execution flow order and renumbers cleanly when a node is deleted', () => {
+    const nodes = [
+      { id: 'export_all', type: 'export_excel', position: { x: 400, y: 400 } },
+      { id: 'gen', type: 'code', position: { x: 0, y: 100 } },
+      { id: 'loop_outer', type: 'loop', position: { x: 200, y: 100 } },
+      { id: 'post_u', type: 'http_request', position: { x: 400, y: 100 } },
+      { id: 'loop_inner', type: 'loop', position: { x: 600, y: 100 } },
+      { id: 'post_r', type: 'http_request', position: { x: 800, y: 50 } },
+      { id: 'patch_u', type: 'http_request', position: { x: 800, y: 200 } },
+      { id: 'merge_u', type: 'merge', position: { x: 1000, y: 200 } },
+      { id: 'post_outer', type: 'code', position: { x: 200, y: 400 } },
+    ];
+    const edges = [
+      { source: 'gen', target: 'loop_outer' },
+      { source: 'loop_outer', target: 'post_u', sourceHandle: 'item' },
+      { source: 'post_u', target: 'loop_inner' },
+      { source: 'loop_inner', target: 'post_r', sourceHandle: 'item' },
+      { source: 'loop_inner', target: 'patch_u', sourceHandle: 'done' },
+      { source: 'patch_u', target: 'merge_u' },
+      { source: 'loop_outer', target: 'post_outer', sourceHandle: 'done' },
+      { source: 'post_outer', target: 'export_all' },
+    ];
+
+    // Full flow order: gen(1) -> outer(2) -> post_u(3) -> inner(4) -> post_r(5) -> patch_u(6) -> merge_u(7) -> post_outer(8) -> export(9)
+    expect(resolveNodeNumbers(nodes, edges)).toEqual({
+      gen: 1,
+      loop_outer: 2,
+      post_u: 3,
+      loop_inner: 4,
+      post_r: 5,
+      patch_u: 6,
+      merge_u: 7,
+      post_outer: 8,
+      export_all: 9,
+    });
+
+    // After deleting #3 (`post_u`) and rewiring outer -> inner, numbers compact contiguously 1..8!
+    const afterDeleteNodes = nodes.filter((n) => n.id !== 'post_u');
+    const afterDeleteEdges = [
+      { source: 'gen', target: 'loop_outer' },
+      { source: 'loop_outer', target: 'loop_inner', sourceHandle: 'item' },
+      { source: 'loop_inner', target: 'post_r', sourceHandle: 'item' },
+      { source: 'loop_inner', target: 'patch_u', sourceHandle: 'done' },
+      { source: 'patch_u', target: 'merge_u' },
+      { source: 'loop_outer', target: 'post_outer', sourceHandle: 'done' },
+      { source: 'post_outer', target: 'export_all' },
+    ];
+    expect(resolveNodeNumbers(afterDeleteNodes, afterDeleteEdges)).toEqual({
+      gen: 1,
+      loop_outer: 2,
+      loop_inner: 3,
+      post_r: 4,
+      patch_u: 5,
+      merge_u: 6,
+      post_outer: 7,
+      export_all: 8,
+    });
+
+    expect(getNextNodeNumber(afterDeleteNodes)).toBe(9);
+
+    const segs = splitTemplateSegments('/api/v1/users/{{#2.body.data.id}}/roles?dept={{#1.dept}}');
+    expect(segs).toEqual([
+      { type: 'text', value: '/api/v1/users/', start: 0, end: 14 },
+      { type: 'expr', raw: '#2.body.data.id', expression: '{{#2.body.data.id}}', start: 14, end: 33 },
+      { type: 'text', value: '/roles?dept=', start: 33, end: 45 },
+      { type: 'expr', raw: '#1.dept', expression: '{{#1.dept}}', start: 45, end: 56 },
+    ]);
+
+    const ctx = {
+      $node: {
+        '#1': { dept: 'IT' },
+        '#2': { body: { data: { id: 'usr_55' } } },
+      },
+    };
+    expect(
+      resolveTemplateString('/api/v1/users/{{#2.body.data.id}}/roles?dept={{#1.dept}}', ctx)
+    ).toBe('/api/v1/users/usr_55/roles?dept=IT');
   });
 });

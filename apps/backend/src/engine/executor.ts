@@ -19,6 +19,7 @@ import {
   MergeConfigSchema,
   resolveExpressionValue,
   resolveJsonTemplate,
+  resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
   type EnvType,
@@ -543,6 +544,15 @@ async function executeGraphAsync(
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const nodeNumberById = resolveNodeNumbers(
+    graph.nodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      position: n.position,
+      nodeNumber: n.data.nodeNumber,
+    })),
+    graph.edges
+  );
 
   const buildTopContext = (flowInput: unknown): Record<string, unknown> => ({
     ...nodeOutputs,
@@ -739,6 +749,7 @@ async function executeGraphAsync(
         };
         iterDollarNode[loopNode.id] = loopState;
         iterDollarNode[loopNode.data.label] = loopState;
+        iterDollarNode[`#${nodeNumberById[loopNode.id]}`] = loopState;
         iterFlowOutputs.set(loopNode.id, entry.item);
 
         const iterContext: Record<string, unknown> = {
@@ -755,6 +766,7 @@ async function executeGraphAsync(
           iterContext[bNode.id] = outVal;
           iterDollarNode[bNode.id] = outVal;
           iterDollarNode[bNode.data.label] = outVal;
+          iterDollarNode[`#${nodeNumberById[bNode.id]}`] = outVal;
           iterFlowOutputs.set(bNode.id, flowVal);
         };
 
@@ -1230,6 +1242,7 @@ async function executeGraphAsync(
           nodeOutputs[bNode.id] = bOut;
           topDollarNode[bNode.id] = bOut;
           topDollarNode[bNode.data.label] = bOut;
+          topDollarNode[`#${nodeNumberById[bNode.id]}`] = bOut;
 
           await ctx.db
             .insert(executionNodeRuns)
@@ -1734,6 +1747,7 @@ async function executeGraphAsync(
         nodeOutputs[node.id] = output;
         topDollarNode[node.id] = output;
         topDollarNode[node.data.label] = output;
+        topDollarNode[`#${nodeNumberById[node.id]}`] = output;
         if (node.type === 'if_condition') {
           topFlowOutputs.set(node.id, flowInput);
         } else {

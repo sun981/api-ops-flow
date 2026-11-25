@@ -355,6 +355,7 @@ export const WorkflowNodeSchema = z.object({
   }),
   data: z.object({
     label: z.string(),
+    nodeNumber: z.number().int().positive().optional(),
     config: z.record(z.unknown()),
   }),
 });

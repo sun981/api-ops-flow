@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDownToLine,
   ArrowRightLeft,
@@ -10,8 +11,12 @@ import {
   Copy,
   ExternalLink,
   FileUp,
+  GripVertical,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   X,
@@ -38,12 +43,13 @@ import {
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { NODE_META } from './WorkflowNodeCard';
-import { VariablePickerPopover } from './VariablePickerPopover';
+import { DRAG_EXPR_MIME, VariablePickerPopover } from './VariablePickerPopover';
 import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
 
 interface NodeInspectorProps {
   nodeId: string;
+  nodeNumber?: number;
   nodeType: NodeType;
   label: string;
   config: Record<string, unknown>;
@@ -57,6 +63,7 @@ interface NodeInspectorProps {
   onDeleteNode: () => void;
   onRunToNode: () => void;
   onRunUpstreamNode: (targetNodeId: string) => void;
+  onHoverNode?: (nodeId: string | null) => void;
   onOpenMapper: () => void;
   onOpenCodeEditor: () => void;
   onInspectCustomNodeDef: (customNodeId: string) => void;
@@ -67,6 +74,7 @@ interface NodeInspectorProps {
 
 export function NodeInspector({
   nodeId,
+  nodeNumber,
   nodeType,
   label,
   config,
@@ -80,6 +88,7 @@ export function NodeInspector({
   onDeleteNode,
   onRunToNode,
   onRunUpstreamNode,
+  onHoverNode,
   onOpenMapper,
   onOpenCodeEditor,
   onInspectCustomNodeDef,
@@ -88,6 +97,7 @@ export function NodeInspector({
   onClose,
 }: NodeInspectorProps) {
   const [tab, setTab] = useState<'config' | 'input' | 'output'>('config');
+  const [expandedModal, setExpandedModal] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [showPasteBox, setShowPasteBox] = useState(false);
@@ -95,11 +105,30 @@ export function NodeInspector({
   const [copiedId, setCopiedId] = useState(false);
   const [copiedExpr, setCopiedExpr] = useState<string | null>(null);
   const [collapsedInputGroups, setCollapsedInputGroups] = useState<Record<string, boolean>>({});
+  const [upstreamSearch, setUpstreamSearch] = useState('');
+  const [upstreamFilterId, setUpstreamFilterId] = useState<string | null>(null);
+  const [jsonDragOver, setJsonDragOver] = useState(false);
   const lastUploadedFileRef = useRef<File | null>(null);
   const jsonEditorRef = useRef<SyntaxEditorHandle | null>(null);
 
   const meta = NODE_META[nodeType];
   const Icon = meta.icon;
+
+  // Close 3-pane modal with Escape
+  useEffect(() => {
+    if (!expandedModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpandedModal(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expandedModal]);
+
+  // Reset upstream filter when switching selected node
+  useEffect(() => {
+    setUpstreamFilterId(null);
+    setUpstreamSearch('');
+  }, [nodeId]);
 
   // Allow excel_input upload even when Run-Only lock is enabled (operators upload new Excel!)
   const configReadOnly = isLocked && nodeType !== 'excel_input' && nodeType !== 'manual_form';
@@ -186,1655 +215,1981 @@ export function NodeInspector({
     );
   };
 
-  return (
-    <div className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
-            <Icon className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="truncate text-xs font-semibold text-white">{meta.title}</div>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(nodeId);
-                setCopiedId(true);
-                onNotify?.(`Copied node ID: ${nodeId}`);
-                setTimeout(() => setCopiedId(false), 1200);
-              }}
-              title="Click to copy Node ID"
-              className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400 hover:text-indigo-300"
-            >
-              <span>ID: {nodeId}</span>
-              {copiedId ? (
-                <Check className="h-2.5 w-2.5 text-emerald-400" />
-              ) : (
-                <Copy className="h-2.5 w-2.5 opacity-60" />
-              )}
-            </button>
-          </div>
-        </div>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={onRunToNode}
-            title="Run up to this node (Debug — runs Row 1 safely if inside a Loop)"
-            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
-          >
-            <Play className="h-3 w-3" />
-            Run here
-          </button>
-          {!isLocked && (
-            <button
-              type="button"
-              onClick={onDeleteNode}
-              title="Delete Node"
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
+  const filteredUpstreamGroups = useMemo(() => {
+    const q = upstreamSearch.trim().toLowerCase();
+    return upstreamAnalysis.groups
+      .filter((g) => !upstreamFilterId || g.id === upstreamFilterId)
+      .map((g) => {
+        if (!q) return g;
+        const groupMatch =
+          g.title.toLowerCase().includes(q) ||
+          (g.nodeNumber !== undefined && `#${g.nodeNumber}`.includes(q));
+        const matchingSugs = groupMatch
+          ? g.suggestions
+          : g.suggestions.filter(
+              (s) =>
+                (s.fieldPath ?? s.path).toLowerCase().includes(q) ||
+                s.samplePreview.toLowerCase().includes(q)
+            );
+        return { ...g, suggestions: matchingSugs };
+      })
+      .filter((g) => g.suggestions.length > 0);
+  }, [upstreamAnalysis.groups, upstreamFilterId, upstreamSearch]);
 
-      {/* Tabs (n8n-style: Config | Upstream Input | Last Output) */}
-      <div className="flex border-b border-slate-800 bg-slate-950/60 px-3 text-xs">
-        <button
-          type="button"
-          onClick={() => setTab('config')}
-          className={`border-b-2 px-2.5 py-2 font-medium transition ${
-            tab === 'config'
-              ? 'border-indigo-500 text-white'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Configuration
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('input')}
-          className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
-            tab === 'input'
-              ? 'border-cyan-400 text-white'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Upstream
-          {upstreamAnalysis.groups.length > 0 && (
-            <span className="rounded-full bg-cyan-500/20 px-1.5 py-0.2 font-mono text-[10px] text-cyan-300">
-              {upstreamAnalysis.groups.length}
+  // ------------------------------------------------------------------
+  // Panel 1: Upstream Input Explorer (Draggable + Click-to-Copy)
+  // ------------------------------------------------------------------
+  const renderUpstreamPanel = (inModal = false) => (
+    <div className="space-y-3">
+      {/* Chain Breadcrumb */}
+      {upstreamAnalysis.chainPath.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Data Flow Chain
+          </div>
+          <div className="flex flex-wrap items-center gap-1 text-[11px]">
+            {upstreamAnalysis.chainPath.map((step, idx) => (
+              <span key={step.id} className="inline-flex items-center gap-1">
+                {idx > 0 && <span className="text-slate-600">→</span>}
+                <button
+                  type="button"
+                  onMouseEnter={() => onHoverNode?.(step.id)}
+                  onMouseLeave={() => onHoverNode?.(null)}
+                  onClick={() => {
+                    const g = upstreamAnalysis.groups.find(
+                      (gr) => gr.nodeId === step.id && gr.kind !== 'input'
+                    );
+                    if (g) setUpstreamFilterId((cur) => (cur === g.id ? null : g.id));
+                  }}
+                  title={`#${step.nodeNumber} ${step.label} (${step.id}) — click to filter`}
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    step.hasLiveData
+                      ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                  }`}
+                >
+                  <span className="font-mono font-bold opacity-80">#{step.nodeNumber}</span>
+                  <span>{step.label}</span>
+                </button>
+              </span>
+            ))}
+            <span className="text-slate-600">→</span>
+            <span className="inline-flex items-center gap-1 rounded-md border border-indigo-500/50 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
+              {nodeNumber !== undefined && <span className="font-mono">#{nodeNumber}</span>}
+              <span>{label}</span>
             </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('output')}
-          className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
-            tab === 'output'
-              ? 'border-emerald-500 text-white'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Output
-          {lastOutput !== undefined && lastOutput !== null && (
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-          )}
-        </button>
-      </div>
+          </div>
+        </div>
+      )}
 
-      {/* Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
-        {tab === 'input' ? (
-          <div className="space-y-3">
-            {/* Chain Breadcrumb */}
-            {upstreamAnalysis.chainPath.length > 0 && (
-              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  Data Flow Chain
-                </div>
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  {upstreamAnalysis.chainPath.map((step, idx) => (
-                    <span key={step.id} className="inline-flex items-center gap-1">
-                      {idx > 0 && <span className="text-slate-600">→</span>}
-                      <span
-                        title={`${step.label} (${step.id})`}
-                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-                          step.hasLiveData
-                            ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200'
-                            : 'border-slate-700 bg-slate-900 text-slate-300'
-                        }`}
-                      >
-                        {step.label}
-                      </span>
-                    </span>
-                  ))}
-                  <span className="text-slate-600">→</span>
-                  <span className="rounded-md border border-indigo-500/50 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
-                    {label}
-                  </span>
-                </div>
+      {upstreamAnalysis.groups.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-400">
+          <div className="mb-1 font-semibold text-slate-200">ยังไม่มีโหนดต้นน้ำเชื่อมต่อเข้ามา</div>
+          <div className="text-[11px] text-slate-500">
+            ต่อเส้นจากโหนดก่อนหน้า (เช่น #1 → #2 → โหนดนี้) เพื่อดูข้อมูลและลากฟิลด์มาวางที่นี่
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Search + Node filter chips */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 focus-within:border-indigo-500">
+              <Search className="h-3.5 w-3.5 text-slate-400" />
+              <input
+                value={upstreamSearch}
+                onChange={(e) => setUpstreamSearch(e.target.value)}
+                placeholder="ค้นหาฟิลด์หรือโหนด (#1, email, id)..."
+                className="w-full bg-transparent text-[11px] text-slate-100 outline-none placeholder:text-slate-500"
+              />
+              {upstreamSearch && (
+                <button
+                  type="button"
+                  onClick={() => setUpstreamSearch('')}
+                  className="text-[10px] text-slate-500 hover:text-slate-300"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {upstreamAnalysis.groups.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setUpstreamFilterId(null)}
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                    upstreamFilterId === null
+                      ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-200'
+                      : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  All ({upstreamAnalysis.groups.length})
+                </button>
+                {upstreamAnalysis.groups.map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onMouseEnter={() => {
+                      if (g.nodeId) onHoverNode?.(g.nodeId);
+                    }}
+                    onMouseLeave={() => onHoverNode?.(null)}
+                    onClick={() =>
+                      setUpstreamFilterId((cur) => (cur === g.id ? null : g.id))
+                    }
+                    className={`inline-flex max-w-[140px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                      upstreamFilterId === g.id
+                        ? 'border-cyan-500/60 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {g.kind === 'input'
+                      ? '⚡ Input'
+                      : g.kind === 'loop'
+                        ? '🔁 Loop'
+                        : g.nodeNumber !== undefined
+                          ? `#${g.nodeNumber} ${g.title}`
+                          : g.title}
+                  </button>
+                ))}
               </div>
             )}
+          </div>
 
-            {upstreamAnalysis.groups.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-400">
-                <div className="mb-1 font-semibold text-slate-200">ยังไม่มีโหนดต้นน้ำเชื่อมต่อเข้ามา</div>
-                <div className="text-[11px] text-slate-500">
-                  ต่อเส้นจากโหนดก่อนหน้า (เช่น A → B → C) เพื่อดูข้อมูลและคลิกคัดลอกตัวแปรจากโหนดต้นน้ำทุกตัวได้ที่นี่
-                </div>
-              </div>
+          <div className="text-[11px] text-slate-400">
+            {inModal ? (
+              <>
+                <strong className="text-cyan-300">ลากฟิลด์</strong> ไปวางในช่องตั้งค่าตรงกลางได้ทันที หรือคลิกเพื่อคัดลอก
+              </>
             ) : (
               <>
-                <div className="text-[11px] text-slate-400">
-                  คลิกที่ฟิลด์ใดก็ได้เพื่อคัดลอก Expression (เช่น <code className="text-indigo-300">{'{{node.field}}'}</code>) ไปใช้ในโหนดนี้
-                </div>
-                {upstreamAnalysis.groups.map((group) => {
-                  const isCollapsed = Boolean(collapsedInputGroups[group.id]);
-                  return (
-                    <div
-                      key={group.id}
-                      className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70"
-                    >
-                      <div
-                        onClick={() =>
-                          setCollapsedInputGroups((prev) => ({
-                            ...prev,
-                            [group.id]: !prev[group.id],
-                          }))
-                        }
-                        className="flex cursor-pointer items-center justify-between gap-2 bg-slate-900/90 px-2.5 py-2 hover:bg-slate-800/70"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          {isCollapsed ? (
-                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                          )}
-                          {renderGroupIcon(group)}
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-[11px] font-semibold text-slate-100">
-                                {group.title}
-                              </span>
-                              {group.hasLiveData && (
-                                <span
-                                  title="Live output loaded"
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
-                                />
-                              )}
-                            </div>
-                            {group.subtitle && (
-                              <div className="truncate font-mono text-[9.5px] text-slate-500">
-                                {group.subtitle}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        {!group.hasLiveData && group.nodeId && group.kind === 'upstream_node' && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRunUpstreamNode(group.nodeId!);
-                            }}
-                            title={`Run up to "${group.title}"`}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
-                          >
-                            <Play className="h-2.5 w-2.5" /> Run
-                          </button>
-                        )}
-                      </div>
-
-                      {!isCollapsed && (
-                        <div className="divide-y divide-slate-800/40 p-1.5">
-                          {group.suggestions.map((s) => (
-                            <button
-                              key={s.path}
-                              type="button"
-                              onClick={() => handleCopyExpr(s.expression)}
-                              title={`Click to copy ${s.expression}`}
-                              className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-indigo-500/15"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate font-mono text-[11px] font-medium text-indigo-200 group-hover:text-white">
-                                  {s.fieldPath || s.path}
-                                </div>
-                                <div className="truncate text-[10px] text-emerald-300/90">
-                                  {s.samplePreview}
-                                </div>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1">
-                                <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
-                                  {copiedExpr === s.expression ? 'Copied!' : s.expression}
-                                </span>
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                คลิกเพื่อคัดลอก หรือกด <strong className="text-indigo-300">⤢ Expand</strong> เพื่อลากวางแบบ 3 ช่อง (n8n)
               </>
             )}
           </div>
-        ) : tab === 'output' ? (
-          lastOutput !== undefined && lastOutput !== null ? (
-            <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
-              {JSON.stringify(lastOutput, null, 2)}
-            </pre>
-          ) : (
-            <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
-              ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> ด้านบนเพื่อดู Output จริงของโหนดนี้
-            </div>
-          )
-        ) : (
-          <div className="space-y-4">
-            {/* Common Label */}
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">Node Label</label>
-              <input
-                value={label}
-                disabled={isLocked}
-                onChange={(e) => onChangeLabel(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
-              />
-            </div>
 
-            {/* 1. EXCEL INPUT */}
-            {nodeType === 'excel_input' && (() => {
-              const cfg = config as unknown as ExcelInputConfig;
-              const columns = cfg.columns ?? [];
-              const rows = cfg.rows ?? [];
+          {filteredUpstreamGroups.map((group) => {
+            const isCollapsed = !upstreamSearch.trim() && Boolean(collapsedInputGroups[group.id]);
+            return (
+              <div
+                key={group.id}
+                onMouseEnter={() => {
+                  if (group.nodeId) onHoverNode?.(group.nodeId);
+                }}
+                onMouseLeave={() => onHoverNode?.(null)}
+                className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70"
+              >
+                <div
+                  onClick={() =>
+                    setCollapsedInputGroups((prev) => ({
+                      ...prev,
+                      [group.id]: !prev[group.id],
+                    }))
+                  }
+                  className="flex cursor-pointer items-center justify-between gap-2 bg-slate-900/90 px-2.5 py-2 hover:bg-slate-800/70"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    )}
+                    {renderGroupIcon(group)}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        {group.nodeNumber !== undefined && (
+                          <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 font-mono text-[9.5px] font-bold text-indigo-300">
+                            #{group.nodeNumber}
+                          </span>
+                        )}
+                        <span className="truncate text-[11px] font-semibold text-slate-100">
+                          {group.title}
+                        </span>
+                        {group.hasLiveData && (
+                          <span
+                            title="Live output loaded"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                          />
+                        )}
+                      </div>
+                      {group.subtitle && (
+                        <div className="truncate font-mono text-[9.5px] text-slate-500">
+                          {group.subtitle}
+                        </div>
+                      )}
+                    </div>
+                  </div>
 
-              return (
-                <div className="space-y-3">
-                  <div className="flex gap-2">
-                    <label className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 font-medium text-emerald-200 transition hover:bg-emerald-500/25">
-                      <FileUp className="h-3.5 w-3.5" />
-                      {uploading ? 'Parsing...' : 'Upload .xlsx / .csv'}
-                      <input
-                        type="file"
-                        accept=".xlsx,.xls,.csv,.tsv"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) void handleExcelFile(file);
-                          e.target.value = '';
-                        }}
-                      />
-                    </label>
+                  {!group.hasLiveData && group.nodeId && group.kind === 'upstream_node' && (
                     <button
                       type="button"
-                      onClick={() => setShowPasteBox((v) => !v)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-2 text-slate-200 hover:bg-slate-700"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRunUpstreamNode(group.nodeId!);
+                      }}
+                      title={`Run up to "${group.title}"`}
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
                     >
-                      <ClipboardPaste className="h-3.5 w-3.5" />
-                      Paste
+                      <Play className="h-2.5 w-2.5" /> Run
                     </button>
-                  </div>
-
-                  {uploadError && (
-                    <div className="rounded-lg bg-rose-950/60 px-2.5 py-1.5 text-rose-300">
-                      {uploadError}
-                    </div>
-                  )}
-
-                  {showPasteBox && (
-                    <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-950 p-2.5">
-                      <textarea
-                        rows={5}
-                        value={pasteText}
-                        onChange={(e) => setPasteText(e.target.value)}
-                        placeholder="วางตารางที่ Copy จาก Excel ที่นี่ (บรรทัดแรกเป็นชื่อคอลัมน์)..."
-                        className="w-full rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-100 outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={handlePasteTable}
-                        className="w-full rounded-lg bg-emerald-600 py-1.5 font-semibold text-white hover:bg-emerald-500"
-                      >
-                        Load Pasted Table
-                      </button>
-                    </div>
-                  )}
-
-                  {(cfg.sheets?.length ?? 0) > 1 && lastUploadedFileRef.current && (
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Select Sheet</label>
-                      <select
-                        value={cfg.sheetName ?? ''}
-                        onChange={(e) => {
-                          if (lastUploadedFileRef.current) {
-                            void handleExcelFile(lastUploadedFileRef.current, e.target.value);
-                          }
-                        }}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                      >
-                        {cfg.sheets.map((s) => (
-                          <option key={s} value={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>
-                      File: <strong className="text-slate-200">{cfg.fileName || 'None'}</strong> ({rows.length} rows)
-                    </span>
-                    {columns.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const emptyRow: Record<string, unknown> = {};
-                          columns.forEach((c) => {
-                            emptyRow[c] = '';
-                          });
-                          onChangeConfig({ ...cfg, rows: [...rows, emptyRow] });
-                        }}
-                        className="inline-flex items-center gap-0.5 text-emerald-400 hover:text-emerald-300"
-                      >
-                        <Plus className="h-3 w-3" /> Add Row
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Inline Editable Data Grid */}
-                  {columns.length > 0 && (
-                    <div className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950">
-                      <table className="w-full border-collapse text-[11px]">
-                        <thead className="sticky top-0 bg-slate-900 text-slate-400">
-                          <tr>
-                            <th className="border-b border-slate-800 px-2 py-1 text-left">#</th>
-                            {columns.map((col) => (
-                              <th key={col} className="border-b border-slate-800 px-2 py-1 text-left whitespace-nowrap">
-                                {col}
-                              </th>
-                            ))}
-                            <th className="border-b border-slate-800 px-1 py-1" />
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {rows.map((row, rIdx) => (
-                            <tr key={rIdx} className="border-b border-slate-800/60 hover:bg-slate-900/60">
-                              <td className="px-2 py-1 font-mono text-slate-500">{rIdx + 1}</td>
-                              {columns.map((col) => (
-                                <td key={col} className="px-1 py-0.5">
-                                  <input
-                                    value={String(row[col] ?? '')}
-                                    onChange={(e) => {
-                                      const nextRows = rows.map((r, i) =>
-                                        i === rIdx ? { ...r, [col]: e.target.value } : r
-                                      );
-                                      onChangeConfig({ ...cfg, rows: nextRows });
-                                    }}
-                                    className="w-28 rounded bg-transparent px-1.5 py-0.5 text-slate-100 outline-none focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500"
-                                  />
-                                </td>
-                              ))}
-                              <td className="px-1 py-0.5">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onChangeConfig({
-                                      ...cfg,
-                                      rows: rows.filter((_, i) => i !== rIdx),
-                                    })
-                                  }
-                                  className="text-slate-600 hover:text-rose-400"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
                   )}
                 </div>
-              );
-            })()}
 
-            {/* 2. MANUAL FORM INPUT */}
-            {nodeType === 'manual_form' && (() => {
-              const cfg = config as unknown as ManualFormConfig;
-              const fields = cfg.fields ?? [];
-              return (
-                <div className="space-y-3">
-                  <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
-                    {(['form', 'json'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => onChangeConfig({ ...cfg, mode: m })}
-                        className={`flex-1 rounded-md py-1 text-xs font-medium capitalize ${
-                          cfg.mode === m ? 'bg-teal-600 text-white' : 'text-slate-400'
-                        }`}
+                {!isCollapsed && (
+                  <div className="divide-y divide-slate-800/40 p-1.5">
+                    {group.suggestions.map((s) => (
+                      <div
+                        key={s.path}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData(DRAG_EXPR_MIME, s.expression);
+                          e.dataTransfer.setData('text/plain', s.expression);
+                          e.dataTransfer.effectAllowed = 'copy';
+                        }}
+                        onClick={() => handleCopyExpr(s.expression)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleCopyExpr(s.expression);
+                          }
+                        }}
+                        title={`Drag into config field or click to copy ${s.expression}`}
+                        className="group flex w-full cursor-grab items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-indigo-500/15 active:cursor-grabbing"
                       >
-                        {m === 'form' ? 'Form Fields' : 'Raw JSON'}
-                      </button>
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <GripVertical className="h-3 w-3 shrink-0 text-slate-600 group-hover:text-cyan-400" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-mono text-[11px] font-medium text-indigo-200 group-hover:text-white">
+                              {s.fieldPath || s.path}
+                            </div>
+                            <div className="truncate text-[10px] text-emerald-300/90">
+                              {s.samplePreview}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
+                          {copiedExpr === s.expression ? 'Copied!' : s.expression}
+                        </span>
+                      </div>
                     ))}
                   </div>
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
+    </div>
+  );
 
-                  {cfg.mode === 'json' ? (
-                    <SyntaxEditor
-                      value={cfg.rawJson ?? '{}'}
-                      onChange={(next) => onChangeConfig({ ...cfg, rawJson: next })}
-                      language="json"
-                      height="220px"
-                    />
-                  ) : (
-                    <div className="space-y-2">
-                      {fields.map((f, idx) => (
-                        <div key={idx} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950 p-2">
-                          <div className="flex items-center gap-1.5">
+  // ------------------------------------------------------------------
+  // Panel 2: Output Panel
+  // ------------------------------------------------------------------
+  const renderOutputPanel = () =>
+    lastOutput !== undefined && lastOutput !== null ? (
+      <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+        {JSON.stringify(lastOutput, null, 2)}
+      </pre>
+    ) : (
+      <div className="space-y-3 rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
+        <div>
+          ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> เพื่อดู Output จริงของโหนดนี้
+        </div>
+        <button
+          type="button"
+          onClick={onRunToNode}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+        >
+          <Play className="h-3.5 w-3.5" />
+          Run up to #{nodeNumber ?? '?'} {label}
+        </button>
+      </div>
+    );
+
+  // ------------------------------------------------------------------
+  // Panel 3: Node Configuration Panel
+  // ------------------------------------------------------------------
+  const renderConfigPanel = () => (
+    <div className="space-y-4">
+      {/* Common Label */}
+      <div>
+        <label className="mb-1 block text-[11px] font-medium text-slate-400">Node Label</label>
+        <input
+          value={label}
+          disabled={isLocked}
+          onChange={(e) => onChangeLabel(e.target.value)}
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
+        />
+      </div>
+
+      {/* 1. EXCEL INPUT */}
+      {nodeType === 'excel_input' && (() => {
+        const cfg = config as unknown as ExcelInputConfig;
+        const columns = cfg.columns ?? [];
+        const rows = cfg.rows ?? [];
+
+        return (
+          <div className="space-y-3">
+            <div className="flex gap-2">
+              <label className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 font-medium text-emerald-200 transition hover:bg-emerald-500/25">
+                <FileUp className="h-3.5 w-3.5" />
+                {uploading ? 'Parsing...' : 'Upload .xlsx / .csv'}
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv,.tsv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleExcelFile(file);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setShowPasteBox((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-2 text-slate-200 hover:bg-slate-700"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                Paste
+              </button>
+            </div>
+
+            {uploadError && (
+              <div className="rounded-lg bg-rose-950/60 px-2.5 py-1.5 text-rose-300">
+                {uploadError}
+              </div>
+            )}
+
+            {showPasteBox && (
+              <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-950 p-2.5">
+                <textarea
+                  rows={5}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  placeholder="วางตารางที่ Copy จาก Excel ที่นี่ (บรรทัดแรกเป็นชื่อคอลัมน์)..."
+                  className="w-full rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-100 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handlePasteTable}
+                  className="w-full rounded-lg bg-emerald-600 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                >
+                  Load Pasted Table
+                </button>
+              </div>
+            )}
+
+            {(cfg.sheets?.length ?? 0) > 1 && lastUploadedFileRef.current && (
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Select Sheet</label>
+                <select
+                  value={cfg.sheetName ?? ''}
+                  onChange={(e) => {
+                    if (lastUploadedFileRef.current) {
+                      void handleExcelFile(lastUploadedFileRef.current, e.target.value);
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                >
+                  {cfg.sheets.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>
+                File: <strong className="text-slate-200">{cfg.fileName || 'None'}</strong> ({rows.length} rows)
+              </span>
+              {columns.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const emptyRow: Record<string, unknown> = {};
+                    columns.forEach((c) => {
+                      emptyRow[c] = '';
+                    });
+                    onChangeConfig({ ...cfg, rows: [...rows, emptyRow] });
+                  }}
+                  className="inline-flex items-center gap-0.5 text-emerald-400 hover:text-emerald-300"
+                >
+                  <Plus className="h-3 w-3" /> Add Row
+                </button>
+              )}
+            </div>
+
+            {columns.length > 0 && (
+              <div className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950">
+                <table className="w-full border-collapse text-[11px]">
+                  <thead className="sticky top-0 bg-slate-900 text-slate-400">
+                    <tr>
+                      <th className="border-b border-slate-800 px-2 py-1 text-left">#</th>
+                      {columns.map((col) => (
+                        <th key={col} className="border-b border-slate-800 px-2 py-1 text-left whitespace-nowrap">
+                          {col}
+                        </th>
+                      ))}
+                      <th className="border-b border-slate-800 px-1 py-1" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row, rIdx) => (
+                      <tr key={rIdx} className="border-b border-slate-800/60 hover:bg-slate-900/60">
+                        <td className="px-2 py-1 font-mono text-slate-500">{rIdx + 1}</td>
+                        {columns.map((col) => (
+                          <td key={col} className="px-1 py-0.5">
                             <input
-                              value={f.name}
-                              disabled={isLocked}
-                              onChange={(e) =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  fields: fields.map((it, i) =>
-                                    i === idx ? { ...it, name: e.target.value } : it
-                                  ),
-                                })
-                              }
-                              placeholder="Field name (e.g. email)"
-                              className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100"
+                              value={String(row[col] ?? '')}
+                              onChange={(e) => {
+                                const nextRows = rows.map((r, i) =>
+                                  i === rIdx ? { ...r, [col]: e.target.value } : r
+                                );
+                                onChangeConfig({ ...cfg, rows: nextRows });
+                              }}
+                              className="w-28 rounded bg-transparent px-1.5 py-0.5 text-slate-100 outline-none focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500"
                             />
-                            <select
-                              value={f.type}
-                              disabled={isLocked}
-                              onChange={(e) =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  fields: fields.map((it, i) =>
-                                    i === idx
-                                      ? { ...it, type: e.target.value as 'string' | 'number' | 'boolean' }
-                                      : it
-                                  ),
-                                })
-                              }
-                              className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300"
-                            >
-                              <option value="string">str</option>
-                              <option value="number">num</option>
-                              <option value="boolean">bool</option>
-                            </select>
-                            {!isLocked && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onChangeConfig({
-                                    ...cfg,
-                                    fields: fields.filter((_, i) => i !== idx),
-                                  })
-                                }
-                                className="text-slate-500 hover:text-rose-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                          <input
-                            value={f.value}
-                            onChange={(e) =>
+                          </td>
+                        ))}
+                        <td className="px-1 py-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
                               onChangeConfig({
                                 ...cfg,
-                                fields: fields.map((it, i) =>
-                                  i === idx ? { ...it, value: e.target.value } : it
-                                ),
+                                rows: rows.filter((_, i) => i !== rIdx),
                               })
                             }
-                            placeholder="Value..."
-                            className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-emerald-200"
-                          />
-                        </div>
-                      ))}
+                            className="text-slate-600 hover:text-rose-400"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* 2. MANUAL FORM INPUT */}
+      {nodeType === 'manual_form' && (() => {
+        const cfg = config as unknown as ManualFormConfig;
+        const fields = cfg.fields ?? [];
+        return (
+          <div className="space-y-3">
+            <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+              {(['form', 'json'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => onChangeConfig({ ...cfg, mode: m })}
+                  className={`flex-1 rounded-md py-1 text-xs font-medium capitalize ${
+                    cfg.mode === m ? 'bg-teal-600 text-white' : 'text-slate-400'
+                  }`}
+                >
+                  {m === 'form' ? 'Form Fields' : 'Raw JSON'}
+                </button>
+              ))}
+            </div>
+
+            {cfg.mode === 'json' ? (
+              <SyntaxEditor
+                value={cfg.rawJson ?? '{}'}
+                onChange={(next) => onChangeConfig({ ...cfg, rawJson: next })}
+                language="json"
+                height="220px"
+              />
+            ) : (
+              <div className="space-y-2">
+                {fields.map((f, idx) => (
+                  <div key={idx} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950 p-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={f.name}
+                        disabled={isLocked}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            fields: fields.map((it, i) =>
+                              i === idx ? { ...it, name: e.target.value } : it
+                            ),
+                          })
+                        }
+                        placeholder="Field name (e.g. email)"
+                        className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100"
+                      />
+                      <select
+                        value={f.type}
+                        disabled={isLocked}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            fields: fields.map((it, i) =>
+                              i === idx
+                                ? { ...it, type: e.target.value as 'string' | 'number' | 'boolean' }
+                                : it
+                            ),
+                          })
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300"
+                      >
+                        <option value="string">str</option>
+                        <option value="number">num</option>
+                        <option value="boolean">bool</option>
+                      </select>
                       {!isLocked && (
                         <button
                           type="button"
                           onClick={() =>
                             onChangeConfig({
                               ...cfg,
-                              fields: [...fields, { name: '', label: '', type: 'string', value: '' }],
+                              fields: fields.filter((_, i) => i !== idx),
                             })
                           }
-                          className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:border-teal-500 hover:text-teal-300"
+                          className="text-slate-500 hover:text-rose-400"
                         >
-                          <Plus className="h-3.5 w-3.5" /> Add Form Field
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
                     </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* 3. FIELD MAPPER */}
-            {nodeType === 'field_mapper' && (() => {
-              const cfg = config as unknown as FieldMapperConfig;
-              const activeTargets = (cfg.targetFields ?? []).filter((f) => f.included);
-              return (
-                <div className="space-y-3">
-                  <button
-                    type="button"
-                    onClick={onOpenMapper}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-3 text-xs font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:bg-violet-500"
-                  >
-                    <ArrowRightLeft className="h-4 w-4" />
-                    Open Visual Drag & Drop Mapper
-                  </button>
-
-                  <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
-                    <div className="flex justify-between text-slate-400">
-                      <span>GET Schema Path:</span>
-                      <span className="font-mono text-emerald-300">{cfg.schemaSource?.path || '-'}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-400">
-                      <span>Data Path:</span>
-                      <span className="font-mono text-amber-300">{cfg.schemaSource?.dataPath || '$'}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-400">
-                      <span>Active Target Fields:</span>
-                      <span className="font-semibold text-slate-200">{activeTargets.length}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-400">
-                      <span>Mapped Rules:</span>
-                      <span className="font-semibold text-violet-300">{cfg.mappings?.length ?? 0}</span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* 3b. CODE NODE (JS / PYTHON) */}
-            {nodeType === 'code' && (() => {
-              const cfg = config as unknown as CodeNodeConfig;
-              return (
-                <div className="space-y-3">
-                  <button
-                    type="button"
-                    onClick={onOpenCodeEditor}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-xs font-bold text-slate-950 shadow-lg shadow-amber-900/30 transition hover:bg-amber-400"
-                  >
-                    <Code2 className="h-4 w-4" />
-                    Open Full Code Editor & Tester
-                  </button>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Language</label>
-                      <select
-                        value={cfg.language ?? 'javascript'}
-                        disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, language: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      >
-                        <option value="javascript">JavaScript (Node)</option>
-                        <option value="python">Python 3</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Run Mode</label>
-                      <select
-                        value={cfg.mode ?? 'all_items'}
-                        disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, mode: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      >
-                        <option value="all_items">All Items (once)</option>
-                        <option value="per_item">Per Item (loop)</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">Quick Code View</label>
-                    <SyntaxEditor
-                      value={cfg.code ?? ''}
-                      onChange={(next) => onChangeConfig({ ...cfg, code: next })}
-                      language={cfg.language ?? 'javascript'}
-                      readOnly={configReadOnly}
-                      height="240px"
-                    />
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* 3c. CUSTOM NODE (Dynamic Form from CustomNodeDefinition) */}
-            {nodeType === 'custom_node' && (() => {
-              const cfg = config as unknown as CustomNodeInstanceConfig;
-              const def = customNodes.find((c) => c.id === cfg.customNodeId) ?? null;
-              const params = cfg.params ?? {};
-
-              const setParamVal = (name: string, val: unknown) => {
-                onChangeConfig({
-                  ...cfg,
-                  params: { ...params, [name]: val },
-                });
-              };
-
-              return (
-                <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
-                      Bound Custom Node
-                    </label>
-                    <select
-                      value={cfg.customNodeId ?? ''}
-                      disabled={configReadOnly}
-                      onChange={(e) => {
-                        const chosen = customNodes.find((c) => c.id === e.target.value);
-                        onChangeConfig({
-                          ...cfg,
-                          customNodeId: e.target.value,
-                          customNodeName: chosen?.name ?? '',
-                        });
-                      }}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                    >
-                      <option value="">-- Select Custom Node --</option>
-                      {customNodes.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} [{c.language === 'python' ? 'PY' : 'JS'}]
-                          {c.reviewStatus !== 'approved' ? ` (${c.reviewStatus})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {def && (
-                    <>
-                      <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-[11px]">
-                        <div>
-                          <div className="font-semibold text-fuchsia-300">{def.name}</div>
-                          <div className="text-slate-400">{def.description || def.mode}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onInspectCustomNodeDef(def.id)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-1 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25"
-                        >
-                          <ExternalLink className="h-3 w-3" /> Inspect Code
-                        </button>
-                      </div>
-
-                      {def.reviewStatus !== 'approved' && (
-                        <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-200">
-                          Status: <strong>{def.reviewStatus}</strong> — สามารถทดสอบบน DEV ได้ แต่ต้องกด Approve ก่อนรันบน PROD
-                        </div>
-                      )}
-
-                      {def.paramsSchema.length > 0 && (
-                        <div className="space-y-2.5">
-                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                            Node Parameters
-                          </div>
-                          {def.paramsSchema.map((p) => {
-                            const currentVal = params[p.name] ?? p.defaultValue ?? '';
-                            return (
-                              <div key={p.name}>
-                                <label className="mb-1 block text-[11px] text-slate-300">
-                                  {p.label || p.name}{' '}
-                                  {p.required && <span className="text-rose-400">*</span>}
-                                </label>
-                                {p.type === 'boolean' ? (
-                                  <label className="inline-flex items-center gap-2 text-slate-200">
-                                    <input
-                                      type="checkbox"
-                                      checked={
-                                        typeof currentVal === 'boolean'
-                                          ? currentVal
-                                          : String(currentVal).toLowerCase() === 'true'
-                                      }
-                                      disabled={configReadOnly}
-                                      onChange={(e) => setParamVal(p.name, e.target.checked)}
-                                      className="accent-fuchsia-500"
-                                    />
-                                    <span>{p.description || 'Enabled'}</span>
-                                  </label>
-                                ) : p.type === 'select' ? (
-                                  <select
-                                    value={String(currentVal)}
-                                    disabled={configReadOnly}
-                                    onChange={(e) => setParamVal(p.name, e.target.value)}
-                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                                  >
-                                    {p.options.map((opt) => (
-                                      <option key={opt} value={opt}>
-                                        {opt}
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : p.type === 'json' ? (
-                                  <SyntaxEditor
-                                    value={
-                                      typeof currentVal === 'string'
-                                        ? currentVal
-                                        : JSON.stringify(currentVal, null, 2)
-                                    }
-                                    onChange={(next) => setParamVal(p.name, next)}
-                                    language="json"
-                                    readOnly={configReadOnly}
-                                    height="120px"
-                                  />
-                                ) : p.type === 'string' ? (
-                                  <ExpressionInput
-                                    value={String(currentVal)}
-                                    onChange={(next) => setParamVal(p.name, next)}
-                                    analysis={upstreamAnalysis}
-                                    onRunUpstreamNode={onRunUpstreamNode}
-                                    insertMode="cursor"
-                                    disabled={configReadOnly}
-                                    placeholder={p.description || p.defaultValue}
-                                  />
-                                ) : (
-                                  <input
-                                    type="number"
-                                    value={String(currentVal)}
-                                    disabled={configReadOnly}
-                                    onChange={(e) => setParamVal(p.name, e.target.value)}
-                                    placeholder={p.description || p.defaultValue}
-                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                                  />
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* 4. LOOP */}
-            {nodeType === 'loop' && (() => {
-              const cfg = config as unknown as LoopConfig;
-              return (
-                <div className="space-y-3">
-                  <button
-                    type="button"
-                    onClick={onTestFirstRow}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    Test Row 1 Only (Safe Check)
-                  </button>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Concurrency (1-20)</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        disabled={configReadOnly}
-                        value={cfg.concurrency ?? 1}
-                        onChange={(e) =>
-                          onChangeConfig({ ...cfg, concurrency: Math.max(1, Number(e.target.value)) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Delay (ms)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        step={50}
-                        disabled={configReadOnly}
-                        value={cfg.delayMs ?? 150}
-                        onChange={(e) =>
-                          onChangeConfig({ ...cfg, delayMs: Math.max(0, Number(e.target.value)) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
-                      Auto-Stop after N consecutive errors (0 = disabled)
-                    </label>
                     <input
-                      type="number"
-                      min={0}
-                      disabled={configReadOnly}
-                      value={cfg.stopOnConsecutiveErrors ?? 5}
+                      value={f.value}
                       onChange={(e) =>
                         onChangeConfig({
                           ...cfg,
-                          stopOnConsecutiveErrors: Math.max(0, Number(e.target.value)),
+                          fields: fields.map((it, i) =>
+                            i === idx ? { ...it, value: e.target.value } : it
+                          ),
                         })
                       }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      placeholder="Value..."
+                      className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-emerald-200"
                     />
                   </div>
+                ))}
+                {!isLocked && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        ...cfg,
+                        fields: [...fields, { name: '', label: '', type: 'string', value: '' }],
+                      })
+                    }
+                    className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:border-teal-500 hover:text-teal-300"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Form Field
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
+      {/* 3. FIELD MAPPER */}
+      {nodeType === 'field_mapper' && (() => {
+        const cfg = config as unknown as FieldMapperConfig;
+        const activeTargets = (cfg.targetFields ?? []).filter((f) => f.included);
+        return (
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={onOpenMapper}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-3 text-xs font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:bg-violet-500"
+            >
+              <ArrowRightLeft className="h-4 w-4" />
+              Open Visual Drag & Drop Mapper
+            </button>
+
+            <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
+              <div className="flex justify-between text-slate-400">
+                <span>GET Schema Path:</span>
+                <span className="font-mono text-emerald-300">{cfg.schemaSource?.path || '-'}</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Data Path:</span>
+                <span className="font-mono text-amber-300">{cfg.schemaSource?.dataPath || '$'}</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Active Target Fields:</span>
+                <span className="font-semibold text-slate-200">{activeTargets.length}</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Mapped Rules:</span>
+                <span className="font-semibold text-violet-300">{cfg.mappings?.length ?? 0}</span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 3b. CODE NODE (JS / PYTHON) */}
+      {nodeType === 'code' && (() => {
+        const cfg = config as unknown as CodeNodeConfig;
+        return (
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={onOpenCodeEditor}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-xs font-bold text-slate-950 shadow-lg shadow-amber-900/30 transition hover:bg-amber-400"
+            >
+              <Code2 className="h-4 w-4" />
+              Open Full Code Editor & Tester
+            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Language</label>
+                <select
+                  value={cfg.language ?? 'javascript'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, language: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                >
+                  <option value="javascript">JavaScript (Node)</option>
+                  <option value="python">Python 3</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Run Mode</label>
+                <select
+                  value={cfg.mode ?? 'all_items'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, mode: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                >
+                  <option value="all_items">All Items (once)</option>
+                  <option value="per_item">Per Item (loop)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Quick Code View</label>
+              <SyntaxEditor
+                value={cfg.code ?? ''}
+                onChange={(next) => onChangeConfig({ ...cfg, code: next })}
+                language={cfg.language ?? 'javascript'}
+                readOnly={configReadOnly}
+                height="240px"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 3c. CUSTOM NODE */}
+      {nodeType === 'custom_node' && (() => {
+        const cfg = config as unknown as CustomNodeInstanceConfig;
+        const def = customNodes.find((c) => c.id === cfg.customNodeId) ?? null;
+        const params = cfg.params ?? {};
+
+        const setParamVal = (name: string, val: unknown) => {
+          onChangeConfig({
+            ...cfg,
+            params: { ...params, [name]: val },
+          });
+        };
+
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Bound Custom Node
+              </label>
+              <select
+                value={cfg.customNodeId ?? ''}
+                disabled={configReadOnly}
+                onChange={(e) => {
+                  const chosen = customNodes.find((c) => c.id === e.target.value);
+                  onChangeConfig({
+                    ...cfg,
+                    customNodeId: e.target.value,
+                    customNodeName: chosen?.name ?? '',
+                  });
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="">-- Select Custom Node --</option>
+                {customNodes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} [{c.language === 'python' ? 'PY' : 'JS'}]
+                    {c.reviewStatus !== 'approved' ? ` (${c.reviewStatus})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {def && (
+              <>
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-[11px]">
                   <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
-                      Custom Source Array (optional)
-                    </label>
-                    <ExpressionInput
-                      value={cfg.sourceExpression ?? ''}
-                      onChange={(next) => onChangeConfig({ ...cfg, sourceExpression: next })}
-                      analysis={upstreamAnalysis}
-                      onRunUpstreamNode={onRunUpstreamNode}
-                      insertMode="replace"
-                      disabled={configReadOnly}
-                      placeholder="Auto from upstream node (leave blank)"
-                      buttonLabel="Vars"
-                    />
+                    <div className="font-semibold text-fuchsia-300">{def.name}</div>
+                    <div className="text-slate-400">{def.description || def.mode}</div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => onInspectCustomNodeDef(def.id)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-1 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25"
+                  >
+                    <ExternalLink className="h-3 w-3" /> Inspect Code
+                  </button>
                 </div>
-              );
-            })()}
 
-            {/* 5. IF CONDITION */}
-            {nodeType === 'if_condition' && (() => {
-              const cfg = config as unknown as IfConditionConfig;
-              const conds = cfg.conditions ?? [];
-              return (
-                <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">Combinator</label>
-                    <select
-                      value={cfg.combinator ?? 'AND'}
-                      disabled={configReadOnly}
-                      onChange={(e) => onChangeConfig({ ...cfg, combinator: e.target.value })}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                    >
-                      <option value="AND">Match ALL (AND)</option>
-                      <option value="OR">Match ANY (OR)</option>
-                    </select>
+                {def.reviewStatus !== 'approved' && (
+                  <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-200">
+                    Status: <strong>{def.reviewStatus}</strong> — สามารถทดสอบบน DEV ได้ แต่ต้องกด Approve ก่อนรันบน PROD
                   </div>
+                )}
 
-                  <div className="space-y-2">
-                    {conds.map((c, idx) => (
-                      <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
-                        <ExpressionInput
-                          value={c.left}
-                          disabled={configReadOnly}
-                          onChange={(next) =>
-                            onChangeConfig({
-                              ...cfg,
-                              conditions: conds.map((it, i) =>
-                                i === idx ? { ...it, left: next } : it
-                              ),
-                            })
-                          }
-                          analysis={upstreamAnalysis}
-                          onRunUpstreamNode={onRunUpstreamNode}
-                          insertMode="replace"
-                          placeholder="{{input.status}} or {{nodeA.body.id}}"
-                          buttonLabel="Vars"
-                          inputClassName="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
-                        />
-
-                        <div className="flex items-start gap-1.5">
-                          <select
-                            value={c.operator}
-                            disabled={configReadOnly}
-                            onChange={(e) =>
-                              onChangeConfig({
-                                ...cfg,
-                                conditions: conds.map((it, i) =>
-                                  i === idx ? { ...it, operator: e.target.value } : it
-                                ),
-                              })
-                            }
-                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                          >
-                            <option value="eq">==</option>
-                            <option value="neq">!=</option>
-                            <option value="in_range">in range (e.g. 200..299)</option>
-                            <option value="gt">&gt;</option>
-                            <option value="gte">&gt;=</option>
-                            <option value="lt">&lt;</option>
-                            <option value="lte">&lt;=</option>
-                            <option value="contains">contains</option>
-                            <option value="not_contains">not contains</option>
-                            <option value="is_empty">is empty</option>
-                            <option value="is_not_empty">is not empty</option>
-                          </select>
-                          {c.operator !== 'is_empty' && c.operator !== 'is_not_empty' && (
-                            <ExpressionInput
-                              value={c.right}
+                {def.paramsSchema.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Node Parameters
+                    </div>
+                    {def.paramsSchema.map((p) => {
+                      const currentVal = params[p.name] ?? p.defaultValue ?? '';
+                      return (
+                        <div key={p.name}>
+                          <label className="mb-1 block text-[11px] text-slate-300">
+                            {p.label || p.name}{' '}
+                            {p.required && <span className="text-rose-400">*</span>}
+                          </label>
+                          {p.type === 'boolean' ? (
+                            <label className="inline-flex items-center gap-2 text-slate-200">
+                              <input
+                                type="checkbox"
+                                checked={
+                                  typeof currentVal === 'boolean'
+                                    ? currentVal
+                                    : String(currentVal).toLowerCase() === 'true'
+                                }
+                                disabled={configReadOnly}
+                                onChange={(e) => setParamVal(p.name, e.target.checked)}
+                                className="accent-fuchsia-500"
+                              />
+                              <span>{p.description || 'Enabled'}</span>
+                            </label>
+                          ) : p.type === 'select' ? (
+                            <select
+                              value={String(currentVal)}
                               disabled={configReadOnly}
-                              onChange={(next) =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  conditions: conds.map((it, i) =>
-                                    i === idx ? { ...it, right: next } : it
-                                  ),
-                                })
+                              onChange={(e) => setParamVal(p.name, e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                            >
+                              {p.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : p.type === 'json' ? (
+                            <SyntaxEditor
+                              value={
+                                typeof currentVal === 'string'
+                                  ? currentVal
+                                  : JSON.stringify(currentVal, null, 2)
                               }
+                              onChange={(next) => setParamVal(p.name, next)}
+                              language="json"
+                              readOnly={configReadOnly}
+                              height="120px"
+                            />
+                          ) : p.type === 'string' ? (
+                            <ExpressionInput
+                              value={String(currentVal)}
+                              onChange={(next) => setParamVal(p.name, next)}
                               analysis={upstreamAnalysis}
                               onRunUpstreamNode={onRunUpstreamNode}
+                              onHoverNode={onHoverNode}
                               insertMode="cursor"
-                              placeholder="200..299 or {{expr}}"
-                              buttonLabel="{x}"
-                              className="min-w-0 flex-1"
-                              inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200 outline-none focus:border-indigo-500"
+                              disabled={configReadOnly}
+                              placeholder={p.description || p.defaultValue}
+                            />
+                          ) : (
+                            <input
+                              type="number"
+                              value={String(currentVal)}
+                              disabled={configReadOnly}
+                              onChange={(e) => setParamVal(p.name, e.target.value)}
+                              placeholder={p.description || p.defaultValue}
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
                             />
                           )}
-                          {!configReadOnly && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  conditions: conds.filter((_, i) => i !== idx),
-                                })
-                              }
-                              className="mt-1 text-slate-500 hover:text-rose-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* 4. LOOP */}
+      {nodeType === 'loop' && (() => {
+        const cfg = config as unknown as LoopConfig;
+        return (
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={onTestFirstRow}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Test Row 1 Only (Safe Check)
+            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Concurrency (1-20)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  disabled={configReadOnly}
+                  value={cfg.concurrency ?? 1}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, concurrency: Math.max(1, Number(e.target.value)) })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Delay (ms)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={50}
+                  disabled={configReadOnly}
+                  value={cfg.delayMs ?? 150}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, delayMs: Math.max(0, Number(e.target.value)) })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Auto-Stop after N consecutive errors (0 = disabled)
+              </label>
+              <input
+                type="number"
+                min={0}
+                disabled={configReadOnly}
+                value={cfg.stopOnConsecutiveErrors ?? 5}
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...cfg,
+                    stopOnConsecutiveErrors: Math.max(0, Number(e.target.value)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Custom Source Array (optional)
+              </label>
+              <ExpressionInput
+                value={cfg.sourceExpression ?? ''}
+                onChange={(next) => onChangeConfig({ ...cfg, sourceExpression: next })}
+                analysis={upstreamAnalysis}
+                onRunUpstreamNode={onRunUpstreamNode}
+                onHoverNode={onHoverNode}
+                insertMode="replace"
+                disabled={configReadOnly}
+                placeholder="Auto from upstream node (leave blank)"
+                buttonLabel="Vars"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 5. IF CONDITION */}
+      {nodeType === 'if_condition' && (() => {
+        const cfg = config as unknown as IfConditionConfig;
+        const conds = cfg.conditions ?? [];
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Combinator</label>
+              <select
+                value={cfg.combinator ?? 'AND'}
+                disabled={configReadOnly}
+                onChange={(e) => onChangeConfig({ ...cfg, combinator: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="AND">Match ALL (AND)</option>
+                <option value="OR">Match ANY (OR)</option>
+              </select>
+            </div>
+
+            <div className="space-y-2">
+              {conds.map((c, idx) => (
+                <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
+                  <ExpressionInput
+                    value={c.left}
+                    disabled={configReadOnly}
+                    onChange={(next) =>
+                      onChangeConfig({
+                        ...cfg,
+                        conditions: conds.map((it, i) =>
+                          i === idx ? { ...it, left: next } : it
+                        ),
+                      })
+                    }
+                    analysis={upstreamAnalysis}
+                    onRunUpstreamNode={onRunUpstreamNode}
+                    onHoverNode={onHoverNode}
+                    insertMode="replace"
+                    placeholder="{{input.status}} or {{#1.field}}"
+                    buttonLabel="Vars"
+                    inputClassName="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
+                  />
+
+                  <div className="flex items-start gap-1.5">
+                    <select
+                      value={c.operator}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          conditions: conds.map((it, i) =>
+                            i === idx ? { ...it, operator: e.target.value } : it
+                          ),
+                        })
+                      }
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                    >
+                      <option value="eq">==</option>
+                      <option value="neq">!=</option>
+                      <option value="in_range">in range (e.g. 200..299)</option>
+                      <option value="gt">&gt;</option>
+                      <option value="gte">&gt;=</option>
+                      <option value="lt">&lt;</option>
+                      <option value="lte">&lt;=</option>
+                      <option value="contains">contains</option>
+                      <option value="not_contains">not contains</option>
+                      <option value="is_empty">is empty</option>
+                      <option value="is_not_empty">is not empty</option>
+                    </select>
+                    {c.operator !== 'is_empty' && c.operator !== 'is_not_empty' && (
+                      <ExpressionInput
+                        value={c.right}
+                        disabled={configReadOnly}
+                        onChange={(next) =>
+                          onChangeConfig({
+                            ...cfg,
+                            conditions: conds.map((it, i) =>
+                              i === idx ? { ...it, right: next } : it
+                            ),
+                          })
+                        }
+                        analysis={upstreamAnalysis}
+                        onRunUpstreamNode={onRunUpstreamNode}
+                        onHoverNode={onHoverNode}
+                        insertMode="cursor"
+                        placeholder="200..299 or {{expr}}"
+                        buttonLabel="{x}"
+                        className="min-w-0 flex-1"
+                        inputClassName="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200 outline-none focus:border-indigo-500"
+                      />
+                    )}
                     {!configReadOnly && (
                       <button
                         type="button"
                         onClick={() =>
                           onChangeConfig({
                             ...cfg,
-                            conditions: [...conds, { left: '', operator: 'eq', right: '' }],
+                            conditions: conds.filter((_, i) => i !== idx),
                           })
                         }
-                        className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:text-orange-300"
+                        className="mt-1 text-slate-500 hover:text-rose-400"
                       >
-                        <Plus className="h-3.5 w-3.5" /> Add Condition
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
                 </div>
-              );
-            })()}
+              ))}
+              {!configReadOnly && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...cfg,
+                      conditions: [...conds, { left: '', operator: 'eq', right: '' }],
+                    })
+                  }
+                  className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:text-orange-300"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Condition
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
-            {/* 6. MERGE */}
-            {nodeType === 'merge' && (() => {
-              const cfg = config as unknown as MergeConfig;
-              const extras = cfg.extraFields ?? [];
-              return (
-                <div className="space-y-3">
-                  <label className="flex items-center gap-2 text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={cfg.includeOriginalRow ?? true}
-                      disabled={configReadOnly}
-                      onChange={(e) =>
-                        onChangeConfig({ ...cfg, includeOriginalRow: e.target.checked })
-                      }
-                      className="accent-cyan-500"
-                    />
-                    Include Original Input Row
-                  </label>
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] text-slate-400">Extra Extracted Fields</span>
-                      {!configReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeConfig({
-                              ...cfg,
-                              extraFields: [...extras, { key: '', expression: '' }],
-                            })
-                          }
-                          className="text-[11px] text-cyan-400 hover:text-cyan-300"
-                        >
-                          + Add Field
-                        </button>
-                      )}
-                    </div>
-                    {extras.map((ef, idx) => (
-                      <div key={idx} className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-2">
-                        <div className="flex items-center gap-1">
-                          <input
-                            value={ef.key}
-                            disabled={configReadOnly}
-                            onChange={(e) =>
-                              onChangeConfig({
-                                ...cfg,
-                                extraFields: extras.map((it, i) =>
-                                  i === idx ? { ...it, key: e.target.value } : it
-                                ),
-                              })
-                            }
-                            placeholder="Field key"
-                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-                          />
-                          {!configReadOnly && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onChangeConfig({
-                                  ...cfg,
-                                  extraFields: extras.filter((_, i) => i !== idx),
-                                })
-                              }
-                              className="text-slate-500 hover:text-rose-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                        <ExpressionInput
-                          value={ef.expression}
-                          disabled={configReadOnly}
-                          onChange={(next) =>
-                            onChangeConfig({
-                              ...cfg,
-                              extraFields: extras.map((it, i) =>
-                                i === idx ? { ...it, expression: next } : it
-                              ),
-                            })
-                          }
-                          analysis={upstreamAnalysis}
-                          onRunUpstreamNode={onRunUpstreamNode}
-                          insertMode="cursor"
-                          placeholder="{{nodeA.body.data.id}}"
-                          buttonLabel="Vars"
-                          inputClassName="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* 7. HTTP REQUEST */}
-            {nodeType === 'http_request' && (() => {
-              const cfg = config as unknown as HttpRequestConfig;
-              const headers = cfg.headers ?? [];
-              const queryParams = cfg.queryParams ?? [];
-              const isInsideLoop = upstreamAnalysis.enclosingLoops.length > 0;
-              const parentIsHttp = upstreamAnalysis.immediateParent?.type === 'http_request';
-
-              // Live JSON Template preview
-              const jsonRefs =
-                cfg.bodyMode === 'json' && (cfg.rawBody ?? '').includes('{{')
-                  ? describeExpressionReferences(cfg.rawBody ?? '', upstreamAnalysis)
-                  : [];
-              let jsonPreviewText: string | null = null;
-              let jsonPreviewErr: string | null = null;
-              if (cfg.bodyMode === 'json' && jsonRefs.length > 0) {
-                try {
-                  const resolved = resolveJsonTemplate(
-                    cfg.rawBody ?? '{}',
-                    upstreamAnalysis.previewContext
-                  );
-                  jsonPreviewText = JSON.stringify(resolved, null, 2);
-                } catch (err) {
-                  jsonPreviewErr = err instanceof Error ? err.message : 'Invalid JSON template';
+      {/* 6. MERGE */}
+      {nodeType === 'merge' && (() => {
+        const cfg = config as unknown as MergeConfig;
+        const extras = cfg.extraFields ?? [];
+        return (
+          <div className="space-y-3">
+            <label className="flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={cfg.includeOriginalRow ?? true}
+                disabled={configReadOnly}
+                onChange={(e) =>
+                  onChangeConfig({ ...cfg, includeOriginalRow: e.target.checked })
                 }
-              }
+                className="accent-cyan-500"
+              />
+              Include Original Input Row
+            </label>
 
-              return (
-                <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
-                      Connection (Header Auth & Base URL)
-                    </label>
-                    <select
-                      value={cfg.connectionId ?? ''}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-slate-400">Extra Extracted Fields</span>
+                {!configReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        ...cfg,
+                        extraFields: [...extras, { key: '', expression: '' }],
+                      })
+                    }
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300"
+                  >
+                    + Add Field
+                  </button>
+                )}
+              </div>
+              {extras.map((ef, idx) => (
+                <div key={idx} className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-2">
+                  <div className="flex items-center gap-1">
+                    <input
+                      value={ef.key}
                       disabled={configReadOnly}
                       onChange={(e) =>
-                        onChangeConfig({ ...cfg, connectionId: e.target.value || undefined })
+                        onChangeConfig({
+                          ...cfg,
+                          extraFields: extras.map((it, i) =>
+                            i === idx ? { ...it, key: e.target.value } : it
+                          ),
+                        })
                       }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                    >
-                      <option value="">(None / Use Full URL)</option>
-                      {connections.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="grid grid-cols-3 gap-1.5">
-                      <select
-                        value={cfg.method ?? 'POST'}
-                        disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
+                      placeholder="Field key"
+                      className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                    />
+                    {!configReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...cfg,
+                            extraFields: extras.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-slate-500 hover:text-rose-400"
                       >
-                        {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
-                      </select>
-                      <div className="col-span-2">
-                        <ExpressionInput
-                          value={cfg.path ?? ''}
-                          disabled={configReadOnly}
-                          onChange={(next) => onChangeConfig({ ...cfg, path: next })}
-                          analysis={upstreamAnalysis}
-                          onRunUpstreamNode={onRunUpstreamNode}
-                          insertMode="cursor"
-                          placeholder="/api/v1/users/{{nodeA.body.id}}"
-                          buttonLabel="{x}"
-                        />
-                      </div>
-                    </div>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
+                  <ExpressionInput
+                    value={ef.expression}
+                    disabled={configReadOnly}
+                    onChange={(next) =>
+                      onChangeConfig({
+                        ...cfg,
+                        extraFields: extras.map((it, i) =>
+                          i === idx ? { ...it, expression: next } : it
+                        ),
+                      })
+                    }
+                    analysis={upstreamAnalysis}
+                    onRunUpstreamNode={onRunUpstreamNode}
+                    onHoverNode={onHoverNode}
+                    insertMode="cursor"
+                    placeholder="{{#2.body.data.id}}"
+                    buttonLabel="Vars"
+                    inputClassName="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
-                  {cfg.method !== 'GET' && (
-                    <div className="space-y-2">
-                      <label className="block text-[11px] text-slate-400">Request Body Mode</label>
-                      <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
-                        {(['mapped', 'json', 'none'] as const).map((bm) => (
+      {/* 7. HTTP REQUEST */}
+      {nodeType === 'http_request' && (() => {
+        const cfg = config as unknown as HttpRequestConfig;
+        const headers = cfg.headers ?? [];
+        const queryParams = cfg.queryParams ?? [];
+        const isInsideLoop = upstreamAnalysis.enclosingLoops.length > 0;
+        const parentIsHttp = upstreamAnalysis.immediateParent?.type === 'http_request';
+
+        // Live JSON Template preview
+        const jsonRefs =
+          cfg.bodyMode === 'json' && (cfg.rawBody ?? '').includes('{{')
+            ? describeExpressionReferences(cfg.rawBody ?? '', upstreamAnalysis)
+            : [];
+        let jsonPreviewText: string | null = null;
+        let jsonPreviewErr: string | null = null;
+        if (cfg.bodyMode === 'json' && jsonRefs.length > 0) {
+          try {
+            const resolved = resolveJsonTemplate(
+              cfg.rawBody ?? '{}',
+              upstreamAnalysis.previewContext
+            );
+            jsonPreviewText = JSON.stringify(resolved, null, 2);
+          } catch (err) {
+            jsonPreviewErr = err instanceof Error ? err.message : 'Invalid JSON template';
+          }
+        }
+
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Connection (Header Auth & Base URL)
+              </label>
+              <select
+                value={cfg.connectionId ?? ''}
+                disabled={configReadOnly}
+                onChange={(e) =>
+                  onChangeConfig({ ...cfg, connectionId: e.target.value || undefined })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="">(None / Use Full URL)</option>
+                {connections.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-3 items-start gap-1.5">
+              <select
+                value={cfg.method ?? 'POST'}
+                disabled={configReadOnly}
+                onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
+              >
+                {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <div className="col-span-2">
+                <ExpressionInput
+                  value={cfg.path ?? ''}
+                  disabled={configReadOnly}
+                  onChange={(next) => onChangeConfig({ ...cfg, path: next })}
+                  analysis={upstreamAnalysis}
+                  onRunUpstreamNode={onRunUpstreamNode}
+                  onHoverNode={onHoverNode}
+                  insertMode="cursor"
+                  placeholder="/api/v1/users/{{#2.body.id}}"
+                  buttonLabel="{x}"
+                />
+              </div>
+            </div>
+
+            {cfg.method !== 'GET' && (
+              <div className="space-y-2">
+                <label className="block text-[11px] text-slate-400">Request Body Mode</label>
+                <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                  {(['mapped', 'json', 'none'] as const).map((bm) => (
+                    <button
+                      key={bm}
+                      type="button"
+                      disabled={configReadOnly}
+                      onClick={() => onChangeConfig({ ...cfg, bodyMode: bm })}
+                      className={`flex-1 rounded-md py-1 text-[11px] capitalize ${
+                        cfg.bodyMode === bm ? 'bg-sky-600 font-semibold text-white' : 'text-slate-400'
+                      }`}
+                    >
+                      {bm === 'mapped' ? 'Object Expr' : bm === 'json' ? 'JSON Template' : 'None'}
+                    </button>
+                  ))}
+                </div>
+
+                {cfg.bodyMode === 'mapped' && (
+                  <div className="space-y-1.5">
+                    <ExpressionInput
+                      value={cfg.bodyExpression ?? '{{input}}'}
+                      disabled={configReadOnly}
+                      onChange={(next) =>
+                        onChangeConfig({ ...cfg, bodyExpression: next })
+                      }
+                      analysis={upstreamAnalysis}
+                      onRunUpstreamNode={onRunUpstreamNode}
+                      onHoverNode={onHoverNode}
+                      insertMode="replace"
+                      placeholder="{{input}} or pick any upstream node"
+                      buttonLabel="Pick"
+                      inputClassName="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-indigo-200 outline-none focus:border-indigo-500"
+                    />
+                    {!configReadOnly && (
+                      <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                        <span className="text-slate-500">Quick:</span>
+                        {upstreamAnalysis.immediateParent && (
                           <button
-                            key={bm}
                             type="button"
-                            disabled={configReadOnly}
-                            onClick={() => onChangeConfig({ ...cfg, bodyMode: bm })}
-                            className={`flex-1 rounded-md py-1 text-[11px] capitalize ${
-                              cfg.bodyMode === bm ? 'bg-sky-600 font-semibold text-white' : 'text-slate-400'
+                            onClick={() =>
+                              onChangeConfig({ ...cfg, bodyExpression: '{{input}}' })
+                            }
+                            className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                              (cfg.bodyExpression ?? '{{input}}') === '{{input}}'
+                                ? 'border-cyan-500/60 bg-cyan-500/20 text-cyan-200'
+                                : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
                             }`}
                           >
-                            {bm === 'mapped' ? 'Object Expr' : bm === 'json' ? 'JSON Template' : 'None'}
+                            ⚡ Input (#{upstreamAnalysis.immediateParent.nodeNumber}{' '}
+                            {upstreamAnalysis.immediateParent.label})
                           </button>
-                        ))}
-                      </div>
-
-                      {cfg.bodyMode === 'mapped' && (
-                        <div className="space-y-1.5">
-                          <ExpressionInput
-                            value={cfg.bodyExpression ?? '{{input}}'}
-                            disabled={configReadOnly}
-                            onChange={(next) =>
-                              onChangeConfig({ ...cfg, bodyExpression: next })
-                            }
-                            analysis={upstreamAnalysis}
-                            onRunUpstreamNode={onRunUpstreamNode}
-                            insertMode="replace"
-                            placeholder="{{input}} or pick any upstream node"
-                            buttonLabel="Pick"
-                            inputClassName="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-indigo-200 outline-none focus:border-indigo-500"
-                          />
-                          {!configReadOnly && (
-                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                              <span className="text-slate-500">Quick:</span>
-                              {upstreamAnalysis.immediateParent && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onChangeConfig({ ...cfg, bodyExpression: '{{input}}' })
-                                  }
-                                  className={`rounded border px-1.5 py-0.5 font-mono transition ${
-                                    (cfg.bodyExpression ?? '{{input}}') === '{{input}}'
-                                      ? 'border-cyan-500/60 bg-cyan-500/20 text-cyan-200'
-                                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
-                                  }`}
-                                >
-                                  {'{{input}}'} ({upstreamAnalysis.immediateParent.label})
-                                </button>
-                              )}
-                              {parentIsHttp && upstreamAnalysis.immediateParent && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onChangeConfig({
-                                      ...cfg,
-                                      bodyExpression: `{{${upstreamAnalysis.immediateParent!.id}.body}}`,
-                                    })
-                                  }
-                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-slate-400 hover:border-sky-500/50 hover:text-sky-200"
-                                >
-                                  Prev Body
-                                </button>
-                              )}
-                              {isInsideLoop && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onChangeConfig({ ...cfg, bodyExpression: '{{loop.item}}' })
-                                  }
-                                  className={`rounded border px-1.5 py-0.5 font-mono transition ${
-                                    cfg.bodyExpression === '{{loop.item}}'
-                                      ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
-                                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-amber-200'
-                                  }`}
-                                >
-                                  {'{{loop.item}}'}
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {cfg.bodyMode === 'json' && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[10px] text-slate-400">
-                            <span>พิมพ์ {'{{'} เพื่อ Autocomplete หรือกดปุ่มแทรกที่เคอร์เซอร์</span>
-                            <VariablePickerPopover
-                              groups={upstreamAnalysis.groups}
-                              chainPath={upstreamAnalysis.chainPath}
-                              onRunUpstreamNode={onRunUpstreamNode}
-                              disabled={configReadOnly}
-                              onInsert={(expr) => {
-                                if (jsonEditorRef.current) {
-                                  jsonEditorRef.current.insertAtCursor(expr);
-                                } else {
-                                  onChangeConfig({
-                                    ...cfg,
-                                    rawBody: `${cfg.rawBody ?? ''}${expr}`,
-                                  });
-                                }
-                              }}
-                              buttonLabel="Insert Var"
-                            />
-                          </div>
-                          <SyntaxEditor
-                            ref={jsonEditorRef}
-                            value={cfg.rawBody ?? '{}'}
-                            onChange={(next) => onChangeConfig({ ...cfg, rawBody: next })}
-                            language="json"
-                            readOnly={configReadOnly}
-                            completions={jsonCompletions}
-                            height="180px"
-                          />
-
-                          {/* Source Attribution & Resolved JSON Preview */}
-                          {jsonRefs.length > 0 && (
-                            <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2">
-                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                                <span className="text-slate-500">Sources:</span>
-                                {jsonRefs.map((r, i) => (
-                                  <span
-                                    key={`${r.raw}_${i}`}
-                                    title={`{{${r.raw}}}`}
-                                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 ${
-                                      r.isUnknownNode
-                                        ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
-                                        : r.isResolved
-                                          ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-200'
-                                          : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
-                                    }`}
-                                  >
-                                    <span>{r.sourceLabel}</span>
-                                    <span className="text-slate-500">›</span>
-                                    <span className="font-mono text-[9.5px]">{r.fieldPath}</span>
-                                  </span>
-                                ))}
-                              </div>
-
-                              {jsonPreviewErr ? (
-                                <div className="text-[10px] text-rose-300">
-                                  JSON Preview Error: {jsonPreviewErr}
-                                </div>
-                              ) : (
-                                jsonPreviewText && (
-                                  <div>
-                                    <div className="mb-1 flex items-center gap-1 text-[10px] font-medium text-emerald-400">
-                                      <Sparkles className="h-2.5 w-2.5" /> Live Payload Preview
-                                    </div>
-                                    <pre className="max-h-32 overflow-auto rounded-lg border border-slate-800 bg-slate-900/90 p-2 font-mono text-[10px] text-emerald-300">
-                                      {jsonPreviewText}
-                                    </pre>
-                                  </div>
-                                )
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Extra Query Params */}
-                  <div>
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="text-[11px] text-slate-400">Query Params</span>
-                      {!configReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeConfig({
-                              ...cfg,
-                              queryParams: [...queryParams, { key: '', value: '', enabled: true }],
-                            })
-                          }
-                          className="text-[11px] text-sky-400"
-                        >
-                          + Add
-                        </button>
-                      )}
-                    </div>
-                    {queryParams.map((q, idx) => (
-                      <div key={idx} className="mb-1.5 flex items-start gap-1">
-                        <input
-                          value={q.key}
-                          disabled={configReadOnly}
-                          onChange={(e) =>
-                            onChangeConfig({
-                              ...cfg,
-                              queryParams: queryParams.map((it, i) =>
-                                i === idx ? { ...it, key: e.target.value } : it
-                              ),
-                            })
-                          }
-                          placeholder="key"
-                          className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
-                        />
-                        <ExpressionInput
-                          value={q.value}
-                          disabled={configReadOnly}
-                          onChange={(next) =>
-                            onChangeConfig({
-                              ...cfg,
-                              queryParams: queryParams.map((it, i) =>
-                                i === idx ? { ...it, value: next } : it
-                              ),
-                            })
-                          }
-                          analysis={upstreamAnalysis}
-                          onRunUpstreamNode={onRunUpstreamNode}
-                          insertMode="cursor"
-                          placeholder="value or {{expr}}"
-                          buttonLabel="{x}"
-                          className="min-w-0 flex-1"
-                          inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
-                        />
-                        {!configReadOnly && (
+                        )}
+                        {parentIsHttp && upstreamAnalysis.immediateParent && (
                           <button
                             type="button"
                             onClick={() =>
                               onChangeConfig({
                                 ...cfg,
-                                queryParams: queryParams.filter((_, i) => i !== idx),
+                                bodyExpression: `{{${upstreamAnalysis.immediateParent!.id}.body}}`,
                               })
                             }
-                            className="mt-1 text-slate-500 hover:text-rose-400"
+                            className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-slate-400 hover:border-sky-500/50 hover:text-sky-200"
                           >
-                            <X className="h-3.5 w-3.5" />
+                            #{upstreamAnalysis.immediateParent.nodeNumber} Body
                           </button>
                         )}
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* Extra Headers */}
-                  <div>
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="text-[11px] text-slate-400">Extra Node Headers</span>
-                      {!configReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeConfig({
-                              ...cfg,
-                              headers: [...headers, { key: '', value: '', enabled: true }],
-                            })
-                          }
-                          className="text-[11px] text-sky-400"
-                        >
-                          + Add
-                        </button>
-                      )}
-                    </div>
-                    {headers.map((h, idx) => (
-                      <div key={idx} className="mb-1.5 flex items-start gap-1">
-                        <input
-                          value={h.key}
-                          disabled={configReadOnly}
-                          onChange={(e) =>
-                            onChangeConfig({
-                              ...cfg,
-                              headers: headers.map((it, i) =>
-                                i === idx ? { ...it, key: e.target.value } : it
-                              ),
-                            })
-                          }
-                          placeholder="Header"
-                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
-                        />
-                        <ExpressionInput
-                          value={h.value}
-                          disabled={configReadOnly}
-                          onChange={(next) =>
-                            onChangeConfig({
-                              ...cfg,
-                              headers: headers.map((it, i) =>
-                                i === idx ? { ...it, value: next } : it
-                              ),
-                            })
-                          }
-                          analysis={upstreamAnalysis}
-                          onRunUpstreamNode={onRunUpstreamNode}
-                          insertMode="cursor"
-                          placeholder="Bearer {{nodeA.body.token}}"
-                          buttonLabel="{x}"
-                          className="min-w-0 flex-1"
-                          inputClassName="w-full min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
-                        />
-                        {!configReadOnly && (
+                        {isInsideLoop && (
                           <button
                             type="button"
                             onClick={() =>
-                              onChangeConfig({
-                                ...cfg,
-                                headers: headers.filter((_, i) => i !== idx),
-                              })
+                              onChangeConfig({ ...cfg, bodyExpression: '{{loop.item}}' })
                             }
-                            className="mt-1 text-slate-500 hover:text-rose-400"
+                            className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                              cfg.bodyExpression === '{{loop.item}}'
+                                ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
+                                : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-amber-200'
+                            }`}
                           >
-                            <X className="h-3.5 w-3.5" />
+                            🔁 Loop Item
                           </button>
                         )}
                       </div>
-                    ))}
+                    )}
                   </div>
+                )}
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Timeout (ms)</label>
-                      <input
-                        type="number"
+                {cfg.bodyMode === 'json' && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>พิมพ์ {'{{'} หรือลากตัวแปรมาวางใน JSON ได้เลย</span>
+                      <VariablePickerPopover
+                        groups={upstreamAnalysis.groups}
+                        chainPath={upstreamAnalysis.chainPath}
+                        onRunUpstreamNode={onRunUpstreamNode}
+                        onHoverNode={onHoverNode}
                         disabled={configReadOnly}
-                        value={cfg.timeoutMs ?? 15000}
-                        onChange={(e) =>
-                          onChangeConfig({ ...cfg, timeoutMs: Number(e.target.value) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Retries (0-5)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        max={5}
-                        disabled={configReadOnly}
-                        value={cfg.retries ?? 0}
-                        onChange={(e) =>
-                          onChangeConfig({ ...cfg, retries: Math.max(0, Number(e.target.value)) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                      />
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* 8. EXPORT EXCEL */}
-            {nodeType === 'export_excel' && (() => {
-              const cfg = config as unknown as ExportExcelConfig;
-              const extracts = cfg.extractResponseFields ?? [];
-              return (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">Format</label>
-                      <select
-                        value={cfg.format ?? 'xlsx'}
-                        disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, format: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                      >
-                        <option value="xlsx">Excel (.xlsx)</option>
-                        <option value="csv">CSV (.csv)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">File Name</label>
-                      <input
-                        value={cfg.fileName ?? 'execution-report'}
-                        disabled={configReadOnly}
-                        onChange={(e) => onChangeConfig({ ...cfg, fileName: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                      />
-                    </div>
-                  </div>
-
-                  <label className="flex items-center gap-2 text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={cfg.includeOriginalFields ?? true}
-                      disabled={configReadOnly}
-                      onChange={(e) =>
-                        onChangeConfig({ ...cfg, includeOriginalFields: e.target.checked })
-                      }
-                      className="accent-pink-500"
-                    />
-                    Include Original Excel Columns
-                  </label>
-
-                  <label className="flex items-center gap-2 text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={cfg.includeMetaColumns ?? true}
-                      disabled={configReadOnly}
-                      onChange={(e) =>
-                        onChangeConfig({ ...cfg, includeMetaColumns: e.target.checked })
-                      }
-                      className="accent-pink-500"
-                    />
-                    Include Status, HTTP Code, Error Columns
-                  </label>
-
-                  <div>
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="text-[11px] text-slate-400">
-                        Extract Response Fields to Columns
-                      </span>
-                      {!configReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
+                        onInsert={(expr) => {
+                          if (jsonEditorRef.current) {
+                            jsonEditorRef.current.insertAtCursor(expr);
+                          } else {
                             onChangeConfig({
                               ...cfg,
-                              extractResponseFields: [
-                                ...extracts,
-                                { columnName: 'Created ID', path: 'body.data.id' },
-                              ],
-                            })
-                          }
-                          className="text-[11px] text-pink-400"
-                        >
-                          + Add Column
-                        </button>
-                      )}
-                    </div>
-                    {extracts.map((ex, idx) => (
-                      <div key={idx} className="mb-1.5 flex items-center gap-1">
-                        <input
-                          value={ex.columnName}
-                          disabled={configReadOnly}
-                          onChange={(e) =>
-                            onChangeConfig({
-                              ...cfg,
-                              extractResponseFields: extracts.map((it, i) =>
-                                i === idx ? { ...it, columnName: e.target.value } : it
-                              ),
-                            })
-                          }
-                          placeholder="Column title"
-                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
-                        />
-                        <input
-                          value={ex.path}
-                          disabled={configReadOnly}
-                          onChange={(e) =>
-                            onChangeConfig({
-                              ...cfg,
-                              extractResponseFields: extracts.map((it, i) =>
-                                i === idx ? { ...it, path: e.target.value } : it
-                              ),
-                            })
-                          }
-                          placeholder="body.data.id"
-                          className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
-                        />
-                        <VariablePickerPopover
-                          groups={upstreamAnalysis.groups}
-                          chainPath={upstreamAnalysis.chainPath}
-                          disabled={configReadOnly}
-                          buttonLabel="{x}"
-                          onInsert={(expr) => {
-                            // Strip {{nodeId. prefix to relative response path (e.g. body.data.id)
-                            const cleaned = expr.replace(/^\{\{\s*|\s*\}\}$/g, '');
-                            const dotIdx = cleaned.indexOf('.');
-                            const relPath = dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
-                            onChangeConfig({
-                              ...cfg,
-                              extractResponseFields: extracts.map((it, i) =>
-                                i === idx ? { ...it, path: relPath } : it
-                              ),
+                              rawBody: `${cfg.rawBody ?? ''}${expr}`,
                             });
-                          }}
-                        />
-                        {!configReadOnly && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeConfig({
-                                ...cfg,
-                                extractResponseFields: extracts.filter((_, i) => i !== idx),
-                              })
-                            }
-                            className="text-slate-500 hover:text-rose-400"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                          }
+                        }}
+                        buttonLabel="Insert Var"
+                      />
+                    </div>
+                    <div
+                      onDragOver={(e) => {
+                        if (configReadOnly) return;
+                        if (
+                          e.dataTransfer.types.includes(DRAG_EXPR_MIME) ||
+                          e.dataTransfer.types.includes('text/plain')
+                        ) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'copy';
+                          if (!jsonDragOver) setJsonDragOver(true);
+                        }
+                      }}
+                      onDragLeave={() => setJsonDragOver(false)}
+                      onDrop={(e) => {
+                        if (configReadOnly) return;
+                        const dropped =
+                          e.dataTransfer.getData(DRAG_EXPR_MIME) ||
+                          e.dataTransfer.getData('text/plain');
+                        if (!dropped || !dropped.includes('{{')) return;
+                        e.preventDefault();
+                        setJsonDragOver(false);
+                        if (jsonEditorRef.current) {
+                          jsonEditorRef.current.insertAtCursor(dropped);
+                        } else {
+                          onChangeConfig({ ...cfg, rawBody: `${cfg.rawBody ?? ''}${dropped}` });
+                        }
+                      }}
+                      className={`rounded-xl transition ${
+                        jsonDragOver ? 'ring-2 ring-cyan-400' : ''
+                      }`}
+                    >
+                      <SyntaxEditor
+                        ref={jsonEditorRef}
+                        value={cfg.rawBody ?? '{}'}
+                        onChange={(next) => onChangeConfig({ ...cfg, rawBody: next })}
+                        language="json"
+                        readOnly={configReadOnly}
+                        completions={jsonCompletions}
+                        height={expandedModal ? '240px' : '180px'}
+                      />
+                    </div>
+
+                    {/* Source Attribution & Resolved JSON Preview */}
+                    {jsonRefs.length > 0 && (
+                      <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2">
+                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                          <span className="text-slate-500">Sources:</span>
+                          {jsonRefs.map((r, i) => (
+                            <span
+                              key={`${r.raw}_${i}`}
+                              title={`{{${r.raw}}}`}
+                              onMouseEnter={() => {
+                                if (r.sourceNodeId) onHoverNode?.(r.sourceNodeId);
+                              }}
+                              onMouseLeave={() => onHoverNode?.(null)}
+                              className={`inline-flex cursor-default items-center gap-1 rounded border px-1.5 py-0.2 ${
+                                r.isUnknownNode
+                                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  : r.isResolved
+                                    ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-200'
+                                    : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                              }`}
+                            >
+                              {r.sourceNodeNumber !== undefined && (
+                                <span className="font-mono font-bold">#{r.sourceNodeNumber}</span>
+                              )}
+                              <span>{r.sourceLabel}</span>
+                              <span className="text-slate-500">›</span>
+                              <span className="font-mono text-[9.5px]">{r.fieldPath}</span>
+                            </span>
+                          ))}
+                        </div>
+
+                        {jsonPreviewErr ? (
+                          <div className="text-[10px] text-rose-300">
+                            JSON Preview Error: {jsonPreviewErr}
+                          </div>
+                        ) : (
+                          jsonPreviewText && (
+                            <div>
+                              <div className="mb-1 flex items-center gap-1 text-[10px] font-medium text-emerald-400">
+                                <Sparkles className="h-2.5 w-2.5" /> Live Payload Preview
+                              </div>
+                              <pre className="max-h-36 overflow-auto rounded-lg border border-slate-800 bg-slate-900/90 p-2 font-mono text-[10px] text-emerald-300">
+                                {jsonPreviewText}
+                              </pre>
+                            </div>
+                          )
                         )}
                       </div>
-                    ))}
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Extra Query Params */}
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[11px] text-slate-400">Query Params</span>
+                {!configReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        ...cfg,
+                        queryParams: [...queryParams, { key: '', value: '', enabled: true }],
+                      })
+                    }
+                    className="text-[11px] text-sky-400"
+                  >
+                    + Add
+                  </button>
+                )}
+              </div>
+              {queryParams.map((q, idx) => (
+                <div key={idx} className="mb-1.5 flex items-start gap-1">
+                  <input
+                    value={q.key}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...cfg,
+                        queryParams: queryParams.map((it, i) =>
+                          i === idx ? { ...it, key: e.target.value } : it
+                        ),
+                      })
+                    }
+                    placeholder="key"
+                    className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                  />
+                  <ExpressionInput
+                    value={q.value}
+                    disabled={configReadOnly}
+                    onChange={(next) =>
+                      onChangeConfig({
+                        ...cfg,
+                        queryParams: queryParams.map((it, i) =>
+                          i === idx ? { ...it, value: next } : it
+                        ),
+                      })
+                    }
+                    analysis={upstreamAnalysis}
+                    onRunUpstreamNode={onRunUpstreamNode}
+                    onHoverNode={onHoverNode}
+                    insertMode="cursor"
+                    placeholder="value or {{expr}}"
+                    buttonLabel="{x}"
+                    className="min-w-0 flex-1"
+                    inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                  />
+                  {!configReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({
+                          ...cfg,
+                          queryParams: queryParams.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="mt-1 text-slate-500 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Extra Headers */}
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[11px] text-slate-400">Extra Node Headers</span>
+                {!configReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        ...cfg,
+                        headers: [...headers, { key: '', value: '', enabled: true }],
+                      })
+                    }
+                    className="text-[11px] text-sky-400"
+                  >
+                    + Add
+                  </button>
+                )}
+              </div>
+              {headers.map((h, idx) => (
+                <div key={idx} className="mb-1.5 flex items-start gap-1">
+                  <input
+                    value={h.key}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...cfg,
+                        headers: headers.map((it, i) =>
+                          i === idx ? { ...it, key: e.target.value } : it
+                        ),
+                      })
+                    }
+                    placeholder="Header"
+                    className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                  />
+                  <ExpressionInput
+                    value={h.value}
+                    disabled={configReadOnly}
+                    onChange={(next) =>
+                      onChangeConfig({
+                        ...cfg,
+                        headers: headers.map((it, i) =>
+                          i === idx ? { ...it, value: next } : it
+                        ),
+                      })
+                    }
+                    analysis={upstreamAnalysis}
+                    onRunUpstreamNode={onRunUpstreamNode}
+                    onHoverNode={onHoverNode}
+                    insertMode="cursor"
+                    placeholder="Bearer {{#1.body.token}}"
+                    buttonLabel="{x}"
+                    className="min-w-0 flex-1"
+                    inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                  />
+                  {!configReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({
+                          ...cfg,
+                          headers: headers.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="mt-1 text-slate-500 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Timeout (ms)</label>
+                <input
+                  type="number"
+                  disabled={configReadOnly}
+                  value={cfg.timeoutMs ?? 15000}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, timeoutMs: Number(e.target.value) })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Retries (0-5)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  disabled={configReadOnly}
+                  value={cfg.retries ?? 0}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, retries: Math.max(0, Number(e.target.value)) })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 8. EXPORT EXCEL */}
+      {nodeType === 'export_excel' && (() => {
+        const cfg = config as unknown as ExportExcelConfig;
+        const extracts = cfg.extractResponseFields ?? [];
+        return (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Format</label>
+                <select
+                  value={cfg.format ?? 'xlsx'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, format: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                >
+                  <option value="xlsx">Excel (.xlsx)</option>
+                  <option value="csv">CSV (.csv)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">File Name</label>
+                <input
+                  value={cfg.fileName ?? 'execution-report'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, fileName: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={cfg.includeOriginalFields ?? true}
+                disabled={configReadOnly}
+                onChange={(e) =>
+                  onChangeConfig({ ...cfg, includeOriginalFields: e.target.checked })
+                }
+                className="accent-pink-500"
+              />
+              Include Original Excel Columns
+            </label>
+
+            <label className="flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={cfg.includeMetaColumns ?? true}
+                disabled={configReadOnly}
+                onChange={(e) =>
+                  onChangeConfig({ ...cfg, includeMetaColumns: e.target.checked })
+                }
+                className="accent-pink-500"
+              />
+              Include Status, HTTP Code, Error Columns
+            </label>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[11px] text-slate-400">
+                  Extract Response Fields to Columns
+                </span>
+                {!configReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        ...cfg,
+                        extractResponseFields: [
+                          ...extracts,
+                          { columnName: 'Created ID', path: 'body.data.id' },
+                        ],
+                      })
+                    }
+                    className="text-[11px] text-pink-400"
+                  >
+                    + Add Column
+                  </button>
+                )}
+              </div>
+              {extracts.map((ex, idx) => (
+                <div key={idx} className="mb-1.5 flex items-center gap-1">
+                  <input
+                    value={ex.columnName}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...cfg,
+                        extractResponseFields: extracts.map((it, i) =>
+                          i === idx ? { ...it, columnName: e.target.value } : it
+                        ),
+                      })
+                    }
+                    placeholder="Column title"
+                    className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
+                  />
+                  <input
+                    value={ex.path}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...cfg,
+                        extractResponseFields: extracts.map((it, i) =>
+                          i === idx ? { ...it, path: e.target.value } : it
+                        ),
+                      })
+                    }
+                    placeholder="body.data.id"
+                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
+                  />
+                  <VariablePickerPopover
+                    groups={upstreamAnalysis.groups}
+                    chainPath={upstreamAnalysis.chainPath}
+                    onHoverNode={onHoverNode}
+                    disabled={configReadOnly}
+                    buttonLabel="{x}"
+                    onInsert={(expr) => {
+                      const cleaned = expr.replace(/^\{\{\s*|\s*\}\}$/g, '');
+                      const dotIdx = cleaned.indexOf('.');
+                      const relPath = dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
+                      onChangeConfig({
+                        ...cfg,
+                        extractResponseFields: extracts.map((it, i) =>
+                          i === idx ? { ...it, path: relPath } : it
+                        ),
+                      });
+                    }}
+                  />
+                  {!configReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({
+                          ...cfg,
+                          extractResponseFields: extracts.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="text-slate-500 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+
+  return (
+    <>
+      <div className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900">
+        {/* Sidebar Header */}
+        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
+              <Icon className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                {nodeNumber !== undefined && (
+                  <span className="shrink-0 rounded bg-indigo-500/20 px-1.5 py-0.2 font-mono text-[10px] font-bold text-indigo-300 ring-1 ring-indigo-500/35">
+                    #{nodeNumber}
+                  </span>
+                )}
+                <span className="truncate text-xs font-semibold text-white">{meta.title}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(nodeId);
+                  setCopiedId(true);
+                  onNotify?.(`Copied node ID: ${nodeId}`);
+                  setTimeout(() => setCopiedId(false), 1200);
+                }}
+                title="Click to copy Node ID"
+                className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400 hover:text-indigo-300"
+              >
+                <span>ID: {nodeId}</span>
+                {copiedId ? (
+                  <Check className="h-2.5 w-2.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-2.5 w-2.5 opacity-60" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onRunToNode}
+              title="Run up to this node (Debug — runs Row 1 safely if inside a Loop)"
+              className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
+            >
+              <Play className="h-3 w-3" />
+              Run
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpandedModal(true)}
+              title="Expand to 3-Pane Editor (Input | Config | Output)"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-cyan-300"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+            {!isLocked && (
+              <button
+                type="button"
+                onClick={onDeleteNode}
+                title="Delete Node"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Sidebar Tabs */}
+        <div className="flex border-b border-slate-800 bg-slate-950/60 px-3 text-xs">
+          <button
+            type="button"
+            onClick={() => setTab('config')}
+            className={`border-b-2 px-2.5 py-2 font-medium transition ${
+              tab === 'config'
+                ? 'border-indigo-500 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Configuration
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('input')}
+            className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
+              tab === 'input'
+                ? 'border-cyan-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Upstream
+            {upstreamAnalysis.groups.length > 0 && (
+              <span className="rounded-full bg-cyan-500/20 px-1.5 py-0.2 font-mono text-[10px] text-cyan-300">
+                {upstreamAnalysis.groups.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('output')}
+            className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
+              tab === 'output'
+                ? 'border-emerald-500 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Output
+            {lastOutput !== undefined && lastOutput !== null && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+        </div>
+
+        {/* Sidebar Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
+          {tab === 'input'
+            ? renderUpstreamPanel(false)
+            : tab === 'output'
+              ? renderOutputPanel()
+              : renderConfigPanel()}
+        </div>
+      </div>
+
+      {/* 3-Pane Full-Screen n8n-Style Expand Modal (Input | Configuration | Output) */}
+      {expandedModal &&
+        createPortal(
+          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+            <div className="flex h-[90vh] w-[95vw] max-w-[1600px] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+              {/* Modal Header */}
+              <div className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-950/90 px-5 py-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${meta.badgeBg}`}
+                  >
+                    <Icon className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {nodeNumber !== undefined && (
+                        <span className="rounded bg-indigo-500/20 px-2 py-0.5 font-mono text-xs font-bold text-indigo-300 ring-1 ring-indigo-500/40">
+                          #{nodeNumber}
+                        </span>
+                      )}
+                      <span className="truncate text-sm font-bold text-white">{label}</span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                        {nodeId}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      3-Pane Node Editor — ลากฟิลด์จากฝั่งซ้าย (Input) มาวางในช่องตั้งค่าตรงกลาง แล้วกด Run เพื่อดู Output ฝั่งขวา
+                    </div>
                   </div>
                 </div>
-              );
-            })()}
-          </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onRunToNode}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-lg shadow-indigo-600/25 hover:bg-indigo-500"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Run here
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedModal(false)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    Collapse
+                  </button>
+                </div>
+              </div>
+
+              {/* 3-Column Body */}
+              <div className="grid min-h-0 flex-1 grid-cols-12 divide-x divide-slate-800 overflow-hidden text-xs">
+                {/* LEFT: INPUT (UPSTREAM) */}
+                <div className="col-span-4 flex min-h-0 flex-col bg-slate-950/40">
+                  <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-4 py-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                      Input · Upstream ({upstreamAnalysis.groups.length})
+                    </span>
+                    <span className="text-[10px] text-slate-500">Drag & Drop →</span>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+                    {renderUpstreamPanel(true)}
+                  </div>
+                </div>
+
+                {/* CENTER: CONFIGURATION */}
+                <div className="col-span-5 flex min-h-0 flex-col bg-slate-900">
+                  <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-4 py-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                      Configuration · {meta.title}
+                    </span>
+                    {configReadOnly && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                        Run-Only Locked
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                    {renderConfigPanel()}
+                  </div>
+                </div>
+
+                {/* RIGHT: OUTPUT */}
+                <div className="col-span-3 flex min-h-0 flex-col bg-slate-950/40">
+                  <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-4 py-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                      Output
+                    </span>
+                    {lastOutput !== undefined && lastOutput !== null && (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-emerald-400">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Ready
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+                    {renderOutputPanel()}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body
         )}
-      </div>
-    </div>
+    </>
   );
 }

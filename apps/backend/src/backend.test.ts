@@ -553,12 +553,12 @@ describe('@api-ops/backend E2E integration', () => {
                 config: {
                   connectionId: DEMO_CONNECTION_ID,
                   method: 'POST',
-                  path: '/api/v1/users/{{input.body.data.id}}/roles',
+                  path: '/api/v1/users/{{#2.body.data.id}}/roles',
                   bodyMode: 'json',
                   rawBody: JSON.stringify({
-                    role: '{{form_a.targetRole}}',
+                    role: '{{#1.targetRole}}',
                     ownerEmail: '{{$("Node A Form").email}}',
-                    tag: '{{$("Node B Create User").body.data.id}}',
+                    tag: '{{input.body.data.id}}',
                   }),
                 },
               },

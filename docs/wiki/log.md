@@ -10,6 +10,21 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-11-25] fix | Dynamic Execution-Flow Node Renumbering (`#1..#N`)
+- **Problem:** Deleting a middle node left a gap in `#N` badges (e.g. `#1, #2, #4...`) because numbers were persisted statically on load.
+- **Fix:** Updated shared `resolveNodeNumbers(nodes, edges)` in `packages/shared/src/upstreamContext.ts` to compute contiguous topological execution-flow order (`1..N`, walking Loop `item` bodies recursively before `done` branches, visual `(x, y)` tie-breaking) and wired live recomputation in `apps/frontend/src/App.tsx` + `apps/backend/src/engine/executor.ts`. Because Pill expressions store canonical `{{nodeId.path}}`, every Pill badge auto-updates seamlessly without breaking references.
+- **Wiki pages updated:** `concepts/expressions-and-chaining.md`, `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md`, `log.md`.
+
+## [2026-11-25] feature | Permanent `#N` Node Numbers, Inline Pill Inputs, 2-Pane Picker & 3-Pane Expand Modal
+- **Code changes:**
+  - Added permanent `nodeNumber` (`#1`, `#2`, `#3`) support (`WorkflowNodeSchema`, `resolveNodeNumbers`, `getNextNodeNumber`), `{{#N.field}}` expression shorthand, and `splitTemplateSegments` in `packages/shared`.
+  - Registered `#N` aliases in `apps/backend/src/engine/executor.ts` for both top-level and loop execution.
+  - Added `#N` badges and canvas hover-spotlight (`✦ Referenced` cyan ring) on `WorkflowNodeCard.tsx`.
+  - Rebuilt `VariablePickerPopover.tsx` into a 2-Pane Smart Picker (Left: `#N` Data Sources, Right: ⭐ Quick Picks + categorized fields + Drag & Drop + live footer preview).
+  - Upgraded `ExpressionInput.tsx` to colored inline Pill/Token rendering with `Raw` toggle, click-to-swap Pill, `{{` / `Ctrl+Space` trigger, Drag & Drop target, and canvas hover-highlight.
+  - Added `⤢ Expand` full-screen 3-Pane n8n-style Editor Modal (`Input | Configuration | Output`) with Drag & Drop into both Pill inputs and CodeMirror JSON Template in `NodeInspector.tsx`.
+- **Wiki pages updated:** `concepts/expressions-and-chaining.md`, `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md`, `log.md`.
+
 ## [2026-11-25] bootstrap | Initial LLM Wiki Creation
 - **Scope:** Full codebase audit across `packages/shared`, `apps/backend`, `apps/frontend`, `Dockerfile`, and `docker-compose.yml`.
 - **Pages created:**

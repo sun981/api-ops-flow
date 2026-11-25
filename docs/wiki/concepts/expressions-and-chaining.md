@@ -26,6 +26,7 @@ All expressions use double braces `{{...}}` and are parsed by `parsePathSegments
 | :--- | :--- | :--- |
 | **Previous Node (flowing input)** | `{{input}}`, `{{input.body.data.id}}`, `{{$input.email}}` | Output จากโหนดก่อนหน้าโดยตรง (และทะลุผ่าน `If Condition` อัตโนมัติ) |
 | **Any Upstream Node by ID** *(canonical)* | `{{http_a.body.token}}`, `{{excel_1.rows[0].email}}` | Output ของโหนดต้นน้ำตัวใดก็ได้ในสาย (`A`, `B`, ...) ไม่พังเมื่อเปลี่ยนชื่อ Label |
+| **Any Upstream Node by `#N` Step Number** | `{{#1.email}}`, `{{#2.body.data.id}}` | อ้างอิงตามลำดับการรันจริง `#1..#N` (`resolveNodeNumbers(nodes, edges)` เรียงตาม topological + loop `item` ก่อน `done` และอัปเดตเลขอัตโนมัติเมื่อลบ/แทรกโหนด) |
 | **Any Upstream Node by Label** *(n8n-style)* | `{{$("Login API").body.token}}`, `{{$node["Login API"].body.token}}` | Output ของโหนดต้นน้ำตาม Node Label (จับคู่ผ่าน `context.$node`) |
 | **Current Loop** *(inside loop only)* | `{{loop.item}}`, `{{loop.item.email}}`, `{{loop.originalRow.ชื่อ}}`, `{{loop.index}}`, `{{loop.rowNumber}}`, `{{loop.total}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นในสุด (**Immutable** — ไม่ถูกโหนด Code/HTTP ทับ) |
 | **Nested Outer Loop** | `{{parentLoop.item.id}}`, `{{loop_outer.item.id}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นนอก (รองรับซ้อนสูงสุด 4 ชั้น) |

@@ -1,8 +1,9 @@
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
- * Normalizes n8n-style `$("Node Name").body.id` or `$('Node Name').body.id`
- * into `$node["Node Name"].body.id` before parsing path segments.
+ * Normalizes friendly expression shorthands into canonical `$node[...]` paths:
+ * - `$("Node Name").body.id` / `$('Node Name').body.id` -> `$node["Node Name"].body.id`
+ * - `#1.email` / `#2.body.data.id` / `#1["ชื่อ"]` -> `$node["#1"].email`
  */
 function normalizeExpressionSyntax(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -11,6 +12,10 @@ function normalizeExpressionSyntax(rawPath: string): string {
     const label = (n8nCallMatch[1] ?? n8nCallMatch[2] ?? '').replace(/\\(["'\\])/g, '$1');
     const rest = n8nCallMatch[3] ?? '';
     return `$node[${JSON.stringify(label)}]${rest}`;
+  }
+  const numRefMatch = trimmed.match(/^#(\d+)(.*)$/);
+  if (numRefMatch) {
+    return `$node["#${numRefMatch[1]}"]${numRefMatch[2] ?? ''}`;
   }
   return trimmed;
 }
@@ -105,6 +110,50 @@ export function setByPath(target: Record<string, unknown>, path: string, value: 
 
 const SINGLE_EXPR_REGEX = /^\{\{\s*([^}]+?)\s*\}\}$/;
 const TEMPLATE_REGEX = /\{\{\s*([^}]+?)\s*\}\}/g;
+
+export type TemplateSegment =
+  | { type: 'text'; value: string; start: number; end: number }
+  | { type: 'expr'; raw: string; expression: string; start: number; end: number };
+
+/**
+ * Splits a template string into ordered plain-text and `{{expr}}` token segments
+ * for inline Pill/Chip rendering in UI inputs.
+ */
+export function splitTemplateSegments(template: string): TemplateSegment[] {
+  if (!template) return [];
+  const segments: TemplateSegment[] = [];
+  const re = new RegExp(TEMPLATE_REGEX.source, 'g');
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(template)) !== null) {
+    if (m.index > cursor) {
+      segments.push({
+        type: 'text',
+        value: template.slice(cursor, m.index),
+        start: cursor,
+        end: m.index,
+      });
+    }
+    const raw = (m[1] ?? '').trim();
+    segments.push({
+      type: 'expr',
+      raw,
+      expression: m[0],
+      start: m.index,
+      end: m.index + m[0].length,
+    });
+    cursor = m.index + m[0].length;
+  }
+  if (cursor < template.length) {
+    segments.push({
+      type: 'text',
+      value: template.slice(cursor),
+      start: cursor,
+      end: template.length,
+    });
+  }
+  return segments;
+}
 
 export function extractTemplateExpressions(template: string): string[] {
   const matches: string[] = [];

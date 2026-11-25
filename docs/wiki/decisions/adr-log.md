@@ -51,3 +51,11 @@ updated: 2026-11-25
 - **Context:** ผู้ใช้และ AI สามารถเขียนโค้ด JS/Python รันในโหนด `code` และ `custom_node` ได้ ซึ่งต้องป้องกันไม่ให้โค้ดอ่าน `APP_SECRET_KEY` หรือค้าง infinite loop จน server ล่ม.
 - **Decision:** รันโค้ดผ่าน `child_process.spawn` (`node -e` / `python3 -I -c`) ด้วย stripped environment variables, บังคับ `timeoutMs`, `AbortSignal`, และจำกัด stdout สูงสุด 15 MB.
 - **Consequences:** ปลอดภัยจาก secret env leak และ hang; Python 3 ถูกติดตั้งแบบ lightweight ใน `Dockerfile` runtime stage.
+
+---
+
+## ADR-006: Live Flow-Ordered `#1..#N` Step Numbers + Visual Pill Tokens over Canonical `{{nodeId.path}}`
+- **Status:** Accepted (2026-11-25 — updated to dynamic flow-ordered renumbering)
+- **Context:** ผู้ใช้งานสาย Ops/Low-code รู้สึกว่าการพิมพ์หรืออ่าน `{{http_9a2f.body.data.id}}` ยากและมองไม่ชัดว่ามาจากกล่องไหนบน Canvas และคาดหวังให้เลข `#1..#N` เรียงตามลำดับการไหลจริงไม่ข้ามเลขเมื่อลบหรือแทรกโหนด.
+- **Decision:** คำนวณเลขลำดับ `#1..#N` สดผ่าน shared `resolveNodeNumbers(nodes, edges)` (topological flow + ไล่ใน Loop `item` body แบบ recursive ก่อนขา `done`, เรียง tie ซ้าย→ขวา บน→ล่าง), แสดงตัวแปรในช่องกรอกเป็น **Inline Colored Pill** (`[ #3 POST User › id × ]`) พร้อมชี้เมาส์ไฮไลต์โหนดบน Canvas และลากวางจาก 2-Pane Picker / 3-Pane Expand Modal โดยข้างใต้ยังคงเก็บ canonical `{{nodeId.path}}` (ทำให้เลขบนทุก Pill อัปเดตตามอัตโนมัติไม่มีวันพังเมื่อลบ/แทรกโหนด และยังคงรองรับ shorthand `{{#N.path}}` ที่คำนวณเลขตรงกันใน runtime ด้วย).
+- **Consequences:** เลขเรียง `1..N` ตามลำดับจริงเสมอไม่มีเลขแหว่ง, Pill ทุกอันอัปเดตเลขให้ตรงทันที, ไม่พังเมื่อเปลี่ยนชื่อ Label หรือจัดเรียงกราฟใหม่, และเข้ากันได้ 100% กับ workflow เดิมและ MCP tools.

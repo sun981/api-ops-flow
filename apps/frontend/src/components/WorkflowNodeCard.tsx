@@ -30,11 +30,13 @@ export interface NodeRuntimeBadge {
 
 export interface CanvasNodeData extends Record<string, unknown> {
   label: string;
+  nodeNumber?: number;
   nodeType: NodeType;
   config: Record<string, unknown>;
   runtime?: NodeRuntimeBadge;
   loopBadge?: 'start' | 'end' | 'start_end';
   loopColorIndex?: number;
+  isHighlighted?: boolean;
   isLocked?: boolean;
   onRunToNode?: (nodeId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
@@ -219,8 +221,9 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const isLoop = nodeData.nodeType === 'loop';
   const isIf = nodeData.nodeType === 'if_condition';
 
-  const statusRing =
-    runtime?.status === 'running'
+  const statusRing = nodeData.isHighlighted
+    ? 'ring-2 ring-cyan-400 shadow-2xl shadow-cyan-500/45 border-cyan-300 scale-[1.02]'
+    : runtime?.status === 'running'
       ? 'ring-2 ring-sky-400 shadow-xl shadow-sky-500/35 border-sky-400'
       : runtime?.status === 'success'
         ? 'ring-2 ring-emerald-500/70'
@@ -234,6 +237,11 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     <div
       className={`group relative w-64 rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${meta.border} ${statusRing}`}
     >
+      {nodeData.isHighlighted && (
+        <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full bg-cyan-400 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow-lg shadow-cyan-500/40">
+          ✦ Referenced
+        </span>
+      )}
       {nodeData.loopBadge && (() => {
         const lt = getLoopTheme(nodeData.loopColorIndex);
         const pillCls =
@@ -272,11 +280,21 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
+          <div className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
             <Icon className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <div className="truncate text-xs font-semibold text-slate-100">{nodeData.label}</div>
+            <div className="flex items-center gap-1.5">
+              {nodeData.nodeNumber !== undefined && (
+                <span
+                  title={`Step #${nodeData.nodeNumber} in execution flow (shorthand: {{#${nodeData.nodeNumber}.field}})`}
+                  className="shrink-0 rounded bg-slate-800 px-1.5 py-0.2 font-mono text-[10px] font-bold text-indigo-300 ring-1 ring-slate-700"
+                >
+                  #{nodeData.nodeNumber}
+                </span>
+              )}
+              <span className="truncate text-xs font-semibold text-slate-100">{nodeData.label}</span>
+            </div>
             <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
               {meta.title}
             </div>
