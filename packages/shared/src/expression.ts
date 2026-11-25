@@ -166,16 +166,211 @@ export function extractTemplateExpressions(template: string): string[] {
   return matches;
 }
 
+/**
+ * Splits a raw expression into `[basePath, ...pipeFilters]` ignoring `|` inside quotes or parens.
+ * Example: `input.email | trim | lower | default("n/a")` -> ['input.email', 'trim', 'lower', 'default("n/a")']
+ */
+export function splitExpressionPipes(rawExpr: string): { basePath: string; pipes: string[] } {
+  const parts: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+
+  for (let i = 0; i < rawExpr.length; i++) {
+    const ch = rawExpr[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && i + 1 < rawExpr.length) {
+        current += rawExpr[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === '(') {
+      parenDepth += 1;
+      current += ch;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      current += ch;
+    } else if (ch === '|' && parenDepth === 0) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim() || parts.length === 0) {
+    parts.push(current.trim());
+  }
+  return {
+    basePath: parts[0] ?? '',
+    pipes: parts.slice(1).filter(Boolean),
+  };
+}
+
+function parsePipeArgs(rawArgs: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let wasQuoted = false;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const ch = rawArgs[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < rawArgs.length) {
+        cur += rawArgs[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      wasQuoted = true;
+    } else if (ch === ',') {
+      args.push(wasQuoted ? cur : cur.trim());
+      cur = '';
+      wasQuoted = false;
+    } else {
+      cur += ch;
+    }
+  }
+  if (wasQuoted || cur.trim().length > 0) {
+    args.push(wasQuoted ? cur : cur.trim());
+  }
+  return args;
+}
+
+function formatDatePattern(date: Date, pattern: string): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return pattern
+    .replace(/YYYY/g, String(date.getFullYear()))
+    .replace(/MM/g, pad(date.getMonth() + 1))
+    .replace(/DD/g, pad(date.getDate()))
+    .replace(/HH/g, pad(date.getHours()))
+    .replace(/mm/g, pad(date.getMinutes()))
+    .replace(/ss/g, pad(date.getSeconds()));
+}
+
+function applySinglePipe(value: unknown, pipeSpec: string): unknown {
+  const match = pipeSpec.match(/^([a-zA-Z_][\w]*)(?:\((.*)\))?$/);
+  if (!match) return value;
+  const fn = match[1].toLowerCase();
+  const args = match[2] !== undefined ? parsePipeArgs(match[2]) : [];
+
+  switch (fn) {
+    case 'trim':
+      return value === undefined || value === null ? value : String(value).trim();
+    case 'lower':
+    case 'lowercase':
+      return value === undefined || value === null ? value : String(value).toLowerCase();
+    case 'upper':
+    case 'uppercase':
+      return value === undefined || value === null ? value : String(value).toUpperCase();
+    case 'default': {
+      const isEmpty =
+        value === undefined ||
+        value === null ||
+        (typeof value === 'string' && value.trim() === '');
+      return isEmpty ? (args[0] ?? '') : value;
+    }
+    case 'string':
+    case 'str':
+      if (value === undefined || value === null) return '';
+      return typeof value === 'object' ? JSON.stringify(value) : String(value);
+    case 'number':
+    case 'num': {
+      if (typeof value === 'number') return value;
+      const cleaned = String(value ?? '').replace(/,/g, '').trim();
+      if (!cleaned) return 0;
+      const n = Number(cleaned);
+      return Number.isNaN(n) ? value : n;
+    }
+    case 'boolean':
+    case 'bool': {
+      if (typeof value === 'boolean') return value;
+      const s = String(value ?? '').trim().toLowerCase();
+      if (['true', '1', 'yes', 'y', 'ใช่'].includes(s)) return true;
+      if (['false', '0', 'no', 'n', 'ไม่ใช่', ''].includes(s)) return false;
+      return Boolean(value);
+    }
+    case 'json':
+      return JSON.stringify(value);
+    case 'split': {
+      if (value === undefined || value === null) return [];
+      const delim = args[0] ?? ',';
+      return String(value)
+        .split(delim)
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+    }
+    case 'join': {
+      const sep = args[0] ?? ', ';
+      return Array.isArray(value) ? value.join(sep) : String(value ?? '');
+    }
+    case 'length':
+    case 'len':
+      if (Array.isArray(value) || typeof value === 'string') return value.length;
+      if (value && typeof value === 'object') return Object.keys(value).length;
+      return 0;
+    case 'first':
+      return Array.isArray(value) ? value[0] : value;
+    case 'last':
+      return Array.isArray(value) ? value[value.length - 1] : value;
+    case 'replace': {
+      if (value === undefined || value === null) return value;
+      const from = args[0] ?? '';
+      const to = args[1] ?? '';
+      return from ? String(value).split(from).join(to) : String(value);
+    }
+    case 'slice': {
+      const start = Number(args[0] ?? 0);
+      const end = args[1] !== undefined ? Number(args[1]) : undefined;
+      if (Array.isArray(value)) return value.slice(start, end);
+      return String(value ?? '').slice(start, end);
+    }
+    case 'date': {
+      const pattern = args[0] || 'YYYY-MM-DD';
+      const d =
+        value instanceof Date
+          ? value
+          : value === undefined || value === null || value === ''
+            ? new Date()
+            : new Date(String(value));
+      return Number.isNaN(d.getTime()) ? value : formatDatePattern(d, pattern);
+    }
+    default:
+      return value;
+  }
+}
+
+export function resolveRawExpression(rawExpr: string, context: Record<string, unknown>): unknown {
+  const { basePath, pipes } = splitExpressionPipes(rawExpr);
+  let val: unknown;
+  if ((basePath === 'now' || basePath === '$now') && !(basePath in context)) {
+    val = new Date().toISOString();
+  } else {
+    val = getByPath(context, basePath);
+  }
+  for (const pipe of pipes) {
+    val = applySinglePipe(val, pipe);
+  }
+  return val;
+}
+
 export function resolveExpressionValue(expression: string, context: Record<string, unknown>): unknown {
   const trimmed = expression.trim();
   const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
-  const path = singleMatch ? singleMatch[1].trim() : trimmed;
-  return getByPath(context, path);
+  const expr = singleMatch ? singleMatch[1].trim() : trimmed;
+  return resolveRawExpression(expr, context);
 }
 
 export function resolveTemplateString(template: string, context: Record<string, unknown>): string {
   return template.replace(TEMPLATE_REGEX, (_full, expr: string) => {
-    const val = getByPath(context, expr.trim());
+    const val = resolveRawExpression(expr.trim(), context);
     if (val === undefined || val === null) return '';
     if (typeof val === 'object') return JSON.stringify(val);
     return String(val);
@@ -185,7 +380,7 @@ export function resolveTemplateString(template: string, context: Record<string, 
 export function resolveTemplatePreservingType(template: string, context: Record<string, unknown>): unknown {
   const singleMatch = template.trim().match(SINGLE_EXPR_REGEX);
   if (singleMatch) {
-    return getByPath(context, singleMatch[1].trim());
+    return resolveRawExpression(singleMatch[1].trim(), context);
   }
   return resolveTemplateString(template, context);
 }
@@ -197,7 +392,7 @@ export function resolveJsonTemplate(rawJson: string, context: Record<string, unk
   // If entire body is a single expression like {{input}} or {{loop.item}}
   const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
   if (singleMatch) {
-    return getByPath(context, singleMatch[1].trim());
+    return resolveRawExpression(singleMatch[1].trim(), context);
   }
 
   // First try parsing as JSON directly and walking string values (cleanest & preserves types)
@@ -207,7 +402,7 @@ export function resolveJsonTemplate(rawJson: string, context: Record<string, unk
   } catch {
     // Fallback: replace placeholders inside raw JSON string (e.g. unquoted {{loop.item.age}})
     const replaced = trimmed.replace(TEMPLATE_REGEX, (_full, expr: string) => {
-      const val = getByPath(context, expr.trim());
+      const val = resolveRawExpression(expr.trim(), context);
       if (val === undefined) return 'null';
       return JSON.stringify(val);
     });

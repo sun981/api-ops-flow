@@ -12,15 +12,22 @@ import type {
   FieldMappingRule,
   HeaderEntry,
   MappingPreset,
+  NotifyOn,
   ReviewStatus,
   TargetField,
+  UserAccount,
+  UserRole,
   Workflow,
+  WorkflowAutomationSettings,
   WorkflowExportBundle,
   WorkflowGraph,
+  WorkflowVersion,
+  WorkflowVersionDiff,
 } from '@api-ops/shared';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'include',
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
@@ -446,5 +453,128 @@ export const api = {
 
   async rotateMcpToken(): Promise<{ enabled: boolean; token: string }> {
     return apiFetch('/api/mcp/settings/rotate-token', { method: 'POST' });
+  },
+
+  // Workflow Versioning, Diff & Rollback
+  async listWorkflowVersions(workflowId: string): Promise<WorkflowVersion[]> {
+    const res = await apiFetch<{ items: WorkflowVersion[] }>(
+      `/api/workflows/${workflowId}/versions`
+    );
+    return res.items;
+  },
+
+  async diffWorkflowVersions(
+    workflowId: string,
+    fromVersionId: string,
+    toVersionId: string
+  ): Promise<WorkflowVersionDiff> {
+    const qs = new URLSearchParams({ from: fromVersionId, to: toVersionId }).toString();
+    const res = await apiFetch<{ diff: WorkflowVersionDiff }>(
+      `/api/workflows/${workflowId}/versions/diff?${qs}`
+    );
+    return res.diff;
+  },
+
+  async rollbackWorkflowVersion(
+    workflowId: string,
+    versionId: string
+  ): Promise<{ item: Workflow; version: WorkflowVersion }> {
+    return apiFetch(`/api/workflows/${workflowId}/versions/${versionId}/rollback`, {
+      method: 'POST',
+    });
+  },
+
+  // Workflow Automation (Cron / Webhook / Notifications)
+  async getWorkflowAutomation(workflowId: string): Promise<{
+    settings: WorkflowAutomationSettings;
+    webhookUrl: string;
+  }> {
+    return apiFetch(`/api/workflows/${workflowId}/automation`);
+  },
+
+  async updateWorkflowAutomation(
+    workflowId: string,
+    patch: Partial<{
+      scheduleEnabled: boolean;
+      scheduleCron: string;
+      webhookEnabled: boolean;
+      notifyWebhookUrl: string;
+      notifyOn: NotifyOn;
+    }>
+  ): Promise<{ settings: WorkflowAutomationSettings }> {
+    return apiFetch(`/api/workflows/${workflowId}/automation`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async rotateWorkflowWebhookToken(workflowId: string): Promise<{ webhookToken: string }> {
+    return apiFetch(`/api/workflows/${workflowId}/automation/rotate-webhook-token`, {
+      method: 'POST',
+    });
+  },
+
+  // Multi-User Auth & RBAC
+  async getAuthStatus(): Promise<{ authEnabled: boolean; user: UserAccount | null }> {
+    return apiFetch('/api/auth/status');
+  },
+
+  async login(
+    username: string,
+    password: string
+  ): Promise<{ user: UserAccount; token: string; expiresAt: string }> {
+    return apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+  },
+
+  async logout(): Promise<void> {
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+  },
+
+  async setAuthEnabled(authEnabled: boolean): Promise<{ authEnabled: boolean }> {
+    return apiFetch('/api/auth/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ authEnabled }),
+    });
+  },
+
+  async listUsers(): Promise<UserAccount[]> {
+    const res = await apiFetch<{ items: UserAccount[] }>('/api/users');
+    return res.items;
+  },
+
+  async createUser(input: {
+    username: string;
+    displayName: string;
+    password: string;
+    role: UserRole;
+  }): Promise<UserAccount> {
+    const res = await apiFetch<{ item: UserAccount }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async updateUser(
+    id: string,
+    input: {
+      displayName?: string;
+      role?: UserRole;
+      isActive?: boolean;
+      password?: string;
+    }
+  ): Promise<UserAccount> {
+    const res = await apiFetch<{ item: UserAccount }>(`/api/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async deleteUser(id: string): Promise<void> {
+    await apiFetch(`/api/users/${id}`, { method: 'DELETE' });
   },
 };

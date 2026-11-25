@@ -10,6 +10,13 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-11-25] feature | Platform Roadmap Batch (#2, #5–#14): 4 New Nodes, Pipe Filters, Validation, Dry-Run, Resume, Versions, Triggers, RBAC & Perf
+- **Code changes:**
+  - **Shared (`@api-ops/shared`):** Added 4 node types (`switch`, `set_fields`, `wait`, `sticky_note` — 14 total), 15 expression pipe filters + `{{now}}`/`{{$now}}`, `evaluateSwitchNode()`, and `validateWorkflowGraph()` pre-flight validator.
+  - **Backend (`@api-ops/backend`):** Added 3 tables (`workflow_versions`, `users`, `sessions`) and idempotent boot migrations (`workflows` automation columns, `executions.triggered_by`/`trigger_type`, `execution_item_logs.steps_json`); upgraded `executor.ts` with `switch`/`set_fields`/`wait`, Mute (`disabled`), DEV/UAT-only Pin (`pinnedOutput`), Dry-Run Preview (`dry_run`), Checkpoint Resume (`resume_incomplete`), Smart Retry (network/429/5xx + `Retry-After`), Multi-Step Audit Timeline (`steps`), and post-run notifications; added `versionService.ts`, `schedulerService.ts` (5-field cron + notifications), `authService.ts` + `routes/auth.ts` (scrypt + sessions + RBAC), and `/api/hooks/:workflowId` incoming webhook trigger.
+  - **Frontend (`@api-ops/frontend`):** Built `StickyNoteNode`, `VirtualTable`, `DryRunPreviewModal`, `WorkflowHistoryModal`, `WorkflowAutomationModal`, `LoginScreen`, `UsersAndRbacPage`; added Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Copy/Paste/Duplicate (`Ctrl+C`/`Ctrl+V`/`Ctrl+D`), Pre-Flight Validation badges, Mute/Pin UI, persistent last-output hydration, multi-step timeline viewer, `Resume Remaining`, and Vite `manualChunks` + `React.lazy` code-splitting (main chunk reduced to ~300 kB / 74 kB gzip).
+- **Wiki pages updated:** `index.md`, `architecture/node-catalog.md`, `concepts/expressions-and-chaining.md`, `concepts/execution-and-nested-loops.md`, `architecture/database-and-storage.md`, `architecture/api-and-mcp-reference.md`, `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md`, `log.md`.
+
 ## [2026-11-25] fix | Dynamic Execution-Flow Node Renumbering (`#1..#N`)
 - **Problem:** Deleting a middle node left a gap in `#N` badges (e.g. `#1, #2, #4...`) because numbers were persisted statically on load.
 - **Fix:** Updated shared `resolveNodeNumbers(nodes, edges)` in `packages/shared/src/upstreamContext.ts` to compute contiguous topological execution-flow order (`1..N`, walking Loop `item` bodies recursively before `done` branches, visual `(x, y)` tie-breaking) and wired live recomputation in `apps/frontend/src/App.tsx` + `apps/backend/src/engine/executor.ts`. Because Pill expressions store canonical `{{nodeId.path}}`, every Pill badge auto-updates seamlessly without breaking references.

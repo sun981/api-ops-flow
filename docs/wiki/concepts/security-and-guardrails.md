@@ -21,10 +21,15 @@ source_files:
 ไฟล์หลัก: `apps/backend/src/security/crypto.ts`
 
 - **Encryption at Rest (`AES-256-GCM`):**
-  - Header ของทุก Connection (`connection_envs.headers_encrypted`) และ MCP Bearer Token (`app_settings['mcp_token_encrypted']`) ถูกเข้ารหัสด้วย `encryptText()` ในรูปแบบ `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`
+  - Header ของทุก Connection (`connection_envs.headers_encrypted`), MCP Bearer Token (`app_settings['mcp_token_encrypted']`), และ Incoming Webhook Token (`workflows.webhook_token_encrypted`) ถูกเข้ารหัสด้วย `encryptText()` ในรูปแบบ `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`
   - Key derivation: ใช้ `SHA-256(process.env.APP_SECRET_KEY)` หากกำหนดใน env; มิฉะนั้นสร้างไฟล์สุ่ม 32-byte ที่ `<DATA_DIR>/.secret.key` (mode `0600`)
 - **Audit Masking (`maskHeadersForAudit`):**
-  - Header ที่ถูกทำเครื่องหมาย `isSecret: true` **หรือ** ชื่อคีย์ตรงกับ regex `/(key|token|auth|secret|password|cookie|signature)/i` จะถูก mask เป็น `abc****wxyz` (หรือ `******` ถ้าสั้น ≤ 6 ตัวอักษร) ก่อนเขียนลง `execution_item_logs` หรือส่งกลับจาก `/api/schema/fetch-sample`
+  - Header ที่ถูกทำเครื่องหมาย `isSecret: true` **หรือ** ชื่อคีย์ตรงกับ regex `/(key|token|auth|secret|password|cookie|signature)/i` จะถูก mask เป็น `abc****wxyz` (หรือ `******` ถ้าสั้น ≤ 6 ตัวอักษร) ก่อนเขียนลง `execution_item_logs` (รวมถึงทุก step ใน `steps_json`) หรือส่งกลับจาก `/api/schema/fetch-sample`
+- **Opt-In Multi-User Auth & RBAC (`apps/backend/src/services/authService.ts`):**
+  - เก็บรหัสผ่านด้วย `crypto.scryptSync` + 16-byte random salt (`timingSafeEqual`) และเก็บ Session Token แบบ SHA-256 hash ในตาราง `sessions` (7-day TTL, `HttpOnly; SameSite=Lax` cookie หรือ `Authorization: Bearer`)
+  - Default `auth_enabled = 'false'` สำหรับ Local Single-User Docker; เมื่อ Admin เปิดใช้งานจะบังคับ RBAC 3 ระดับ (`admin`, `builder`, `operator`) และบันทึก `triggered_by` บนทุก Execution
+- **PROD-Safe Pinned Data & Dry-Run:**
+  - `data.pinnedOutput` ถูกเพิกเฉยอัตโนมัติเมื่อ `env === 'PROD'` เพื่อป้องกันไม่ให้ข้อมูลทดสอบลัดวงจรในระบบจริง; `mode: 'dry_run'` ไม่ส่ง HTTP ออกภายนอกเลย
 - **Secret-Safe Exports & MCP:**
   - `GET /api/workflows/:id/export` ส่งออกเฉพาะ `connectionRefs[].headerKeys` (ชื่อคีย์เท่านั้น ไม่มีค่า Secret) และรองรับ `?stripRows=true` เพื่อล้างข้อมูลแถว Excel (PII)
   - MCP `list_connections` ส่งคืนเฉพาะชื่อ `headerKeys` เช่นเดียวกัน

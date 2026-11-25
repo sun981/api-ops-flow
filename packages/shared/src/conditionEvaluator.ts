@@ -1,14 +1,12 @@
 import { resolveTemplatePreservingType } from './expression.js';
-import type { ConditionRule, IfConditionConfig } from './types.js';
+import type { ConditionOperator, ConditionRule, IfConditionConfig, SwitchConfig } from './types.js';
 
-function evaluateSingleRule(rule: ConditionRule, context: Record<string, unknown>): boolean {
-  const leftVal = resolveTemplatePreservingType(rule.left, context);
-  const rightRaw = rule.right ?? '';
-  const rightVal = rightRaw.includes('{{')
-    ? resolveTemplatePreservingType(rightRaw, context)
-    : rightRaw;
-
-  switch (rule.operator) {
+export function compareConditionValues(
+  leftVal: unknown,
+  operator: ConditionOperator,
+  rightVal: unknown
+): boolean {
+  switch (operator) {
     case 'is_empty':
       return (
         leftVal === undefined ||
@@ -57,6 +55,15 @@ function evaluateSingleRule(rule: ConditionRule, context: Record<string, unknown
   }
 }
 
+function evaluateSingleRule(rule: ConditionRule, context: Record<string, unknown>): boolean {
+  const leftVal = resolveTemplatePreservingType(rule.left, context);
+  const rightRaw = rule.right ?? '';
+  const rightVal = rightRaw.includes('{{')
+    ? resolveTemplatePreservingType(rightRaw, context)
+    : rightRaw;
+  return compareConditionValues(leftVal, rule.operator, rightVal);
+}
+
 export function evaluateIfCondition(
   config: IfConditionConfig,
   context: Record<string, unknown>
@@ -66,4 +73,28 @@ export function evaluateIfCondition(
     return config.conditions.some((rule) => evaluateSingleRule(rule, context));
   }
   return config.conditions.every((rule) => evaluateSingleRule(rule, context));
+}
+
+export function evaluateSwitchNode(
+  config: SwitchConfig,
+  context: Record<string, unknown>
+): { matchedHandle: string; matchedLabel: string; evaluatedValue: unknown } {
+  const evaluatedValue = resolveTemplatePreservingType(config.valueExpression, context);
+  for (const c of config.cases ?? []) {
+    const rightVal = c.value.includes('{{')
+      ? resolveTemplatePreservingType(c.value, context)
+      : c.value;
+    if (compareConditionValues(evaluatedValue, c.operator, rightVal)) {
+      return {
+        matchedHandle: c.id,
+        matchedLabel: c.label || c.id,
+        evaluatedValue,
+      };
+    }
+  }
+  return {
+    matchedHandle: 'default',
+    matchedLabel: 'Default',
+    evaluatedValue,
+  };
 }

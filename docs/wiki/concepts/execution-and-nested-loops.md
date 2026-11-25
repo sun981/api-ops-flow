@@ -23,6 +23,8 @@ Execution Engine อยู่ที่ `apps/backend/src/engine/executor.ts` ท
 | `run_to_node` | ปุ่ม **Run here** บนการ์ดโหนดหรือ Inspector / MCP `run_workflow_dev` | คำนวณ `getUpstreamAncestors(graph, targetNodeId)` แล้วรันเฉพาะโหนดต้นน้ำจนถึง `targetNodeId` — **ถ้า `targetNodeId` อยู่ใน Loop จะรันเฉพาะ Row 1 และหยุดที่ `targetNodeId` โดยไม่ยิงโหนดถัดไป** |
 | `test_first_row` | ปุ่ม **Test Row 1** | รันทั้งกราฟแต่ตัด Loop ชั้นนอกสุดเหลือ `entries.slice(0, 1)` เพื่อยืนยัน `200/201` ก่อนยิงชุดใหญ่ |
 | `retry_failed` | ปุ่ม **Retry Failed** ใน Execution Drawer / Audit Logs / MCP | ดึงเฉพาะรายการที่ `status = 'failed'` จาก `parentExecutionId` (รวมถึง Payload ที่ถูกแก้ผ่าน `PATCH /api/executions/:id/items/:itemId`) มารันซ้ำ |
+| `dry_run` | ปุ่ม **Dry-Run** บน Toolbar / MCP | รันทุกโหนดและ resolve URL/Headers/Body ทั้งหมด **โดยไม่ยิง HTTP จริง** (`httpStatus = 0`, ผ่านได้บน `PROD` โดยไม่ต้อง `confirmProd`) เพื่อตรวจความถูกต้องก่อนยิงจริง |
+| `resume_incomplete` | ปุ่ม **Resume Remaining** ใน Execution Drawer / Audit Logs | ตรวจสอบ `itemIndex` ที่ `status = 'success'` แล้วใน `parentExecutionId` แล้วข้ามแถวที่สำเร็จไปแล้ว (`skippedCount += N`) รันเฉพาะแถวที่เหลือ |
 
 ---
 
@@ -58,10 +60,12 @@ flowchart TD
 ```
 
 ### Key Runtime Behaviors
-- **Transitive Branch Pruning (`if_condition`):** เมื่อ `If` ประเมินเป็น `true` หรือ `false` จะปิด edge ขาตรงข้าม (`disabledTopEdgeIds` / `iterDisabledEdges`) และข้ามทุกโหนดปลายน้ำที่ทุก incoming edge ถูกปิด/ข้ามไปแล้ว
-- **Per-Node Output Persistence inside Loops:** `nestedNodeStats` เก็บ `{ count, failed, lastOutput }` แยกอิสระต่อทุก `bNode.id` เมื่อจบลูประดับ `depth === 0` จะบันทึกและส่ง `node:completed` ด้วย `lastOutput` จริงของแต่ละโหนด (ไม่ใช่ทับด้วย HTTP ตัวสุดท้าย)
-- **Cancellation (`AbortController`):** `POST /api/executions/:id/stop` สั่ง abort ทั้ง HTTP `fetch`, `sleep(delayMs)`, และ child process ของ `Code`/`Custom Node` ทันที
-- **Circuit Breaker:** หาก `stopOnConsecutiveErrors > 0` และ fail ติดต่อกันครบตามกำหนด ลูปจะหยุดและตั้ง `summary.status = 'stopped'`
+- **Transitive Branch Pruning (`if_condition` / `switch`):** เมื่อ `If` หรือ `Switch` เลือกขาที่ตรงเงื่อนไข จะปิด edge ขาอื่นๆ ทั้งหมดและข้ามทุกโหนดปลายน้ำที่ทุก incoming edge ถูกปิด/ข้ามไปแล้ว พร้อม pass-through `{{input}}`
+- **Mute (`data.disabled`) & Pin Sample Data (`data.pinnedOutput`):** โหนดที่ถูก Mute จะข้ามการทำงานและส่ง `input` ผ่านไปโหนดถัดไปโดยไม่ตัดเส้น; โหนดที่มี `pinnedOutput` จะใช้ข้อมูลที่ Pin ไว้แทนการยิงจริงบน `DEV`/`UAT` (และถูกเพิกเฉยอัตโนมัติบน `PROD` เพื่อความปลอดภัย)
+- **Smart HTTP Retry (`executeHttpRequestNode`):** Retry เฉพาะความผิดพลาดชั่วคราว (`status === null`, `429`, หรือ `5xx`) พร้อม exponential backoff + jitter และเคารพ header `Retry-After` (ไม่ retry `400`/`401`/`403`/`404`/`422`)
+- **Multi-Step Audit Timeline (`steps_json`):** ภายใน Loop ที่ยิงหลาย HTTP ต่อเนื่อง (`A → B → C`) เอนจินจะบันทึกทุก HTTP step ลงใน `itemLog.steps[]` (พร้อม `maskedHeaders`, `requestBody`, `responseBody`, `durationMs` แยกแต่ละ step) เพื่อดูเป็น Step Timeline ใน `ExecutionDrawer` และ `AuditLogsPage`
+- **Per-Node Output Persistence inside Loops:** `nestedNodeStats` เก็บ `{ count, failed, lastOutput }` แยกอิสระต่อทุก `bNode.id` เมื่อจบลูประดับ `depth === 0` จะบันทึกและส่ง `node:completed` ด้วย `lastOutput` จริงของแต่ละโหนด
+- **Cancellation (`AbortController`), Circuit Breaker & Notifications:** `POST /api/executions/:id/stop` สั่ง abort ทันที; `stopOnConsecutiveErrors` หยุดลูปเมื่อ fail ต่อเนื่องครบกำหนด; เมื่อจบการรัน `sendExecutionNotification()` ส่งแจ้งเตือนไปยัง Slack/MS Teams/LINE/Generic Webhook ตาม `notify_on` (`errors_only` / `always`)
 
 ---
 

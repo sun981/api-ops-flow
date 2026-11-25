@@ -5,6 +5,8 @@ import { drizzle } from 'drizzle-orm/sqlite-proxy';
 import { eq } from 'drizzle-orm';
 import * as schema from './schema.js';
 import { encryptText } from '../security/crypto.js';
+import { ensureDefaultAdmin } from '../services/authService.js';
+import { createWorkflowVersion } from '../services/versionService.js';
 import {
   buildDemoWorkflowGraph,
   DEMO_CONNECTION_ID,
@@ -26,6 +28,14 @@ function sanitizeParams(params: unknown[]): SQLInputValue[] {
     if (p instanceof Uint8Array) return p;
     return JSON.stringify(p);
   });
+}
+
+function ensureColumn(sqlite: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has(column)) {
+    sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
 }
 
 export function createDatabase(dataDirInput?: string): DbContext {
@@ -92,8 +102,25 @@ function initTables(sqlite: DatabaseSync): void {
       review_status TEXT NOT NULL DEFAULT 'approved',
       review_note TEXT NOT NULL DEFAULT '',
       created_by TEXT,
+      schedule_enabled INTEGER NOT NULL DEFAULT 0,
+      schedule_cron TEXT NOT NULL DEFAULT '',
+      webhook_enabled INTEGER NOT NULL DEFAULT 0,
+      webhook_token_encrypted TEXT,
+      notify_webhook_url TEXT NOT NULL DEFAULT '',
+      notify_on TEXT NOT NULL DEFAULT 'never',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_versions (
+      id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+      version_number INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      graph_json TEXT NOT NULL,
+      change_summary TEXT NOT NULL DEFAULT '',
+      created_by TEXT,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS custom_nodes (
@@ -140,6 +167,8 @@ function initTables(sqlite: DatabaseSync): void {
       mode TEXT NOT NULL,
       target_node_id TEXT,
       parent_execution_id TEXT,
+      triggered_by TEXT,
+      trigger_type TEXT NOT NULL DEFAULT 'manual',
       status TEXT NOT NULL,
       total_items INTEGER NOT NULL DEFAULT 0,
       success_count INTEGER NOT NULL DEFAULT 0,
@@ -182,6 +211,26 @@ function initTables(sqlite: DatabaseSync): void {
       response_body_json TEXT,
       error_message TEXT,
       duration_ms INTEGER NOT NULL DEFAULT 0,
+      steps_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'operator',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
 
@@ -189,20 +238,29 @@ function initTables(sqlite: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_started ON executions(started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_custom_nodes_status ON custom_nodes(review_status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf ON workflow_versions(workflow_id, version_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
   `);
 
   // Safe idempotent migrations for existing SQLite databases
-  const wfCols = sqlite.prepare('PRAGMA table_info(workflows)').all() as Array<{ name: string }>;
-  const colNames = new Set(wfCols.map((c) => c.name));
-  if (!colNames.has('review_status')) {
-    sqlite.exec("ALTER TABLE workflows ADD COLUMN review_status TEXT NOT NULL DEFAULT 'approved';");
-  }
-  if (!colNames.has('review_note')) {
-    sqlite.exec("ALTER TABLE workflows ADD COLUMN review_note TEXT NOT NULL DEFAULT '';");
-  }
+  ensureColumn(sqlite, 'workflows', 'review_status', "TEXT NOT NULL DEFAULT 'approved'");
+  ensureColumn(sqlite, 'workflows', 'review_note', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(sqlite, 'workflows', 'schedule_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(sqlite, 'workflows', 'schedule_cron', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(sqlite, 'workflows', 'webhook_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(sqlite, 'workflows', 'webhook_token_encrypted', 'TEXT');
+  ensureColumn(sqlite, 'workflows', 'notify_webhook_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(sqlite, 'workflows', 'notify_on', "TEXT NOT NULL DEFAULT 'never'");
+
+  ensureColumn(sqlite, 'executions', 'triggered_by', 'TEXT');
+  ensureColumn(sqlite, 'executions', 'trigger_type', "TEXT NOT NULL DEFAULT 'manual'");
+
+  ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
 }
 
 export async function seedStarterData(ctx: DbContext): Promise<void> {
+  await ensureDefaultAdmin(ctx);
+
   const existingConn = await ctx.db
     .select()
     .from(schema.connections)
@@ -263,6 +321,14 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
       createdBy: 'system',
       createdAt: now,
       updatedAt: now,
+    });
+
+    await createWorkflowVersion(ctx, {
+      workflowId: DEMO_WORKFLOW_ID,
+      name: 'Add Users from Excel (Demo)',
+      graph,
+      changeSummary: 'Initial starter workflow',
+      createdBy: 'system',
     });
 
     const mapperNode = graph.nodes.find((n) => n.id === 'mapper_1');

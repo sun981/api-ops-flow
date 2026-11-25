@@ -57,5 +57,15 @@ updated: 2026-11-25
 ## ADR-006: Live Flow-Ordered `#1..#N` Step Numbers + Visual Pill Tokens over Canonical `{{nodeId.path}}`
 - **Status:** Accepted (2026-11-25 — updated to dynamic flow-ordered renumbering)
 - **Context:** ผู้ใช้งานสาย Ops/Low-code รู้สึกว่าการพิมพ์หรืออ่าน `{{http_9a2f.body.data.id}}` ยากและมองไม่ชัดว่ามาจากกล่องไหนบน Canvas และคาดหวังให้เลข `#1..#N` เรียงตามลำดับการไหลจริงไม่ข้ามเลขเมื่อลบหรือแทรกโหนด.
-- **Decision:** คำนวณเลขลำดับ `#1..#N` สดผ่าน shared `resolveNodeNumbers(nodes, edges)` (topological flow + ไล่ใน Loop `item` body แบบ recursive ก่อนขา `done`, เรียง tie ซ้าย→ขวา บน→ล่าง), แสดงตัวแปรในช่องกรอกเป็น **Inline Colored Pill** (`[ #3 POST User › id × ]`) พร้อมชี้เมาส์ไฮไลต์โหนดบน Canvas และลากวางจาก 2-Pane Picker / 3-Pane Expand Modal โดยข้างใต้ยังคงเก็บ canonical `{{nodeId.path}}` (ทำให้เลขบนทุก Pill อัปเดตตามอัตโนมัติไม่มีวันพังเมื่อลบ/แทรกโหนด และยังคงรองรับ shorthand `{{#N.path}}` ที่คำนวณเลขตรงกันใน runtime ด้วย).
+- **Decision:** คำนวณเลขลำดับ `#1..#N` สดผ่าน shared `resolveNodeNumbers(nodes, edges)` (topological flow + ไล่ใน Loop `item` body แบบ recursive ก่อนขา `done`, ข้าม `sticky_note`, เรียง tie ซ้าย→ขวา บน→ล่าง), แสดงตัวแปรในช่องกรอกเป็น **Inline Colored Pill** (`[ #3 POST User › id × ]`) พร้อมชี้เมาส์ไฮไลต์โหนดบน Canvas และลากวางจาก 2-Pane Picker / 3-Pane Expand Modal โดยข้างใต้ยังคงเก็บ canonical `{{nodeId.path}}`.
 - **Consequences:** เลขเรียง `1..N` ตามลำดับจริงเสมอไม่มีเลขแหว่ง, Pill ทุกอันอัปเดตเลขให้ตรงทันที, ไม่พังเมื่อเปลี่ยนชื่อ Label หรือจัดเรียงกราฟใหม่, และเข้ากันได้ 100% กับ workflow เดิมและ MCP tools.
+
+---
+
+## ADR-007: Opt-In Multi-User RBAC & PROD-Safe Pinned Data / Dry-Run
+- **Status:** Accepted (2026-11-25)
+- **Context:** ทีมองค์กรต้องการแยกสิทธิ์ `admin` / `builder` / `operator` และบันทึกผู้สั่งรัน (`triggeredBy`), แต่การบังคับ login ทันทีจะทำให้ผู้ใช้ Docker แบบ single-user หรือ test suite เดิมใช้งานลำบาก อีกทั้งฟีเจอร์ Pin Sample Data ต้องไม่มีทางเผลอลัดวงจรบน Production.
+- **Decision:**
+  1. เก็บ `auth_enabled` ใน `app_settings` โดย default เป็น `'false'` (seed บัญชี `admin` อัตโนมัติด้วย scrypt+salt hash) เมื่อ Admin กดเปิดจึงบังคับ cookie/Bearer session + RBAC middleware บน `/api/*` (ยกเว้น `/api/health`, `/api/auth/*`, `/api/hooks/*`, `/mcp`)
+  2. บังคับใน `executor.ts` ให้ `data.pinnedOutput` ทำงานเฉพาะ `env !== 'PROD'` เท่านั้น และให้ `mode: 'dry_run'` ไม่ยิง HTTP ออกภายนอกเลย (คืน `httpStatus: 0` + masked headers + resolved payload)
+- **Consequences:** ใช้งาน local Docker ได้ทันทีโดยไม่ติดหน้า login, เปิด RBAC ได้ในคลิกเดียวสำหรับทีม, และ Production ปลอดภัยจากทั้ง accidental pinned data และการยิงจริงก่อนตรวจ Dry-Run.

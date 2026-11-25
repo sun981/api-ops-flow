@@ -4,27 +4,36 @@ import {
   Download,
   Edit3,
   Eye,
+  FastForward,
   History,
+  Layers,
   RefreshCw,
   RotateCcw,
+  User,
   X,
   XCircle,
 } from 'lucide-react';
 import type { ExecutionDetail, ExecutionItemLog, ExecutionSummary } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from '../components/SyntaxEditor';
+import { VirtualTable } from '../components/VirtualTable';
 
 interface AuditLogsPageProps {
   onRetryFailedFromAudit: (execution: ExecutionDetail) => void;
+  onResumeIncompleteFromAudit?: (execution: ExecutionDetail) => void;
 }
 
-export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
+export function AuditLogsPage({
+  onRetryFailedFromAudit,
+  onResumeIncompleteFromAudit,
+}: AuditLogsPageProps) {
   const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ExecutionDetail | null>(null);
   const [envFilter, setEnvFilter] = useState('');
   const [loading, setLoading] = useState(false);
   const [inspectItem, setInspectItem] = useState<ExecutionItemLog | null>(null);
+  const [inspectStepIdx, setInspectStepIdx] = useState(0);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
 
@@ -61,6 +70,91 @@ export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
     setDetail(refreshed);
     setEditingItem(null);
   };
+
+  const activeStep =
+    inspectItem?.steps && inspectItem.steps.length > 0
+      ? inspectItem.steps[Math.min(inspectStepIdx, inspectItem.steps.length - 1)]
+      : null;
+
+  const tableHeader = (
+    <thead className="sticky top-0 z-10 bg-slate-950 text-[10px] uppercase text-slate-400">
+      <tr>
+        <th className="px-3 py-2">#</th>
+        <th className="px-3 py-2">Status</th>
+        <th className="px-3 py-2">HTTP</th>
+        <th className="px-3 py-2">Endpoint</th>
+        <th className="px-3 py-2">Mapped Payload</th>
+        <th className="px-3 py-2">Response / Error</th>
+        <th className="sticky right-0 bg-slate-950 px-3 py-2 text-right">Actions</th>
+      </tr>
+    </thead>
+  );
+
+  const renderItemRow = (item: ExecutionItemLog) => (
+    <tr key={item.id} className="border-b border-slate-800 hover:bg-slate-800/50">
+      <td className="px-3 py-2 font-mono text-slate-400">{item.itemIndex + 1}</td>
+      <td className="px-3 py-2">
+        {item.status === 'success' ? (
+          <span className="inline-flex items-center gap-1 text-emerald-400">
+            <CheckCircle2 className="h-3.5 w-3.5" /> OK
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 text-rose-400">
+            <XCircle className="h-3.5 w-3.5" /> Failed
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-2 font-mono whitespace-nowrap">
+        {item.httpStatus === 0 ? 'DRY' : (item.httpStatus ?? 'ERR')} ({item.durationMs}ms)
+        {item.steps && item.steps.length > 1 && (
+          <span className="ml-1 inline-flex items-center gap-0.5 rounded bg-indigo-500/20 px-1 py-0.2 text-[9px] font-semibold text-indigo-300">
+            <Layers className="h-2.5 w-2.5" /> {item.steps.length}
+          </span>
+        )}
+      </td>
+      <td className="max-w-[220px] truncate px-3 py-2 font-mono text-[11px] text-slate-300">
+        {item.httpMethod} {item.requestUrl}
+      </td>
+      <td className="max-w-[240px] truncate px-3 py-2 font-mono text-[11px] text-slate-400">
+        {JSON.stringify(item.mappedPayload)}
+      </td>
+      <td className="max-w-[240px] truncate px-3 py-2 text-[11px]">
+        {item.errorMessage ? (
+          <span className="text-rose-300">{item.errorMessage}</span>
+        ) : (
+          <span className="font-mono text-emerald-300">
+            {JSON.stringify(item.responseBody)}
+          </span>
+        )}
+      </td>
+      <td className="sticky right-0 bg-slate-900/95 px-3 py-2 text-right shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.6)]">
+        <div className="inline-flex gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setInspectItem(item);
+              setInspectStepIdx(0);
+            }}
+            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+          >
+            <Eye className="inline h-3 w-3" /> Inspect
+          </button>
+          {item.status === 'failed' && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingItem(item);
+                setEditJson(JSON.stringify(item.mappedPayload ?? {}, null, 2));
+              }}
+              className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-200 hover:bg-amber-500/25"
+            >
+              <Edit3 className="inline h-3 w-3" /> Fix
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -130,8 +224,16 @@ export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
                     {ex.mode} · <span className="text-emerald-400">{ex.successCount} OK</span> /{' '}
                     <span className="text-rose-400">{ex.failedCount} Fail</span>
                   </span>
-                  <span>{new Date(ex.startedAt).toLocaleString()}</span>
+                  <span className="text-[10px]">{new Date(ex.startedAt).toLocaleString()}</span>
                 </div>
+                {(ex.triggeredBy || ex.triggerType) && (
+                  <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                    <User className="h-2.5 w-2.5" />
+                    <span>{ex.triggeredBy || 'human'}</span>
+                    <span>·</span>
+                    <span className="uppercase">{ex.triggerType || 'manual'}</span>
+                  </div>
+                )}
               </button>
             ))
           )}
@@ -148,7 +250,7 @@ export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-5 py-3">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-bold text-white">{detail.workflowName}</h2>
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
                     {detail.id}
@@ -164,14 +266,32 @@ export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
                   >
                     {detail.env}
                   </span>
+                  {detail.triggeredBy && (
+                    <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                      <User className="h-2.5 w-2.5 text-indigo-400" />
+                      {detail.triggeredBy} ({detail.triggerType || 'manual'})
+                    </span>
+                  )}
                 </div>
                 <p className="mt-0.5 text-xs text-slate-400">
                   Started: {new Date(detail.startedAt).toLocaleString()} · Mode: {detail.mode} · Total:{' '}
-                  {detail.totalItems} ({detail.successCount} success, {detail.failedCount} failed)
+                  {detail.totalItems} ({detail.successCount} success, {detail.failedCount} failed
+                  {detail.skippedCount > 0 ? `, ${detail.skippedCount} skipped` : ''})
                 </p>
               </div>
 
               <div className="flex items-center gap-2">
+                {onResumeIncompleteFromAudit &&
+                  (detail.status === 'stopped' || detail.status === 'failed') && (
+                    <button
+                      type="button"
+                      onClick={() => onResumeIncompleteFromAudit(detail)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                    >
+                      <FastForward className="h-3.5 w-3.5" />
+                      Resume Remaining
+                    </button>
+                  )}
                 {detail.failedCount > 0 && (
                   <button
                     type="button"
@@ -199,111 +319,104 @@ export function AuditLogsPage({ onRetryFailedFromAudit }: AuditLogsPageProps) {
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto p-4">
-              <table className="w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900 text-left text-xs">
-                <thead className="bg-slate-950 text-[10px] uppercase text-slate-400">
-                  <tr>
-                    <th className="px-3 py-2">#</th>
-                    <th className="px-3 py-2">Status</th>
-                    <th className="px-3 py-2">HTTP</th>
-                    <th className="px-3 py-2">Endpoint</th>
-                    <th className="px-3 py-2">Mapped Payload</th>
-                    <th className="px-3 py-2">Response / Error</th>
-                    <th className="sticky right-0 bg-slate-950 px-3 py-2 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800">
-                  {detail.itemLogs.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-800/50">
-                      <td className="px-3 py-2 font-mono text-slate-400">{item.itemIndex + 1}</td>
-                      <td className="px-3 py-2">
-                        {item.status === 'success' ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-400">
-                            <CheckCircle2 className="h-3.5 w-3.5" /> OK
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-rose-400">
-                            <XCircle className="h-3.5 w-3.5" /> Failed
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 font-mono">
-                        {item.httpStatus ?? 'ERR'} ({item.durationMs}ms)
-                      </td>
-                      <td className="max-w-[220px] truncate px-3 py-2 font-mono text-[11px] text-slate-300">
-                        {item.httpMethod} {item.requestUrl}
-                      </td>
-                      <td className="max-w-[240px] truncate px-3 py-2 font-mono text-[11px] text-slate-400">
-                        {JSON.stringify(item.mappedPayload)}
-                      </td>
-                      <td className="max-w-[240px] truncate px-3 py-2 text-[11px]">
-                        {item.errorMessage ? (
-                          <span className="text-rose-300">{item.errorMessage}</span>
-                        ) : (
-                          <span className="font-mono text-emerald-300">
-                            {JSON.stringify(item.responseBody)}
-                          </span>
-                        )}
-                      </td>
-                      <td className="sticky right-0 bg-slate-900/95 px-3 py-2 text-right shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.6)]">
-                        <div className="inline-flex gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setInspectItem(item)}
-                            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                          >
-                            <Eye className="inline h-3 w-3" /> Inspect
-                          </button>
-                          {item.status === 'failed' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingItem(item);
-                                setEditJson(JSON.stringify(item.mappedPayload ?? {}, null, 2));
-                              }}
-                              className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-200 hover:bg-amber-500/25"
-                            >
-                              <Edit3 className="inline h-3 w-3" /> Fix
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="min-h-0 flex-1 overflow-auto p-4">
+              {detail.itemLogs.length > 100 ? (
+                <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                  <VirtualTable
+                    items={detail.itemLogs}
+                    rowHeight={38}
+                    maxHeight={600}
+                    colSpan={7}
+                    header={tableHeader}
+                    renderRow={(it) => renderItemRow(it)}
+                    tableClassName="w-full text-left text-xs"
+                  />
+                </div>
+              ) : (
+                <table className="w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900 text-left text-xs">
+                  {tableHeader}
+                  <tbody>{detail.itemLogs.map((item) => renderItemRow(item))}</tbody>
+                </table>
+              )}
             </div>
           </>
         )}
       </div>
 
-      {/* Inspect Modal */}
+      {/* Inspect Modal with Multi-Step Timeline */}
       {inspectItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900">
+          <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 text-xs font-semibold">
               <span>
-                Row #{inspectItem.itemIndex + 1} · {inspectItem.httpMethod} {inspectItem.requestUrl}
+                Row #{inspectItem.itemIndex + 1} ·{' '}
+                {activeStep
+                  ? `${activeStep.nodeLabel} (${activeStep.httpMethod} ${activeStep.requestUrl})`
+                  : `${inspectItem.httpMethod} ${inspectItem.requestUrl}`}
               </span>
               <button type="button" onClick={() => setInspectItem(null)}>
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
+
+            {inspectItem.steps && inspectItem.steps.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 bg-slate-950/80 px-4 py-2">
+                <span className="shrink-0 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Step Timeline ({inspectItem.steps.length}):
+                </span>
+                {inspectItem.steps.map((st, idx) => (
+                  <button
+                    key={`${st.nodeId}_${idx}`}
+                    type="button"
+                    onClick={() => setInspectStepIdx(idx)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      inspectStepIdx === idx
+                        ? 'border-indigo-500 bg-indigo-500/20 text-white'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${st.ok ? 'bg-emerald-400' : 'bg-rose-400'}`}
+                    />
+                    <span className="font-mono text-[10px]">#{idx + 1}</span>
+                    <span>{st.nodeLabel}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {st.httpMethod} {st.httpStatus ?? 'ERR'} ({st.durationMs}ms)
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3 overflow-auto p-4 text-xs">
               <div>
                 <div className="mb-1 font-semibold text-amber-300">Masked Headers (Secrets Hidden)</div>
                 <pre className="mb-3 max-h-32 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
-                  {JSON.stringify(inspectItem.maskedHeaders ?? {}, null, 2)}
+                  {JSON.stringify(
+                    (activeStep ? activeStep.maskedHeaders : inspectItem.maskedHeaders) ?? {},
+                    null,
+                    2
+                  )}
                 </pre>
                 <div className="mb-1 font-semibold text-sky-300">Request Body</div>
                 <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
-                  {JSON.stringify(inspectItem.requestBody ?? {}, null, 2)}
+                  {JSON.stringify(
+                    (activeStep ? activeStep.requestBody : inspectItem.requestBody) ?? {},
+                    null,
+                    2
+                  )}
                 </pre>
               </div>
               <div>
                 <div className="mb-1 font-semibold text-emerald-300">Response Body</div>
                 <pre className="max-h-96 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
-                  {JSON.stringify(inspectItem.responseBody ?? inspectItem.errorMessage, null, 2)}
+                  {JSON.stringify(
+                    activeStep
+                      ? (activeStep.responseBody ?? activeStep.errorMessage)
+                      : (inspectItem.responseBody ?? inspectItem.errorMessage),
+                    null,
+                    2
+                  )}
                 </pre>
               </div>
             </div>

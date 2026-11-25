@@ -6,6 +6,7 @@ import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { createDatabase, seedStarterData, type DbContext } from './db/index.js';
+import { registerAuthRoutes } from './routes/auth.js';
 import { registerConnectionRoutes } from './routes/connections.js';
 import { registerWorkflowRoutes } from './routes/workflows.js';
 import { registerPresetRoutes } from './routes/presets.js';
@@ -14,8 +15,19 @@ import { registerExecutionRoutes } from './routes/executions.js';
 import { registerCodeRoutes } from './routes/code.js';
 import { registerCustomNodeRoutes } from './routes/customNodes.js';
 import { registerMcpRoutes } from './routes/mcp.js';
+import {
+  checkRbacPermission,
+  isAuthEnabled,
+  resolveSessionUser,
+} from './services/authService.js';
+import { startSchedulerLoop } from './services/schedulerService.js';
+import { startWorkflowExecution } from './engine/executor.js';
 
-export async function buildApp(options?: { dataDir?: string; serveStatic?: boolean }) {
+export async function buildApp(options?: {
+  dataDir?: string;
+  serveStatic?: boolean;
+  enableScheduler?: boolean;
+}) {
   const app = Fastify({ logger: false, bodyLimit: 25 * 1024 * 1024 });
 
   await app.register(cors, { origin: true, credentials: true });
@@ -24,12 +36,44 @@ export async function buildApp(options?: { dataDir?: string; serveStatic?: boole
   const dbCtx: DbContext = createDatabase(options?.dataDir);
   await seedStarterData(dbCtx);
 
+  // Attach currentUser and enforce RBAC on /api/* when auth_enabled === true
+  app.addHook('onRequest', async (req, reply) => {
+    const cleanPath = req.url.split('?')[0];
+    if (!cleanPath.startsWith('/api/')) return;
+
+    req.currentUser = await resolveSessionUser(dbCtx, req);
+
+    // Public API endpoints that never require session auth
+    if (
+      cleanPath === '/api/health' ||
+      cleanPath === '/api/auth/status' ||
+      cleanPath === '/api/auth/login' ||
+      cleanPath === '/api/auth/logout' ||
+      cleanPath.startsWith('/api/hooks/')
+    ) {
+      return;
+    }
+
+    const authEnabled = await isAuthEnabled(dbCtx);
+    if (!authEnabled) return;
+
+    if (!req.currentUser) {
+      return reply.code(401).send({ error: 'Authentication required' });
+    }
+
+    const deniedReason = checkRbacPermission(req.currentUser.role, req.method, cleanPath);
+    if (deniedReason) {
+      return reply.code(403).send({ error: deniedReason });
+    }
+  });
+
   app.get('/api/health', async () => ({
     ok: true,
     service: 'api-ops-flow-backend',
     timestamp: new Date().toISOString(),
   }));
 
+  registerAuthRoutes(app, dbCtx);
   registerConnectionRoutes(app, dbCtx);
   registerWorkflowRoutes(app, dbCtx);
   registerPresetRoutes(app, dbCtx);
@@ -38,6 +82,20 @@ export async function buildApp(options?: { dataDir?: string; serveStatic?: boole
   registerCodeRoutes(app);
   registerCustomNodeRoutes(app, dbCtx);
   registerMcpRoutes(app, dbCtx);
+
+  const scheduler = startSchedulerLoop(
+    dbCtx,
+    async (params) =>
+      startWorkflowExecution(dbCtx, {
+        workflowId: params.workflowId,
+        env: params.env,
+        mode: 'full',
+        confirmProd: params.env === 'PROD',
+        triggeredBy: params.triggeredBy,
+        triggerType: params.triggerType,
+      }),
+    { autoStart: options?.enableScheduler !== false }
+  );
 
   // In production / Docker, serve the built React SPA from ../frontend/dist
   if (options?.serveStatic !== false) {
@@ -64,10 +122,11 @@ export async function buildApp(options?: { dataDir?: string; serveStatic?: boole
   }
 
   app.addHook('onClose', async () => {
+    scheduler.stop();
     dbCtx.sqlite.close();
   });
 
-  return { app, dbCtx };
+  return { app, dbCtx, scheduler };
 }
 
 const isDirectRun =

@@ -1,22 +1,29 @@
 import React from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
   Code2,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   GitBranch,
+  GitFork,
   Globe,
   Loader2,
   Merge,
+  Pin,
   Play,
   Puzzle,
   Repeat,
+  SlidersHorizontal,
+  StickyNote,
   Table2,
+  Timer,
   XCircle,
 } from 'lucide-react';
-import type { NodeType } from '@api-ops/shared';
+import type { GraphValidationIssue, NodeType, SwitchConfig } from '@api-ops/shared';
 import { getLoopTheme } from './LoopBoundaryLayer';
 
 export interface NodeRuntimeBadge {
@@ -32,8 +39,11 @@ export interface CanvasNodeData extends Record<string, unknown> {
   label: string;
   nodeNumber?: number;
   nodeType: NodeType;
+  disabled?: boolean;
+  pinnedOutput?: unknown;
   config: Record<string, unknown>;
   runtime?: NodeRuntimeBadge;
+  validationIssues?: GraphValidationIssue[];
   loopBadge?: 'start' | 'end' | 'start_end';
   loopColorIndex?: number;
   isHighlighted?: boolean;
@@ -41,6 +51,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onRunToNode?: (nodeId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
   onOpenCodeEditor?: (nodeId: string) => void;
+  onInlineUpdateConfig?: (nodeId: string, config: Record<string, unknown>) => void;
+  onDeleteSelf?: (nodeId: string) => void;
 }
 
 export const NODE_META: Record<
@@ -78,6 +90,14 @@ export const NODE_META: Record<
     border: 'border-violet-500/40',
     icon: ArrowRightLeft,
   },
+  set_fields: {
+    title: 'Set / Edit Fields',
+    category: 'Transform',
+    accent: 'text-indigo-400',
+    badgeBg: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+    border: 'border-indigo-500/40',
+    icon: SlidersHorizontal,
+  },
   code: {
     title: 'Code (JS / Python)',
     category: 'Transform',
@@ -110,6 +130,22 @@ export const NODE_META: Record<
     border: 'border-orange-500/40',
     icon: GitBranch,
   },
+  switch: {
+    title: 'Switch Router',
+    category: 'Control',
+    accent: 'text-amber-300',
+    badgeBg: 'bg-amber-500/15 text-amber-200 border-amber-500/35',
+    border: 'border-amber-500/40',
+    icon: GitFork,
+  },
+  wait: {
+    title: 'Wait / Delay',
+    category: 'Control',
+    accent: 'text-slate-300',
+    badgeBg: 'bg-slate-600/20 text-slate-200 border-slate-500/35',
+    border: 'border-slate-500/40',
+    icon: Timer,
+  },
   merge: {
     title: 'Merge / Collect',
     category: 'Control',
@@ -133,6 +169,14 @@ export const NODE_META: Record<
     badgeBg: 'bg-pink-500/15 text-pink-300 border-pink-500/30',
     border: 'border-pink-500/40',
     icon: Table2,
+  },
+  sticky_note: {
+    title: 'Sticky Note',
+    category: 'Output',
+    accent: 'text-amber-300',
+    badgeBg: 'bg-amber-500/15 text-amber-200 border-amber-500/35',
+    border: 'border-amber-400/50',
+    icon: StickyNote,
   },
 };
 
@@ -160,6 +204,11 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
         : 0;
       return `${mapped}/${targets} fields mapped`;
     }
+    case 'set_fields': {
+      const fields = Array.isArray(config.fields) ? config.fields.length : 0;
+      const keep = config.keepExisting !== false ? 'Merge' : 'Replace';
+      return `${fields} field(s) · ${keep}`;
+    }
     case 'code': {
       const lang = config.language === 'python' ? 'Python 3' : 'JavaScript';
       const mode = config.mode === 'per_item' ? 'Per Item' : 'All Items';
@@ -184,6 +233,15 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
       const conds = Array.isArray(config.conditions) ? config.conditions.length : 0;
       return `${conds} rule(s) (${String(config.combinator ?? 'AND')})`;
     }
+    case 'switch': {
+      const cases = Array.isArray(config.cases) ? config.cases.length : 0;
+      const expr = String(config.valueExpression ?? '{{input}}');
+      return `${cases} case(s) on ${expr}`;
+    }
+    case 'wait': {
+      const delay = Number(config.delayMs ?? 1000);
+      return `Delay ${delay >= 1000 ? `${(delay / 1000).toFixed(1)}s` : `${delay}ms`}`;
+    }
     case 'merge': {
       const extras = Array.isArray(config.extraFields) ? config.extraFields.length : 0;
       return `Collect results${extras > 0 ? ` + ${extras} fields` : ''}`;
@@ -197,6 +255,9 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
       const fmt = String(config.format ?? 'xlsx').toUpperCase();
       const fn = String(config.fileName ?? 'report');
       return `${fn}.${fmt.toLowerCase()}`;
+    }
+    case 'sticky_note': {
+      return String(config.title ?? 'Annotation');
     }
   }
 }
@@ -215,11 +276,19 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const Icon = meta.icon;
   const summary = getNodeSummary(nodeData.nodeType, nodeData.config ?? {});
   const runtime = nodeData.runtime;
+  const isDisabled = Boolean(nodeData.disabled);
+  const hasPinned = nodeData.pinnedOutput !== undefined;
+  const issues = nodeData.validationIssues ?? [];
+  const hasErrorIssue = issues.some((i) => i.severity === 'error');
 
   const isInputOnly = nodeData.nodeType === 'excel_input' || nodeData.nodeType === 'manual_form';
   const isOutputOnly = nodeData.nodeType === 'export_excel';
   const isLoop = nodeData.nodeType === 'loop';
   const isIf = nodeData.nodeType === 'if_condition';
+  const isSwitch = nodeData.nodeType === 'switch';
+  const switchCases = isSwitch
+    ? ((nodeData.config as Partial<SwitchConfig>)?.cases ?? [])
+    : [];
 
   const statusRing = nodeData.isHighlighted
     ? 'ring-2 ring-cyan-400 shadow-2xl shadow-cyan-500/45 border-cyan-300 scale-[1.02]'
@@ -231,17 +300,52 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           ? 'ring-2 ring-rose-500/80'
           : selected
             ? 'ring-2 ring-indigo-400 shadow-lg shadow-indigo-500/20'
-            : '';
+            : hasErrorIssue
+              ? 'ring-1 ring-rose-500/70'
+              : '';
+
+  const minCardHeight = isSwitch ? Math.max(108, (switchCases.length + 1) * 28 + 38) : undefined;
 
   return (
     <div
-      className={`group relative w-64 rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${meta.border} ${statusRing}`}
+      style={minCardHeight ? { minHeight: minCardHeight } : undefined}
+      className={`group relative w-64 rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${meta.border} ${statusRing} ${
+        isDisabled ? 'border-dashed opacity-55 grayscale-[45%]' : ''
+      }`}
     >
+      {/* Top Floating Badges */}
       {nodeData.isHighlighted && (
         <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full bg-cyan-400 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow-lg shadow-cyan-500/40">
           ✦ Referenced
         </span>
       )}
+      {isDisabled && !nodeData.isHighlighted && (
+        <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-300 shadow">
+          <EyeOff className="h-2.5 w-2.5" /> Muted
+        </span>
+      )}
+      {hasPinned && !isDisabled && !nodeData.isHighlighted && runtime?.status !== 'running' && (
+        <span
+          title="Pinned Sample Data active on DEV/UAT (auto-ignored on PROD)"
+          className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full border border-amber-400/60 bg-amber-500/90 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow"
+        >
+          <Pin className="h-2.5 w-2.5" /> Pinned
+        </span>
+      )}
+      {issues.length > 0 && !nodeData.isHighlighted && runtime?.status !== 'running' && (
+        <span
+          title={issues.map((i) => `• ${i.message}`).join('\n')}
+          className={`absolute -bottom-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold shadow ${
+            hasErrorIssue
+              ? 'border-rose-400/70 bg-rose-600 text-white'
+              : 'border-amber-400/70 bg-amber-500 text-slate-950'
+          }`}
+        >
+          <AlertTriangle className="h-2.5 w-2.5" />
+          {issues.length} {hasErrorIssue ? 'Error' : 'Warn'}
+        </span>
+      )}
+
       {nodeData.loopBadge && (() => {
         const lt = getLoopTheme(nodeData.loopColorIndex);
         const pillCls =
@@ -268,6 +372,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           Running
         </span>
       )}
+
       {/* Target Handle */}
       {!isInputOnly && (
         <Handle
@@ -293,7 +398,9 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
                   #{nodeData.nodeNumber}
                 </span>
               )}
-              <span className="truncate text-xs font-semibold text-slate-100">{nodeData.label}</span>
+              <span className={`truncate text-xs font-semibold ${isDisabled ? 'line-through text-slate-400' : 'text-slate-100'}`}>
+                {nodeData.label}
+              </span>
             </div>
             <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
               {meta.title}
@@ -307,7 +414,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           {runtime?.status === 'success' && <CheckCircle2 className="h-4 w-4 text-emerald-400" />}
           {runtime?.status === 'failed' && <XCircle className="h-4 w-4 text-rose-400" />}
 
-          {nodeData.onRunToNode && (
+          {nodeData.onRunToNode && !isDisabled && (
             <button
               type="button"
               title="Run up to this node (Debug)"
@@ -324,7 +431,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
       </div>
 
       {/* Body */}
-      <div className="space-y-2 px-3 py-2.5">
+      <div className={`space-y-2 px-3 py-2.5 ${isSwitch ? 'pr-16' : ''}`}>
         <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
           {nodeData.nodeType === 'http_request' && (
             <span
@@ -449,6 +556,36 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           <span className="pointer-events-none absolute right-2.5 top-[69%] text-[9px] font-semibold uppercase text-rose-300">
             False
           </span>
+        </>
+      ) : isSwitch ? (
+        <>
+          {[...switchCases.map((c) => ({ id: c.id, label: c.label || c.id })), { id: 'default', label: 'Default' }].map(
+            (branch, idx, arr) => {
+              const pct = Math.round(((idx + 1) / (arr.length + 1)) * 100);
+              const isDef = branch.id === 'default';
+              return (
+                <React.Fragment key={branch.id}>
+                  <Handle
+                    id={branch.id}
+                    type="source"
+                    position={Position.Right}
+                    style={{ top: `${pct}%` }}
+                    className={`!h-3 !w-3 !border-2 !border-slate-900 ${
+                      isDef ? '!bg-slate-400' : '!bg-amber-400'
+                    }`}
+                  />
+                  <span
+                    style={{ top: `calc(${pct}% - 7px)` }}
+                    className={`pointer-events-none absolute right-2.5 max-w-[58px] truncate text-[9px] font-semibold uppercase ${
+                      isDef ? 'text-slate-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {branch.label}
+                  </span>
+                </React.Fragment>
+              );
+            }
+          )}
         </>
       ) : !isOutputOnly ? (
         <Handle

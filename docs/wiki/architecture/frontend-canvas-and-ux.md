@@ -24,16 +24,21 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 1. Top-Level Pages (`App.tsx`)
 
-- **Workflows (`canvas`):** Left Sidebar (Workflow list + Import/Export JSON + Node Palette + Custom Nodes Palette), Center React Flow Canvas + Floating Live HUD Pill + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`
-- **Connections & Auth (`ConnectionsPage.tsx`):** จัดการ `DEV`/`UAT`/`PROD` Base URL + Multi-header secrets
-- **Custom Nodes & MCP (`CustomNodesAndMcpPage.tsx`):** Author/Test/Approve Custom Nodes, Approve AI Draft Workflows, จัดการ MCP Bearer Token
-- **Audit Logs (`AuditLogsPage.tsx`):** ดูประวัติ Execution ถาวรทุกครั้ง + สั่ง Retry Failed ย้อนกลับเข้า Canvas ได้ทันที
+- **Workflows (`canvas`):** Left Sidebar (Workflow list + Import/Export JSON + 13 Built-in Node Palette + Custom Nodes Palette), Center React Flow Canvas (Undo/Redo, Copy/Paste/Duplicate, Pre-Flight Validation Warning Pill, Auto Layout, Sticky Notes) + Floating Live HUD Pill + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`
+- **Connections & Auth (`ConnectionsPage.tsx`):** จัดการ `DEV`/`UAT`/`PROD` Base URL + Multi-header secrets (Lazy-loaded)
+- **Custom Nodes & MCP (`CustomNodesAndMcpPage.tsx`):** Author/Test/Approve Custom Nodes, Approve AI Draft Workflows, จัดการ MCP Bearer Token (Lazy-loaded)
+- **Audit Logs (`AuditLogsPage.tsx`):** ดูประวัติ Execution ถาวรทุกครั้ง (พร้อม `triggeredBy`/`triggerType`, Multi-Step Timeline, Virtualized Table, Retry Failed & Resume Remaining) (Lazy-loaded)
+- **Team & Access (`UsersAndRbacPage.tsx` + `LoginScreen.tsx`):** จัดการบัญชีผู้ใช้, role matrix (`admin`/`builder`/`operator`) และสวิตช์เปิด-ปิด Auth & RBAC (Lazy-loaded)
 
 ---
 
-## 2. Canvas Visual Systems
+## 2. Canvas Visual Systems & Productivity
 
-- **`WorkflowNodeCard.tsx`:** แสดงป้ายเลขลำดับการทำงาน **`#1`, `#2`, `#3`...** (คำนวณสดตาม topological flow + loop `item` ก่อน `done` รันเลขใหม่อัตโนมัติเมื่อเพิ่ม/ลบ/ต่อเส้นโหนด), สี/ไอคอนตาม `NODE_META`, ป้าย `▶ Loop Start` / `↩ Loop End`, สถานะ `RUNNING` glow, **`✦ Referenced` cyan spotlight ring** เมื่อชี้เมาส์บน Pill/Picker ที่อ้างถึงโหนดนี้, `durationMs` + `dataPreview`, ปุ่มลัด **Run here** และปุ่มเปิด Mapper / Code Editor
+- **`WorkflowNodeCard.tsx` & `StickyNoteNode.tsx`:** แสดงป้ายเลขลำดับ **`#1..#N`** (ข้าม `sticky_note`), ป้าย `🔇 Muted`, `📌 Pinned`, `⚠ Pre-Flight Error/Warn`, Dynamic output handles ของ `switch`, `✦ Referenced` cyan spotlight ring, และ Sticky Notes 5 สีที่พิมพ์แก้ inline บน Canvas ได้ทันที
+- **Undo / Redo & Node Cloning:** รองรับ `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` (เก็บประวัติ 40 snapshot), `Ctrl+D` (Duplicate), `Ctrl+C` / `Ctrl+V` (Copy/Paste) และปุ่มลัดบน Canvas Panel
+- **Persistent Last Output Hydration & 📌 Pin Sample Data:** เมื่อเปิด Workflow จะดึง `nodeRuns` ล่าสุดจาก SQLite มาเติม `nodeOutputs` อัตโนมัติ และในแท็บ Output ของ Inspector สามารถ Pin/Edit JSON ข้อมูลตัวอย่างไว้ใช้พัฒนาต่อบน DEV/UAT ได้ทันที
+- **Performance & Bundle Splitting:** `VirtualTable.tsx` ทำ windowed rendering สำหรับ Excel Grid (>50 แถว) และ Execution/Audit Tables (>100 แถว) รองรับ 10,000+ แถวลื่น 60 FPS; `vite.config.ts` แยก `manualChunks` (`codemirror`, `xyflow`, `lucide`, `react-vendor`) + `React.lazy` ลดขนาด main chunk ลงเหลือ ~300 kB (~74 kB gzip)
+- **Workflow Modals:** `DryRunPreviewModal.tsx` (จำลอง request จริงก่อนยิง), `WorkflowHistoryModal.tsx` (Version Diff & Rollback), `WorkflowAutomationModal.tsx` (Cron / Webhook / Notifications)
 - **`LoopBoundaryLayer.tsx`:** วาดกรอบเส้นประรอบ Loop ทุกชั้นด้วย 4 ชุดสี (`amber` → `fuchsia` → `cyan` → `violet`) คำนวณจาก shared `analyzeLoopScopes()` และขยาย padding อัตโนมัติเมื่อซ้อนกัน
 - **`graphLayout.ts` (`Auto Layout` / `Shift+L`):** จัดวางโหนดอัตโนมัติแบบ Waterfall + Nested-Loop-Aware (แยกขา `Done` ไว้นอกกรอบ และกัก Inner `Done` ให้อยู่ในกรอบชั้นนอก)
 - **Live Edge Animation:** Edge ที่กำลังส่งข้อมูลเข้าโหนด `running` จะเป็นเส้นฟ้า animated และเปลี่ยนเป็นเขียว/แดงตามผลรันจริง

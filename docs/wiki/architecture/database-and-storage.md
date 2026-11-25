@@ -34,19 +34,22 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (9 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (12 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
 | `connections` | `id` | Platform connection profile (`name`, `description`, timestamps) |
 | `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), FK `connection_id` cascade |
-| `workflows` | `id` | `name`, `description`, `graph_json`, `is_locked`, `default_env`, `review_status` (`approved`/`pending_review`/`rejected`), `review_note`, `created_by` |
+| `workflows` | `id` | `name`, `description`, `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
+| `workflow_versions` | `id` | Immutable workflow snapshots (`workflow_id` FK cascade, `version_number`, `name`, `graph_json`, `change_summary`, `created_by`, `created_at`) สำหรับ Diff & Rollback |
 | `custom_nodes` | `id` | Reusable JS/Python nodes (`language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
 | `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`) |
-| `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`) |
-| `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |
+| `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`, `auth_enabled`) |
+| `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `triggered_by`, `trigger_type`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |
 | `execution_node_runs` | `id` | Per-node execution audit (`execution_id` FK cascade, `node_id`, `node_type`, `node_label`, `status`, `item_count`, `output_preview_json`, `output_json`, `error`) |
-| `execution_item_logs` | `id` | Permanent per-item HTTP audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`) |
+| `execution_item_logs` | `id` | Permanent per-item HTTP audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`, `steps_json`) |
+| `users` | `id` | Opt-in Multi-User accounts (`username` unique, `display_name`, `password_hash` scrypt+salt, `role`: `admin`/`builder`/`operator`, `is_active`) — seed default `admin` / `admin1234` เมื่อตารางว่าง |
+| `sessions` | `id` | Active login sessions (`user_id` FK cascade, `token_hash` SHA-256, `expires_at` 7-day TTL) |
 
 ### Related Pages
 - [Security & Production Guardrails](../concepts/security-and-guardrails.md)

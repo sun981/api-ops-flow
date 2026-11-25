@@ -29,8 +29,27 @@ export const workflows = sqliteTable('workflows', {
   reviewStatus: text('review_status').notNull().default('approved'),
   reviewNote: text('review_note').notNull().default(''),
   createdBy: text('created_by'),
+  scheduleEnabled: integer('schedule_enabled', { mode: 'boolean' }).notNull().default(false),
+  scheduleCron: text('schedule_cron').notNull().default(''),
+  webhookEnabled: integer('webhook_enabled', { mode: 'boolean' }).notNull().default(false),
+  webhookTokenEncrypted: text('webhook_token_encrypted'),
+  notifyWebhookUrl: text('notify_webhook_url').notNull().default(''),
+  notifyOn: text('notify_on').notNull().default('never'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
+});
+
+export const workflowVersions = sqliteTable('workflow_versions', {
+  id: text('id').primaryKey(),
+  workflowId: text('workflow_id')
+    .notNull()
+    .references(() => workflows.id, { onDelete: 'cascade' }),
+  versionNumber: integer('version_number').notNull(),
+  name: text('name').notNull(),
+  graphJson: text('graph_json').notNull(),
+  changeSummary: text('change_summary').notNull().default(''),
+  createdBy: text('created_by'),
+  createdAt: text('created_at').notNull(),
 });
 
 export const customNodes = sqliteTable('custom_nodes', {
@@ -77,6 +96,8 @@ export const executions = sqliteTable('executions', {
   mode: text('mode').notNull(),
   targetNodeId: text('target_node_id'),
   parentExecutionId: text('parent_execution_id'),
+  triggeredBy: text('triggered_by'),
+  triggerType: text('trigger_type').notNull().default('manual'),
   status: text('status').notNull(),
   totalItems: integer('total_items').notNull().default(0),
   successCount: integer('success_count').notNull().default(0),
@@ -123,5 +144,27 @@ export const executionItemLogs = sqliteTable('execution_item_logs', {
   responseBodyJson: text('response_body_json'),
   errorMessage: text('error_message'),
   durationMs: integer('duration_ms').notNull().default(0),
+  stepsJson: text('steps_json'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const users = sqliteTable('users', {
+  id: text('id').primaryKey(),
+  username: text('username').notNull().unique(),
+  displayName: text('display_name').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  role: text('role').notNull().default('operator'), // 'admin' | 'builder' | 'operator'
+  isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const sessions = sqliteTable('sessions', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull(),
+  expiresAt: text('expires_at').notNull(),
   createdAt: text('created_at').notNull(),
 });

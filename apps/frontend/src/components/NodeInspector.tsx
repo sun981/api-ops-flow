@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowRightLeft,
   Check,
@@ -9,11 +10,16 @@ import {
   ClipboardPaste,
   Code2,
   Copy,
+  CopyPlus,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileUp,
   GripVertical,
   Maximize2,
   Minimize2,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Search,
@@ -32,26 +38,36 @@ import {
   type ExcelInputConfig,
   type ExportExcelConfig,
   type FieldMapperConfig,
+  type GraphValidationIssue,
   type HttpRequestConfig,
   type IfConditionConfig,
   type LoopConfig,
   type ManualFormConfig,
   type MergeConfig,
   type NodeType,
+  type SetFieldsConfig,
+  type StickyNoteColor,
+  type StickyNoteConfig,
+  type SwitchConfig,
   type UpstreamAnalysisResult,
   type VariableNodeGroup,
+  type WaitConfig,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { NODE_META } from './WorkflowNodeCard';
 import { DRAG_EXPR_MIME, VariablePickerPopover } from './VariablePickerPopover';
 import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
+import { VirtualTable } from './VirtualTable';
 
 interface NodeInspectorProps {
   nodeId: string;
   nodeNumber?: number;
   nodeType: NodeType;
   label: string;
+  disabled?: boolean;
+  pinnedOutput?: unknown;
+  validationIssues?: GraphValidationIssue[];
   config: Record<string, unknown>;
   lastOutput: unknown;
   connections: Connection[];
@@ -60,6 +76,9 @@ interface NodeInspectorProps {
   isLocked: boolean;
   onChangeLabel: (label: string) => void;
   onChangeConfig: (config: Record<string, unknown>) => void;
+  onToggleDisabled: () => void;
+  onChangePinnedOutput: (pinned: unknown | undefined) => void;
+  onDuplicateNode: () => void;
   onDeleteNode: () => void;
   onRunToNode: () => void;
   onRunUpstreamNode: (targetNodeId: string) => void;
@@ -77,6 +96,9 @@ export function NodeInspector({
   nodeNumber,
   nodeType,
   label,
+  disabled,
+  pinnedOutput,
+  validationIssues = [],
   config,
   lastOutput,
   connections,
@@ -85,6 +107,9 @@ export function NodeInspector({
   isLocked,
   onChangeLabel,
   onChangeConfig,
+  onToggleDisabled,
+  onChangePinnedOutput,
+  onDuplicateNode,
   onDeleteNode,
   onRunToNode,
   onRunUpstreamNode,
@@ -108,6 +133,9 @@ export function NodeInspector({
   const [upstreamSearch, setUpstreamSearch] = useState('');
   const [upstreamFilterId, setUpstreamFilterId] = useState<string | null>(null);
   const [jsonDragOver, setJsonDragOver] = useState(false);
+  const [editingPin, setEditingPin] = useState(false);
+  const [pinDraftJson, setPinDraftJson] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
   const lastUploadedFileRef = useRef<File | null>(null);
   const jsonEditorRef = useRef<SyntaxEditorHandle | null>(null);
 
@@ -124,10 +152,12 @@ export function NodeInspector({
     return () => window.removeEventListener('keydown', onKey);
   }, [expandedModal]);
 
-  // Reset upstream filter when switching selected node
+  // Reset upstream filter & pin editor when switching selected node
   useEffect(() => {
     setUpstreamFilterId(null);
     setUpstreamSearch('');
+    setEditingPin(false);
+    setPinError(null);
   }, [nodeId]);
 
   // Allow excel_input upload even when Run-Only lock is enabled (operators upload new Excel!)
@@ -484,34 +514,189 @@ export function NodeInspector({
   );
 
   // ------------------------------------------------------------------
-  // Panel 2: Output Panel
+  // Panel 2: Output Panel (with 📌 Pin Sample Data)
   // ------------------------------------------------------------------
-  const renderOutputPanel = () =>
-    lastOutput !== undefined && lastOutput !== null ? (
-      <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
-        {JSON.stringify(lastOutput, null, 2)}
-      </pre>
-    ) : (
-      <div className="space-y-3 rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
-        <div>
-          ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> เพื่อดู Output จริงของโหนดนี้
-        </div>
-        <button
-          type="button"
-          onClick={onRunToNode}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+  const renderOutputPanel = () => {
+    const displayedOutput = pinnedOutput !== undefined ? pinnedOutput : lastOutput;
+    const isPinned = pinnedOutput !== undefined;
+
+    return (
+      <div className="space-y-3">
+        {/* Pin Sample Data Controls */}
+        <div
+          className={`rounded-xl border p-2.5 ${
+            isPinned
+              ? 'border-amber-500/50 bg-amber-950/35'
+              : 'border-slate-800 bg-slate-950/70'
+          }`}
         >
-          <Play className="h-3.5 w-3.5" />
-          Run up to #{nodeNumber ?? '?'} {label}
-        </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+              <Pin className={`h-3.5 w-3.5 ${isPinned ? 'text-amber-400' : 'text-slate-400'}`} />
+              <span className={isPinned ? 'text-amber-200' : 'text-slate-300'}>
+                {isPinned ? 'Pinned Sample Data (DEV/UAT)' : 'Pin Sample Data'}
+              </span>
+            </div>
+            {!isLocked && (
+              <div className="flex items-center gap-1">
+                {isPinned ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPinDraftJson(JSON.stringify(pinnedOutput, null, 2));
+                        setPinError(null);
+                        setEditingPin((v) => !v);
+                      }}
+                      className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+                    >
+                      {editingPin ? 'Cancel' : 'Edit JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChangePinnedOutput(undefined);
+                        setEditingPin(false);
+                        onNotify?.('Unpinned sample data');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-rose-300"
+                    >
+                      <PinOff className="h-3 w-3" /> Unpin
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const seed = lastOutput !== undefined && lastOutput !== null ? lastOutput : { sample: true };
+                      if (lastOutput !== undefined && lastOutput !== null) {
+                        onChangePinnedOutput(seed);
+                        onNotify?.('Pinned current output for DEV/UAT testing');
+                      } else {
+                        setPinDraftJson(JSON.stringify(seed, null, 2));
+                        setPinError(null);
+                        setEditingPin(true);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <Pin className="h-3 w-3" />
+                    {lastOutput !== undefined && lastOutput !== null ? 'Pin Current Output' : 'Pin Custom JSON'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <p className="mt-1 text-[10px] text-slate-400">
+            {isPinned
+              ? 'โหนดนี้จะใช้ข้อมูลที่ Pin ไว้แทนการยิงจริงบน DEV/UAT (ระบบจะข้าม Pin อัตโนมัติเมื่อรัน PROD เพื่อความปลอดภัย)'
+              : 'Pin ผลลัพธ์ไว้เพื่อออกแบบโหนดถัดไปโดยไม่ต้องยิง API ต้นน้ำซ้ำทุกครั้ง'}
+          </p>
+
+          {editingPin && (
+            <div className="mt-2.5 space-y-2">
+              <SyntaxEditor
+                value={pinDraftJson}
+                onChange={setPinDraftJson}
+                language="json"
+                height="180px"
+              />
+              {pinError && <div className="text-[10px] text-rose-400">{pinError}</div>}
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingPin(false)}
+                  className="rounded border border-slate-700 px-2 py-1 text-[10px] text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      const parsed = JSON.parse(pinDraftJson);
+                      onChangePinnedOutput(parsed);
+                      setEditingPin(false);
+                      setPinError(null);
+                      onNotify?.('Saved pinned sample data');
+                    } catch (err) {
+                      setPinError(err instanceof Error ? err.message : 'Invalid JSON');
+                    }
+                  }}
+                  className="rounded bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-amber-500"
+                >
+                  Save Pinned Data
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {displayedOutput !== undefined && displayedOutput !== null ? (
+          <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+            {JSON.stringify(displayedOutput, null, 2)}
+          </pre>
+        ) : (
+          <div className="space-y-3 rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
+            <div>
+              ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> เพื่อดู Output จริงของโหนดนี้
+            </div>
+            <button
+              type="button"
+              onClick={onRunToNode}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Run up to #{nodeNumber ?? '?'} {label}
+            </button>
+          </div>
+        )}
       </div>
     );
+  };
 
   // ------------------------------------------------------------------
   // Panel 3: Node Configuration Panel
   // ------------------------------------------------------------------
   const renderConfigPanel = () => (
     <div className="space-y-4">
+      {/* Node-Specific Pre-Flight Validation Issues */}
+      {validationIssues.length > 0 && (
+        <div className="space-y-1 rounded-xl border border-rose-500/40 bg-rose-950/40 p-2.5 text-[11px]">
+          <div className="flex items-center gap-1.5 font-bold text-rose-300">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            Pre-Flight Validation ({validationIssues.length})
+          </div>
+          {validationIssues.map((iss, idx) => (
+            <div
+              key={`${iss.code}_${idx}`}
+              className={iss.severity === 'error' ? 'text-rose-200' : 'text-amber-200'}
+            >
+              • {iss.message}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Muted Notice */}
+      {disabled && (
+        <div className="flex items-center justify-between rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-[11px] text-slate-300">
+          <span className="inline-flex items-center gap-1.5">
+            <EyeOff className="h-3.5 w-3.5 text-amber-400" />
+            Node is <strong>Muted</strong> — skipped during execution (passes input through).
+          </span>
+          {!isLocked && (
+            <button
+              type="button"
+              onClick={onToggleDisabled}
+              className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700"
+            >
+              Unmute
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Common Label */}
       <div>
         <label className="mb-1 block text-[11px] font-medium text-slate-400">Node Label</label>
@@ -623,58 +808,78 @@ export function NodeInspector({
               )}
             </div>
 
-            {columns.length > 0 && (
-              <div className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950">
-                <table className="w-full border-collapse text-[11px]">
-                  <thead className="sticky top-0 bg-slate-900 text-slate-400">
-                    <tr>
-                      <th className="border-b border-slate-800 px-2 py-1 text-left">#</th>
-                      {columns.map((col) => (
-                        <th key={col} className="border-b border-slate-800 px-2 py-1 text-left whitespace-nowrap">
-                          {col}
-                        </th>
-                      ))}
-                      <th className="border-b border-slate-800 px-1 py-1" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row, rIdx) => (
-                      <tr key={rIdx} className="border-b border-slate-800/60 hover:bg-slate-900/60">
-                        <td className="px-2 py-1 font-mono text-slate-500">{rIdx + 1}</td>
-                        {columns.map((col) => (
-                          <td key={col} className="px-1 py-0.5">
-                            <input
-                              value={String(row[col] ?? '')}
-                              onChange={(e) => {
-                                const nextRows = rows.map((r, i) =>
-                                  i === rIdx ? { ...r, [col]: e.target.value } : r
-                                );
-                                onChangeConfig({ ...cfg, rows: nextRows });
-                              }}
-                              className="w-28 rounded bg-transparent px-1.5 py-0.5 text-slate-100 outline-none focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500"
-                            />
-                          </td>
-                        ))}
-                        <td className="px-1 py-0.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeConfig({
-                                ...cfg,
-                                rows: rows.filter((_, i) => i !== rIdx),
-                              })
-                            }
-                            className="text-slate-600 hover:text-rose-400"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </td>
-                      </tr>
+            {columns.length > 0 && (() => {
+              const excelHeader = (
+                <thead className="sticky top-0 z-10 bg-slate-900 text-slate-400">
+                  <tr>
+                    <th className="border-b border-slate-800 px-2 py-1 text-left">#</th>
+                    {columns.map((col) => (
+                      <th key={col} className="border-b border-slate-800 px-2 py-1 text-left whitespace-nowrap">
+                        {col}
+                      </th>
                     ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    <th className="border-b border-slate-800 px-1 py-1" />
+                  </tr>
+                </thead>
+              );
+              const renderExcelRow = (row: Record<string, unknown>, rIdx: number) => (
+                <tr key={rIdx} className="border-b border-slate-800/60 hover:bg-slate-900/60">
+                  <td className="px-2 py-1 font-mono text-slate-500">{rIdx + 1}</td>
+                  {columns.map((col) => (
+                    <td key={col} className="px-1 py-0.5">
+                      <input
+                        value={String(row[col] ?? '')}
+                        onChange={(e) => {
+                          const nextRows = rows.map((r, i) =>
+                            i === rIdx ? { ...r, [col]: e.target.value } : r
+                          );
+                          onChangeConfig({ ...cfg, rows: nextRows });
+                        }}
+                        className="w-28 rounded bg-transparent px-1.5 py-0.5 text-slate-100 outline-none focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500"
+                      />
+                    </td>
+                  ))}
+                  <td className="px-1 py-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({
+                          ...cfg,
+                          rows: rows.filter((_, i) => i !== rIdx),
+                        })
+                      }
+                      className="text-slate-600 hover:text-rose-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </td>
+                </tr>
+              );
+
+              return rows.length > 50 ? (
+                <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+                  <div className="border-b border-slate-800 bg-slate-900/60 px-2.5 py-1 text-[10px] text-emerald-300">
+                    ⚡ Virtualized Grid active ({rows.length.toLocaleString()} rows)
+                  </div>
+                  <VirtualTable
+                    items={rows}
+                    rowHeight={30}
+                    maxHeight={280}
+                    colSpan={columns.length + 2}
+                    header={excelHeader}
+                    renderRow={(row, idx) => renderExcelRow(row, idx)}
+                    tableClassName="w-full border-collapse text-[11px]"
+                  />
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950">
+                  <table className="w-full border-collapse text-[11px]">
+                    {excelHeader}
+                    <tbody>{rows.map((row, rIdx) => renderExcelRow(row, rIdx))}</tbody>
+                  </table>
+                </div>
+              );
+            })()}
           </div>
         );
       })()}
@@ -1241,6 +1446,398 @@ export function NodeInspector({
                   <Plus className="h-3.5 w-3.5" /> Add Condition
                 </button>
               )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 5b. SWITCH MULTI-BRANCH ROUTER */}
+      {nodeType === 'switch' && (() => {
+        const cfg = config as unknown as SwitchConfig;
+        const cases = cfg.cases ?? [];
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Value Expression to Match
+              </label>
+              <ExpressionInput
+                value={cfg.valueExpression ?? '{{input.role}}'}
+                disabled={configReadOnly}
+                onChange={(next) => onChangeConfig({ ...cfg, valueExpression: next })}
+                analysis={upstreamAnalysis}
+                onRunUpstreamNode={onRunUpstreamNode}
+                onHoverNode={onHoverNode}
+                insertMode="replace"
+                placeholder="{{input.role}} or {{#1.status}}"
+                buttonLabel="Vars"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Routing Cases (first match wins, else Default)</span>
+              </div>
+              {cases.map((c, idx) => (
+                <div key={c.id} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                      {c.id}
+                    </span>
+                    <input
+                      value={c.label}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          cases: cases.map((it, i) =>
+                            i === idx ? { ...it, label: e.target.value } : it
+                          ),
+                        })
+                      }
+                      placeholder="Branch label"
+                      className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                    />
+                    {!configReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...cfg,
+                            cases: cases.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-start gap-1.5">
+                    <select
+                      value={c.operator}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          cases: cases.map((it, i) =>
+                            i === idx ? { ...it, operator: e.target.value } : it
+                          ),
+                        })
+                      }
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                    >
+                      <option value="eq">==</option>
+                      <option value="neq">!=</option>
+                      <option value="contains">contains</option>
+                      <option value="gt">&gt;</option>
+                      <option value="gte">&gt;=</option>
+                      <option value="lt">&lt;</option>
+                      <option value="lte">&lt;=</option>
+                      <option value="in_range">in range</option>
+                      <option value="is_empty">is empty</option>
+                      <option value="is_not_empty">is not empty</option>
+                    </select>
+                    {c.operator !== 'is_empty' && c.operator !== 'is_not_empty' && (
+                      <ExpressionInput
+                        value={c.value}
+                        disabled={configReadOnly}
+                        onChange={(next) =>
+                          onChangeConfig({
+                            ...cfg,
+                            cases: cases.map((it, i) =>
+                              i === idx ? { ...it, value: next } : it
+                            ),
+                          })
+                        }
+                        analysis={upstreamAnalysis}
+                        onRunUpstreamNode={onRunUpstreamNode}
+                        onHoverNode={onHoverNode}
+                        insertMode="cursor"
+                        placeholder="Match value..."
+                        buttonLabel="{x}"
+                        className="min-w-0 flex-1"
+                        inputClassName="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-200 outline-none focus:border-amber-500"
+                      />
+                    )}
+                  </div>
+                </div>
+              ))}
+              {!configReadOnly && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...cfg,
+                      cases: [
+                        ...cases,
+                        {
+                          id: `case_${cases.length + 1}`,
+                          label: `Case ${cases.length + 1}`,
+                          operator: 'eq',
+                          value: '',
+                        },
+                      ],
+                    })
+                  }
+                  className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:border-amber-500 hover:text-amber-300"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Case Branch
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 5c. SET / EDIT FIELDS (NO-CODE TRANSFORM + PIPE FILTERS) */}
+      {nodeType === 'set_fields' && (() => {
+        const cfg = config as unknown as SetFieldsConfig;
+        const fields = cfg.fields ?? [];
+        return (
+          <div className="space-y-3">
+            <label className="flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={cfg.keepExisting ?? true}
+                disabled={configReadOnly}
+                onChange={(e) => onChangeConfig({ ...cfg, keepExisting: e.target.checked })}
+                className="accent-indigo-500"
+              />
+              Keep existing upstream fields (merge mode)
+            </label>
+
+            <div className="rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-2.5 text-[10px] text-indigo-200/90">
+              <div className="mb-1 font-semibold text-indigo-300">Pipe Filters Supported:</div>
+              <div className="flex flex-wrap gap-1 font-mono">
+                {['| trim', '| lower', '| upper', '| default("N/A")', '| number', '| date("YYYY-MM-DD")', '{{now}}'].map(
+                  (hint) => (
+                    <span
+                      key={hint}
+                      className="rounded border border-indigo-500/30 bg-slate-950/80 px-1.5 py-0.5 text-[9.5px]"
+                    >
+                      {hint}
+                    </span>
+                  )
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {fields.map((f, idx) => (
+                <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={f.key}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          fields: fields.map((it, i) =>
+                            i === idx ? { ...it, key: e.target.value } : it
+                          ),
+                        })
+                      }
+                      placeholder="target.key (supports dot path)"
+                      className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100"
+                    />
+                    <select
+                      value={f.valueType ?? 'auto'}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          fields: fields.map((it, i) =>
+                            i === idx ? { ...it, valueType: e.target.value } : it
+                          ),
+                        })
+                      }
+                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[10px] text-slate-300"
+                    >
+                      <option value="auto">auto</option>
+                      <option value="string">string</option>
+                      <option value="number">number</option>
+                      <option value="boolean">boolean</option>
+                      <option value="json">json</option>
+                    </select>
+                    {!configReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...cfg,
+                            fields: fields.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <ExpressionInput
+                    value={f.value}
+                    disabled={configReadOnly}
+                    onChange={(next) =>
+                      onChangeConfig({
+                        ...cfg,
+                        fields: fields.map((it, i) =>
+                          i === idx ? { ...it, value: next } : it
+                        ),
+                      })
+                    }
+                    analysis={upstreamAnalysis}
+                    onRunUpstreamNode={onRunUpstreamNode}
+                    onHoverNode={onHoverNode}
+                    insertMode="cursor"
+                    placeholder="{{input.email | trim | lower}}"
+                    buttonLabel="Vars"
+                    inputClassName="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+              ))}
+              {!configReadOnly && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...cfg,
+                      fields: [...fields, { key: '', value: '', valueType: 'auto' }],
+                    })
+                  }
+                  className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 py-1.5 text-slate-400 hover:border-indigo-500 hover:text-indigo-300"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Field Assignment
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 5d. WAIT / DELAY */}
+      {nodeType === 'wait' && (() => {
+        const cfg = config as unknown as WaitConfig;
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Delay Duration (milliseconds, 0 - 60,000)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={60000}
+                step={100}
+                disabled={configReadOnly}
+                value={cfg.delayMs ?? 1000}
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...cfg,
+                    delayMs: Math.max(0, Math.min(60000, Number(e.target.value))),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+              {!configReadOnly && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {[250, 1000, 3000, 5000, 10000].map((ms) => (
+                    <button
+                      key={ms}
+                      type="button"
+                      onClick={() => onChangeConfig({ ...cfg, delayMs: ms })}
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500 hover:text-sky-200"
+                    >
+                      {ms >= 1000 ? `${ms / 1000}s` : `${ms}ms`}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Note (optional)</label>
+              <input
+                value={cfg.note ?? ''}
+                disabled={configReadOnly}
+                onChange={(e) => onChangeConfig({ ...cfg, note: e.target.value })}
+                placeholder="e.g. Rate-limit pause between steps"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 5e. STICKY NOTE */}
+      {nodeType === 'sticky_note' && (() => {
+        const cfg = config as unknown as StickyNoteConfig;
+        const colors: StickyNoteColor[] = ['amber', 'sky', 'emerald', 'rose', 'violet'];
+        return (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Note Title</label>
+              <input
+                value={cfg.title ?? 'Note'}
+                disabled={isLocked}
+                onChange={(e) => onChangeConfig({ ...cfg, title: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Color Theme</label>
+              <div className="flex gap-2">
+                {colors.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    disabled={isLocked}
+                    onClick={() => onChangeConfig({ ...cfg, color: c })}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] capitalize ${
+                      (cfg.color ?? 'amber') === c
+                        ? 'border-white bg-slate-800 font-bold text-white'
+                        : 'border-slate-700 bg-slate-950 text-slate-400'
+                    }`}
+                  >
+                    {c}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Width (px)</label>
+                <input
+                  type="number"
+                  min={180}
+                  max={640}
+                  disabled={isLocked}
+                  value={cfg.width ?? 280}
+                  onChange={(e) => onChangeConfig({ ...cfg, width: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Height (px)</label>
+                <input
+                  type="number"
+                  min={100}
+                  max={480}
+                  disabled={isLocked}
+                  value={cfg.height ?? 160}
+                  onChange={(e) => onChangeConfig({ ...cfg, height: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Note Content</label>
+              <textarea
+                rows={5}
+                value={cfg.text ?? ''}
+                disabled={isLocked}
+                onChange={(e) => onChangeConfig({ ...cfg, text: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 text-xs text-slate-100 outline-none focus:border-amber-500"
+              />
             </div>
           </div>
         );
@@ -1994,15 +2591,41 @@ export function NodeInspector({
           </div>
 
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={onRunToNode}
-              title="Run up to this node (Debug — runs Row 1 safely if inside a Loop)"
-              className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
-            >
-              <Play className="h-3 w-3" />
-              Run
-            </button>
+            {nodeType !== 'sticky_note' && (
+              <button
+                type="button"
+                onClick={onRunToNode}
+                title="Run up to this node (Debug — runs Row 1 safely if inside a Loop)"
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/25"
+              >
+                <Play className="h-3 w-3" />
+                Run
+              </button>
+            )}
+            {!isLocked && nodeType !== 'sticky_note' && (
+              <button
+                type="button"
+                onClick={onToggleDisabled}
+                title={disabled ? 'Unmute / Enable Node' : 'Mute / Bypass Node'}
+                className={`rounded-lg p-1.5 transition ${
+                  disabled
+                    ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-amber-300'
+                }`}
+              >
+                {disabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              </button>
+            )}
+            {!isLocked && (
+              <button
+                type="button"
+                onClick={onDuplicateNode}
+                title="Duplicate Node (Ctrl+D)"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-indigo-300"
+              >
+                <CopyPlus className="h-3.5 w-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setExpandedModal(true)}

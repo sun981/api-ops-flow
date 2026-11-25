@@ -468,7 +468,8 @@ async function executeMcpTool(
         | 'run_to_node'
         | 'test_first_row'
         | 'full'
-        | 'retry_failed');
+        | 'retry_failed'
+        | 'dry_run');
       const workflowId = String(args.workflowId ?? '');
       if (!workflowId) throw new Error('workflowId is required');
       if (mode === 'run_to_node' && !args.targetNodeId) {
@@ -486,6 +487,8 @@ async function executeMcpTool(
         parentExecutionId:
           typeof args.parentExecutionId === 'string' ? args.parentExecutionId : undefined,
         confirmProd: false,
+        triggeredBy: 'mcp-agent',
+        triggerType: 'mcp',
       });
 
       const shouldWait = args.waitForCompletion !== false;

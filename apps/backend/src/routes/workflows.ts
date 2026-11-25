@@ -1,15 +1,18 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { desc, eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
   EnvTypeSchema,
+  NotifyOnSchema,
   ReviewStatusSchema,
   WorkflowExportBundleSchema,
   WorkflowGraphSchema,
   type ConnectionRef,
   type CustomNodeDefinition,
   type EnvType,
+  type NotifyOn,
   type ReviewStatus,
   type Workflow,
   type WorkflowExportBundle,
@@ -17,12 +20,22 @@ import {
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflows } from '../db/schema.js';
+import { decryptText, encryptText } from '../security/crypto.js';
 import { listConnections } from '../services/connectionService.js';
 import {
   createCustomNode,
   getCustomNodeById,
   listCustomNodes,
 } from '../services/customNodeService.js';
+import {
+  createWorkflowVersion,
+  diffWorkflowVersions,
+  getWorkflowVersionById,
+  listWorkflowVersions,
+  rollbackWorkflowToVersion,
+} from '../services/versionService.js';
+import { isValidCronExpression } from '../services/schedulerService.js';
+import { startWorkflowExecution } from '../engine/executor.js';
 
 const CreateWorkflowSchema = z.object({
   name: z.string().min(1),
@@ -41,7 +54,16 @@ const UpdateWorkflowSchema = z.object({
   isLocked: z.boolean().optional(),
   reviewStatus: ReviewStatusSchema.optional(),
   reviewNote: z.string().optional(),
+  changeSummary: z.string().optional(),
   graph: WorkflowGraphSchema.optional(),
+});
+
+const AutomationSettingsSchema = z.object({
+  scheduleEnabled: z.boolean().optional(),
+  scheduleCron: z.string().optional(),
+  webhookEnabled: z.boolean().optional(),
+  notifyWebhookUrl: z.string().optional(),
+  notifyOn: NotifyOnSchema.optional(),
 });
 
 const ImportWorkflowRequestSchema = z.object({
@@ -62,9 +84,18 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
     reviewStatus: (row.reviewStatus || 'approved') as ReviewStatus,
     reviewNote: row.reviewNote || '',
     createdBy: row.createdBy,
+    scheduleEnabled: Boolean(row.scheduleEnabled),
+    scheduleCron: row.scheduleCron || '',
+    webhookEnabled: Boolean(row.webhookEnabled),
+    notifyWebhookUrl: row.notifyWebhookUrl || '',
+    notifyOn: (row.notifyOn || 'never') as NotifyOn,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+function generateWebhookToken(): string {
+  return `whk_${crypto.randomBytes(24).toString('hex')}`;
 }
 
 export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
@@ -91,6 +122,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     }
     const now = new Date().toISOString();
     const id = `wf_${nanoid(10)}`;
+    const actor = req.currentUser?.username ?? 'human';
     await ctx.db
       .insert(workflows)
       .values({
@@ -102,11 +134,19 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         defaultEnv: parsed.data.defaultEnv,
         reviewStatus: parsed.data.reviewStatus,
         reviewNote: parsed.data.reviewNote,
-        createdBy: 'human',
+        createdBy: actor,
         createdAt: now,
         updatedAt: now,
       })
       .run();
+
+    await createWorkflowVersion(ctx, {
+      workflowId: id,
+      name: parsed.data.name,
+      graph: parsed.data.graph,
+      changeSummary: 'Initial version',
+      createdBy: actor,
+    });
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     return reply.code(201).send({ item: rowToWorkflow(created!) });
@@ -123,20 +163,35 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     }
 
     const now = new Date().toISOString();
+    const nextName = parsed.data.name ?? existing.name;
+    const nextGraphJson = parsed.data.graph ? JSON.stringify(parsed.data.graph) : existing.graphJson;
+    const graphOrNameChanged = nextGraphJson !== existing.graphJson || nextName !== existing.name;
+
     await ctx.db
       .update(workflows)
       .set({
-        name: parsed.data.name ?? existing.name,
+        name: nextName,
         description: parsed.data.description ?? existing.description,
         defaultEnv: parsed.data.defaultEnv ?? existing.defaultEnv,
         isLocked: parsed.data.isLocked !== undefined ? parsed.data.isLocked : existing.isLocked,
         reviewStatus: parsed.data.reviewStatus ?? existing.reviewStatus,
         reviewNote: parsed.data.reviewNote !== undefined ? parsed.data.reviewNote : existing.reviewNote,
-        graphJson: parsed.data.graph ? JSON.stringify(parsed.data.graph) : existing.graphJson,
+        graphJson: nextGraphJson,
         updatedAt: now,
       })
       .where(eq(workflows.id, id))
       .run();
+
+    if (graphOrNameChanged) {
+      const nextGraph = JSON.parse(nextGraphJson) as WorkflowGraph;
+      await createWorkflowVersion(ctx, {
+        workflowId: id,
+        name: nextName,
+        graph: nextGraph,
+        changeSummary: parsed.data.changeSummary?.trim() || 'Saved workflow update',
+        createdBy: req.currentUser?.username ?? 'human',
+      });
+    }
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     return { item: rowToWorkflow(updated!) };
@@ -165,8 +220,231 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       .where(eq(workflows.id, id))
       .run();
 
+    await createWorkflowVersion(ctx, {
+      workflowId: id,
+      name: existing.name,
+      graph: JSON.parse(existing.graphJson) as WorkflowGraph,
+      changeSummary: `Review status → ${parsed.data.status}${parsed.data.reviewNote ? `: ${parsed.data.reviewNote}` : ''}`,
+      createdBy: req.currentUser?.username ?? 'human',
+    });
+
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     return { item: rowToWorkflow(updated!) };
+  });
+
+  // =========================================================================
+  // Workflow Versioning, Diff & Rollback
+  // =========================================================================
+  app.get('/api/workflows/:id/versions', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (!existing) return reply.code(404).send({ error: 'Workflow not found' });
+
+    let versions = await listWorkflowVersions(ctx, id);
+    if (versions.length === 0) {
+      // Backfill v1 lazily for pre-existing workflows
+      const v1 = await createWorkflowVersion(ctx, {
+        workflowId: id,
+        name: existing.name,
+        graph: JSON.parse(existing.graphJson) as WorkflowGraph,
+        changeSummary: 'Baseline snapshot',
+        createdBy: existing.createdBy ?? 'system',
+      });
+      versions = [v1];
+    }
+    return { items: versions };
+  });
+
+  app.get('/api/workflows/:id/versions/diff', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const q = req.query as { from?: string; to?: string };
+    if (!q.from || !q.to) {
+      return reply.code(400).send({ error: 'Query params "from" and "to" version IDs are required' });
+    }
+    const fromVer = await getWorkflowVersionById(ctx, id, q.from);
+    const toVer = await getWorkflowVersionById(ctx, id, q.to);
+    if (!fromVer || !toVer) {
+      return reply.code(404).send({ error: 'One or both versions not found' });
+    }
+    return { diff: diffWorkflowVersions(fromVer, toVer) };
+  });
+
+  app.post('/api/workflows/:id/versions/:versionId/rollback', async (req, reply) => {
+    const { id, versionId } = req.params as { id: string; versionId: string };
+    const rolled = await rollbackWorkflowToVersion(
+      ctx,
+      id,
+      versionId,
+      req.currentUser?.username ?? 'human'
+    );
+    if (!rolled) return reply.code(404).send({ error: 'Workflow or version not found' });
+    const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    return {
+      item: rowToWorkflow(updated!),
+      version: rolled.version,
+    };
+  });
+
+  // =========================================================================
+  // Workflow Automation: Cron Schedule, Incoming Webhook & Notifications
+  // =========================================================================
+  app.get('/api/workflows/:id/automation', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const row = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (!row) return reply.code(404).send({ error: 'Workflow not found' });
+
+    let webhookToken = row.webhookTokenEncrypted
+      ? decryptText(row.webhookTokenEncrypted, ctx.dataDir)
+      : '';
+    if (!webhookToken) {
+      webhookToken = generateWebhookToken();
+      await ctx.db
+        .update(workflows)
+        .set({ webhookTokenEncrypted: encryptText(webhookToken, ctx.dataDir) })
+        .where(eq(workflows.id, id))
+        .run();
+    }
+
+    const host = req.headers.host || `localhost:${process.env.PORT ?? 4000}`;
+    const proto = (req.headers['x-forwarded-proto'] as string) || 'http';
+    const webhookUrl = `${proto}://${host}/api/hooks/${id}`;
+
+    return {
+      settings: {
+        scheduleEnabled: Boolean(row.scheduleEnabled),
+        scheduleCron: row.scheduleCron || '',
+        webhookEnabled: Boolean(row.webhookEnabled),
+        webhookToken,
+        notifyWebhookUrl: row.notifyWebhookUrl || '',
+        notifyOn: (row.notifyOn || 'never') as NotifyOn,
+      },
+      webhookUrl,
+    };
+  });
+
+  app.put('/api/workflows/:id/automation', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const row = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (!row) return reply.code(404).send({ error: 'Workflow not found' });
+
+    const parsed = AutomationSettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+
+    const nextScheduleEnabled =
+      parsed.data.scheduleEnabled !== undefined
+        ? parsed.data.scheduleEnabled
+        : Boolean(row.scheduleEnabled);
+    const nextScheduleCron =
+      parsed.data.scheduleCron !== undefined ? parsed.data.scheduleCron.trim() : row.scheduleCron;
+
+    if (nextScheduleEnabled && !isValidCronExpression(nextScheduleCron)) {
+      return reply.code(400).send({
+        error: 'Invalid 5-field cron expression (expected e.g. "0 8 * * *" or "*/15 * * * *")',
+      });
+    }
+
+    let webhookTokenEnc = row.webhookTokenEncrypted;
+    if (!webhookTokenEnc) {
+      webhookTokenEnc = encryptText(generateWebhookToken(), ctx.dataDir);
+    }
+
+    await ctx.db
+      .update(workflows)
+      .set({
+        scheduleEnabled: nextScheduleEnabled,
+        scheduleCron: nextScheduleCron,
+        webhookEnabled:
+          parsed.data.webhookEnabled !== undefined
+            ? parsed.data.webhookEnabled
+            : Boolean(row.webhookEnabled),
+        webhookTokenEncrypted: webhookTokenEnc,
+        notifyWebhookUrl:
+          parsed.data.notifyWebhookUrl !== undefined
+            ? parsed.data.notifyWebhookUrl.trim()
+            : row.notifyWebhookUrl,
+        notifyOn: parsed.data.notifyOn ?? row.notifyOn,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(workflows.id, id))
+      .run();
+
+    const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    return {
+      settings: {
+        scheduleEnabled: Boolean(updated!.scheduleEnabled),
+        scheduleCron: updated!.scheduleCron,
+        webhookEnabled: Boolean(updated!.webhookEnabled),
+        webhookToken: updated!.webhookTokenEncrypted
+          ? decryptText(updated!.webhookTokenEncrypted, ctx.dataDir)
+          : '',
+        notifyWebhookUrl: updated!.notifyWebhookUrl,
+        notifyOn: updated!.notifyOn as NotifyOn,
+      },
+    };
+  });
+
+  app.post('/api/workflows/:id/automation/rotate-webhook-token', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const row = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (!row) return reply.code(404).send({ error: 'Workflow not found' });
+
+    const newToken = generateWebhookToken();
+    await ctx.db
+      .update(workflows)
+      .set({
+        webhookTokenEncrypted: encryptText(newToken, ctx.dataDir),
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(workflows.id, id))
+      .run();
+
+    return { webhookToken: newToken };
+  });
+
+  // Public Incoming Webhook Trigger Endpoint (authenticated via workflow's encrypted webhook token)
+  app.post('/api/hooks/:workflowId', async (req, reply) => {
+    const { workflowId } = req.params as { workflowId: string };
+    const row = await ctx.db.select().from(workflows).where(eq(workflows.id, workflowId)).get();
+    if (!row) return reply.code(404).send({ error: 'Workflow not found' });
+    if (!row.webhookEnabled) {
+      return reply.code(403).send({ error: 'Webhook trigger is disabled for this workflow' });
+    }
+
+    const expectedToken = row.webhookTokenEncrypted
+      ? decryptText(row.webhookTokenEncrypted, ctx.dataDir)
+      : '';
+    const q = req.query as { token?: string; env?: string };
+    const authHeader = String(req.headers.authorization ?? '');
+    const providedToken =
+      String(req.headers['x-webhook-token'] ?? '').trim() ||
+      (authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '') ||
+      String(q.token ?? '').trim();
+
+    if (!expectedToken || !providedToken || providedToken !== expectedToken) {
+      return reply.code(401).send({ error: 'Invalid or missing webhook token' });
+    }
+
+    const requestedEnv = (q.env?.toUpperCase() || row.defaultEnv || 'DEV') as EnvType;
+    const validEnv: EnvType = ['DEV', 'UAT', 'PROD'].includes(requestedEnv)
+      ? requestedEnv
+      : 'DEV';
+
+    try {
+      const execution = await startWorkflowExecution(ctx, {
+        workflowId,
+        env: validEnv,
+        mode: 'full',
+        confirmProd: validEnv === 'PROD' && row.reviewStatus === 'approved',
+        triggeredBy: 'webhook',
+        triggerType: 'webhook',
+        webhookPayload: req.body,
+      });
+      return reply.code(202).send({ ok: true, execution });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Portable JSON Export (secret-safe + optional strip Excel PII rows + bundled Custom Nodes)
@@ -256,7 +534,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const { bundle, nameOverride, connectionMap, importCustomNodesAsApproved } = parsed.data;
     const localConns = await listConnections(ctx, true);
 
-    // Build effective oldConnId -> localConnId mapping
     const effectiveConnMap = new Map<string, string>();
     for (const ref of bundle.connectionRefs) {
       if (connectionMap[ref.id]) {
@@ -271,7 +548,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       }
     }
 
-    // Import bundled Custom Nodes if missing on this machine
     const existingCustomNodes = await listCustomNodes(ctx);
     const customNodeIdMap = new Map<string, string>();
     const importedCustomNodes: CustomNodeDefinition[] = [];
@@ -304,7 +580,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       }
     }
 
-    // Remap connectionIds and customNodeIds inside graph
     const remappedGraph: WorkflowGraph = {
       nodes: bundle.workflow.graph.nodes.map((n) => {
         const cfg = structuredClone(n.data.config);
@@ -344,11 +619,19 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         reviewNote: hasPendingCustomNodes
           ? 'Imported with bundled custom nodes awaiting review'
           : '',
-        createdBy: 'imported',
+        createdBy: req.currentUser?.username ?? 'imported',
         createdAt: now,
         updatedAt: now,
       })
       .run();
+
+    await createWorkflowVersion(ctx, {
+      workflowId: id,
+      name: (nameOverride?.trim() || bundle.workflow.name).slice(0, 120),
+      graph: remappedGraph,
+      changeSummary: 'Imported from JSON bundle',
+      createdBy: req.currentUser?.username ?? 'imported',
+    });
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     return reply.code(201).send({
@@ -376,11 +659,19 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         defaultEnv: existing.defaultEnv,
         reviewStatus: existing.reviewStatus,
         reviewNote: existing.reviewNote,
-        createdBy: existing.createdBy,
+        createdBy: req.currentUser?.username ?? existing.createdBy,
         createdAt: now,
         updatedAt: now,
       })
       .run();
+
+    await createWorkflowVersion(ctx, {
+      workflowId: newId,
+      name: `${existing.name} (Copy)`,
+      graph: JSON.parse(existing.graphJson) as WorkflowGraph,
+      changeSummary: `Duplicated from "${existing.name}"`,
+      createdBy: req.currentUser?.username ?? 'human',
+    });
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, newId)).get();
     return reply.code(201).send({ item: rowToWorkflow(created!) });

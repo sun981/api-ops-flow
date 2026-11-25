@@ -10,6 +10,7 @@ import {
   type ExecutionMode,
   type ExecutionStreamEvent,
   type ExecutionSummary,
+  type TriggerType,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { executionItemLogs, executions } from '../db/schema.js';
@@ -21,10 +22,19 @@ import {
 } from '../engine/executor.js';
 import { generateExportReport } from '../services/excelService.js';
 
+const ExecutionModeEnum = z.enum([
+  'full',
+  'run_to_node',
+  'test_first_row',
+  'retry_failed',
+  'dry_run',
+  'resume_incomplete',
+]);
+
 const RunExecutionBodySchema = z.object({
   workflowId: z.string().min(1),
   env: EnvTypeSchema.default('DEV'),
-  mode: z.enum(['full', 'run_to_node', 'test_first_row', 'retry_failed']).default('full'),
+  mode: ExecutionModeEnum.default('full'),
   targetNodeId: z.string().optional(),
   parentExecutionId: z.string().optional(),
   confirmProd: z.boolean().optional().default(false),
@@ -45,6 +55,8 @@ function rowToSummary(row: typeof executions.$inferSelect): ExecutionSummary {
     mode: row.mode as ExecutionMode,
     targetNodeId: row.targetNodeId,
     parentExecutionId: row.parentExecutionId,
+    triggeredBy: row.triggeredBy,
+    triggerType: (row.triggerType || 'manual') as TriggerType,
     status: row.status as ExecutionSummary['status'],
     totalItems: row.totalItems,
     successCount: row.successCount,
@@ -62,7 +74,7 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     const parsed = z
       .object({
         graph: WorkflowGraphSchema,
-        mode: z.enum(['full', 'run_to_node', 'test_first_row', 'retry_failed']).default('full'),
+        mode: ExecutionModeEnum.default('full'),
         targetNodeId: z.string().optional(),
       })
       .safeParse(req.body);
@@ -76,7 +88,11 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply.code(400).send({ error: parsed.error.flatten() });
     }
     try {
-      const execution = await startWorkflowExecution(ctx, parsed.data);
+      const execution = await startWorkflowExecution(ctx, {
+        ...parsed.data,
+        triggeredBy: req.currentUser?.username ?? 'human',
+        triggerType: 'manual',
+      });
       return reply.code(202).send({ execution });
     } catch (err) {
       const typedErr = err as Error & { statusCode?: number; prodRisk?: unknown };
@@ -120,7 +136,6 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply;
     }
 
-    // Replay buffered events so client never misses fast events
     for (const ev of handle.events) {
       writeEvent(ev);
     }
@@ -156,9 +171,9 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       .all();
 
     const filtered = rows
-      .filter((r) => (!q.workflowId || r.workflowId === q.workflowId))
-      .filter((r) => (!q.env || r.env === q.env))
-      .filter((r) => (!q.status || r.status === q.status))
+      .filter((r) => !q.workflowId || r.workflowId === q.workflowId)
+      .filter((r) => !q.env || r.env === q.env)
+      .filter((r) => !q.status || r.status === q.status)
       .slice(0, limit);
 
     return { items: filtered.map(rowToSummary) };
@@ -171,7 +186,6 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     return { item: detail };
   });
 
-  // Inline edit a failed item's payload/original row prior to clicking "Retry Failed Only"
   app.patch('/api/executions/:id/items/:itemId', async (req, reply) => {
     const { id, itemId } = req.params as { id: string; itemId: string };
     const parsed = PatchItemBodySchema.safeParse(req.body);

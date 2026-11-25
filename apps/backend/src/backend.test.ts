@@ -5,6 +5,7 @@ import Fastify from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from './server.js';
 import { DEMO_CONNECTION_ID, DEMO_WORKFLOW_ID } from './db/seed.js';
+import { matchesCronExpression } from './services/schedulerService.js';
 
 describe('@api-ops/backend E2E integration', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-test-'));
@@ -789,5 +790,439 @@ describe('@api-ops/backend E2E integration', () => {
     expect(stepCOut.body.data.assignedRole).toBe('ROLE_OPS');
     expect(stepCOut.body.data.ownerEmail).toBe('loop.full@company.th');
     expect(stepCOut.body.data.tag).toBe('TAG_ROLE_OPS');
+
+    // Verify Multi-Step Audit Timeline captured BOTH HTTP calls (Step A & Step C) in itemLogs[0].steps!
+    const fullWithItems = fullLoopDetail as unknown as {
+      itemLogs: Array<{ steps?: Array<{ nodeId: string; httpMethod: string; httpStatus: number }> }>;
+    };
+    expect(fullWithItems.itemLogs[0].steps).toHaveLength(2);
+    expect(fullWithItems.itemLogs[0].steps![0].nodeId).toBe('http_step_a');
+    expect(fullWithItems.itemLogs[0].steps![0].httpStatus).toBe(201);
+    expect(fullWithItems.itemLogs[0].steps![1].nodeId).toBe('http_step_c');
+    expect(fullWithItems.itemLogs[0].steps![1].httpStatus).toBe(200);
+  });
+
+  it('supports Switch, Set Fields with Pipe Filters, Wait, Sticky Note, Mute, Pin Data, Dry-Run, Resume Incomplete, Versions/Diff/Rollback, Webhook Trigger & Cron', async () => {
+    // 1. Create workflow using Sticky Note + Set Fields + Wait + Switch + Muted HTTP + Pinned HTTP
+    const createRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Power Nodes & Automation Pipeline',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'note_doc',
+              type: 'sticky_note',
+              position: { x: 0, y: 0 },
+              data: { label: 'Doc', config: { title: 'Note', text: 'Should never run', color: 'amber' } },
+            },
+            {
+              id: 'form_in',
+              type: 'manual_form',
+              position: { x: 40, y: 120 },
+              data: {
+                label: 'Input Form',
+                config: {
+                  mode: 'form',
+                  fields: [
+                    { name: 'rawEmail', label: 'Email', type: 'string', value: '  Power.User@CORP.TH  ' },
+                    { name: 'tier', label: 'Tier', type: 'string', value: 'VIP' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'set_norm',
+              type: 'set_fields',
+              position: { x: 260, y: 120 },
+              data: {
+                label: 'Normalize Fields',
+                config: {
+                  keepExisting: true,
+                  fields: [
+                    { key: 'email', value: '{{input.rawEmail | trim | lower}}', valueType: 'string' },
+                    { key: 'tierUpper', value: '{{input.tier | upper}}', valueType: 'string' },
+                    { key: 'dept', value: '{{input.missingDept | default("DEPT_VIP")}}', valueType: 'string' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'wait_short',
+              type: 'wait',
+              position: { x: 480, y: 120 },
+              data: { label: 'Short Pause', config: { delayMs: 10, note: 'Rate limit' } },
+            },
+            {
+              id: 'sw_tier',
+              type: 'switch',
+              position: { x: 700, y: 120 },
+              data: {
+                label: 'Route by Tier',
+                config: {
+                  valueExpression: '{{input.tierUpper}}',
+                  cases: [
+                    { id: 'case_vip', label: 'VIP', operator: 'eq', value: 'VIP' },
+                    { id: 'case_std', label: 'Standard', operator: 'eq', value: 'STD' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'http_muted',
+              type: 'http_request',
+              position: { x: 920, y: 60 },
+              data: {
+                label: 'Muted Step',
+                disabled: true,
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+            {
+              id: 'http_pinned',
+              type: 'http_request',
+              position: { x: 1140, y: 60 },
+              data: {
+                label: 'Pinned Step',
+                pinnedOutput: { ok: true, status: 201, body: { data: { id: 'usr_pinned_999' } } },
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+            {
+              id: 'http_std_branch',
+              type: 'http_request',
+              position: { x: 920, y: 240 },
+              data: {
+                label: 'Standard Branch (Pruned)',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e1', source: 'form_in', target: 'set_norm' },
+            { id: 'e2', source: 'set_norm', target: 'wait_short' },
+            { id: 'e3', source: 'wait_short', target: 'sw_tier' },
+            { id: 'e4', source: 'sw_tier', sourceHandle: 'case_vip', target: 'http_muted' },
+            { id: 'e5', source: 'http_muted', target: 'http_pinned' },
+            { id: 'e6', source: 'sw_tier', sourceHandle: 'case_std', target: 'http_std_branch' },
+          ],
+        },
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const wfId = createRes.json().item.id as string;
+
+    const usersBefore = mockUsers.length;
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const detail = (await waitForExecutionDone(runRes.json().execution.id)) as {
+      status: string;
+      nodeRuns: Array<{ nodeId: string; status: string; output: Record<string, unknown> }>;
+    };
+    expect(detail.status).toBe('completed');
+    // Zero HTTP requests actually hit mockServer because http_muted is muted, http_pinned is pinned, and http_std_branch was pruned by Switch!
+    expect(mockUsers.length).toBe(usersBefore);
+    expect(detail.nodeRuns.some((r) => r.nodeId === 'note_doc')).toBe(false);
+    expect(detail.nodeRuns.some((r) => r.nodeId === 'http_std_branch')).toBe(false);
+    expect(detail.nodeRuns.find((r) => r.nodeId === 'set_norm')!.output.email).toBe('power.user@corp.th');
+    expect(detail.nodeRuns.find((r) => r.nodeId === 'set_norm')!.output.dept).toBe('DEPT_VIP');
+    expect(detail.nodeRuns.find((r) => r.nodeId === 'http_muted')!.status).toBe('skipped');
+    expect(
+      (detail.nodeRuns.find((r) => r.nodeId === 'http_pinned')!.output as { body: { data: { id: string } } }).body.data.id
+    ).toBe('usr_pinned_999');
+
+    // 2. Dry-Run Preview on PROD succeeds WITHOUT confirmProd and sends ZERO HTTP requests!
+    const dryRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: DEMO_WORKFLOW_ID, env: 'PROD', mode: 'dry_run', confirmProd: false },
+    });
+    expect(dryRes.statusCode).toBe(202);
+    const dryDetail = (await waitForExecutionDone(dryRes.json().execution.id)) as {
+      status: string;
+      totalItems: number;
+      itemLogs: Array<{ httpStatus: number; requestUrl: string; maskedHeaders: Record<string, string> }>;
+    };
+    expect(dryDetail.status).toBe('completed');
+    expect(dryDetail.totalItems).toBe(4);
+    expect(dryDetail.itemLogs[0].httpStatus).toBe(0);
+    expect(dryDetail.itemLogs[0].maskedHeaders['X-API-Key']).toContain('****');
+
+    // 3. Checkpoint Resume (mode: 'resume_incomplete') skips previously succeeded itemIndex rows!
+    const resumeWfRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Resume Checkpoint Test',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'ex_r',
+              type: 'excel_input',
+              position: { x: 40, y: 100 },
+              data: {
+                label: 'Rows',
+                config: {
+                  columns: ['email'],
+                  rows: [
+                    { email: 'resume.ok1@corp.th' },
+                    { email: 'not-an-email' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'lp_r',
+              type: 'loop',
+              position: { x: 260, y: 100 },
+              data: { label: 'Loop', config: { concurrency: 1, delayMs: 0, stopOnConsecutiveErrors: 5 } },
+            },
+            {
+              id: 'ht_r',
+              type: 'http_request',
+              position: { x: 480, y: 100 },
+              data: {
+                label: 'POST',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/users',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 're1', source: 'ex_r', target: 'lp_r' },
+            { id: 're2', source: 'lp_r', sourceHandle: 'item', target: 'ht_r' },
+          ],
+        },
+      },
+    });
+    const resumeWfId = resumeWfRes.json().item.id as string;
+    const firstPass = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: resumeWfId, env: 'DEV', mode: 'full' },
+    });
+    const firstExecId = firstPass.json().execution.id as string;
+    const firstDetail = await waitForExecutionDone(firstExecId);
+    expect(firstDetail.successCount).toBe(1);
+    expect(firstDetail.failedCount).toBe(1);
+
+    // Now fix row 2 in graph and run mode: 'resume_incomplete' -> must SKIP row 1 and ONLY execute row 2!
+    const fixedGraph = structuredClone(resumeWfRes.json().item.graph);
+    fixedGraph.nodes[0].data.config.rows[1].email = 'resume.ok2@corp.th';
+    const resumePass = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: resumeWfId,
+        env: 'DEV',
+        mode: 'resume_incomplete',
+        parentExecutionId: firstExecId,
+        graphOverride: fixedGraph,
+      },
+    });
+    expect(resumePass.statusCode).toBe(202);
+    const resumeDetail = await waitForExecutionDone(resumePass.json().execution.id);
+    expect(resumeDetail.status).toBe('completed');
+    expect(resumeDetail.skippedCount).toBe(1);
+    expect(resumeDetail.totalItems).toBe(1);
+    expect(resumeDetail.successCount).toBe(1);
+
+    // 4. Workflow Versioning, Diff & Rollback
+    const updateRes = await backend.app.inject({
+      method: 'PUT',
+      url: `/api/workflows/${wfId}`,
+      payload: {
+        name: 'Power Nodes v2',
+        changeSummary: 'Renamed workflow for v2',
+      },
+    });
+    expect(updateRes.statusCode).toBe(200);
+
+    const versRes = await backend.app.inject({ method: 'GET', url: `/api/workflows/${wfId}/versions` });
+    const vers = versRes.json().items as Array<{ id: string; versionNumber: number; name: string }>;
+    expect(vers.length).toBeGreaterThanOrEqual(2);
+    const v1 = vers.find((v) => v.versionNumber === 1)!;
+    const v2 = vers.find((v) => v.versionNumber === 2)!;
+
+    const diffRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/versions/diff?from=${v1.id}&to=${v2.id}`,
+    });
+    expect(diffRes.statusCode).toBe(200);
+    expect(diffRes.json().diff.fromVersion).toBe(1);
+    expect(diffRes.json().diff.toVersion).toBe(2);
+
+    const rbRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wfId}/versions/${v1.id}/rollback`,
+    });
+    expect(rbRes.statusCode).toBe(200);
+    expect(rbRes.json().item.name).toBe('Power Nodes & Automation Pipeline');
+    expect(rbRes.json().version.versionNumber).toBe(3);
+
+    // 5. Cron Matcher + Incoming Webhook Trigger
+    expect(matchesCronExpression('*/15 * * * *', new Date(2026, 5, 1, 10, 30))).toBe(true);
+    expect(matchesCronExpression('*/15 * * * *', new Date(2026, 5, 1, 10, 31))).toBe(false);
+    expect(matchesCronExpression('0 8 * * 1-5', new Date(2026, 5, 1, 8, 0))).toBe(true); // Mon
+
+    const autoGet = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/automation`,
+    });
+    const whToken = autoGet.json().settings.webhookToken as string;
+    expect(whToken).toMatch(/^whk_/);
+
+    await backend.app.inject({
+      method: 'PUT',
+      url: `/api/workflows/${wfId}/automation`,
+      payload: { webhookEnabled: true, scheduleEnabled: true, scheduleCron: '0 8 * * *' },
+    });
+
+    const badHook = await backend.app.inject({
+      method: 'POST',
+      url: `/api/hooks/${wfId}`,
+      headers: { 'x-webhook-token': 'wrong-token' },
+      payload: { rawEmail: 'hook@corp.th' },
+    });
+    expect(badHook.statusCode).toBe(401);
+
+    const goodHook = await backend.app.inject({
+      method: 'POST',
+      url: `/api/hooks/${wfId}`,
+      headers: { 'x-webhook-token': whToken },
+      payload: { rawEmail: '  HOOK.CALL@CORP.TH  ' },
+    });
+    expect(goodHook.statusCode).toBe(202);
+    const hookDetail = (await waitForExecutionDone(goodHook.json().execution.id)) as {
+      triggerType: string;
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+    };
+    expect(hookDetail.triggerType).toBe('webhook');
+    expect(hookDetail.nodeRuns.find((r) => r.nodeId === 'set_norm')!.output.email).toBe(
+      'hook.call@corp.th'
+    );
+  });
+
+  it('enforces opt-in Multi-User Auth & RBAC (401 unauth, operator 403 on mutations, admin full access)', async () => {
+    // 1. Create an operator user while auth is still disabled
+    const createOp = await backend.app.inject({
+      method: 'POST',
+      url: '/api/users',
+      payload: {
+        username: 'ops_user',
+        displayName: 'Ops Runner',
+        password: 'opspassword',
+        role: 'operator',
+      },
+    });
+    expect(createOp.statusCode).toBe(201);
+
+    // 2. Enable Authentication & RBAC
+    const enableRes = await backend.app.inject({
+      method: 'PUT',
+      url: '/api/auth/settings',
+      payload: { authEnabled: true },
+    });
+    expect(enableRes.statusCode).toBe(200);
+
+    try {
+      // Unauthenticated API access -> 401
+      const unauthWf = await backend.app.inject({ method: 'GET', url: '/api/workflows' });
+      expect(unauthWf.statusCode).toBe(401);
+
+      // Operator login -> can READ workflows (200), CANNOT create workflows (403)
+      const opLogin = await backend.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'ops_user', password: 'opspassword' },
+      });
+      expect(opLogin.statusCode).toBe(200);
+      const opToken = opLogin.json().token as string;
+
+      const opRead = await backend.app.inject({
+        method: 'GET',
+        url: '/api/workflows',
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opRead.statusCode).toBe(200);
+
+      const opMutate = await backend.app.inject({
+        method: 'POST',
+        url: '/api/workflows',
+        headers: { authorization: `Bearer ${opToken}` },
+        payload: { name: 'Forbidden', graph: { nodes: [], edges: [] } },
+      });
+      expect(opMutate.statusCode).toBe(403);
+
+      // Admin login -> full access (can manage users & create workflows)
+      const adminLogin = await backend.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'admin', password: 'admin1234' },
+      });
+      expect(adminLogin.statusCode).toBe(200);
+      const adminToken = adminLogin.json().token as string;
+
+      const adminUsers = await backend.app.inject({
+        method: 'GET',
+        url: '/api/users',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(adminUsers.statusCode).toBe(200);
+      expect(adminUsers.json().items.length).toBeGreaterThanOrEqual(2);
+
+      // Disable auth back cleanly
+      const disableRes = await backend.app.inject({
+        method: 'PUT',
+        url: '/api/auth/settings',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { authEnabled: false },
+      });
+      expect(disableRes.statusCode).toBe(200);
+    } finally {
+      // Ensure auth is disabled even if an assertion failed
+      const adminLogin = await backend.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'admin', password: 'admin1234' },
+      });
+      const tok = adminLogin.json().token as string;
+      await backend.app.inject({
+        method: 'PUT',
+        url: '/api/auth/settings',
+        headers: { authorization: `Bearer ${tok}` },
+        payload: { authEnabled: false },
+      });
+    }
   });
 });

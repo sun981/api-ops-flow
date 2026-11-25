@@ -7,14 +7,18 @@ import {
   describeExpressionReferences,
   detectCandidateDataPaths,
   evaluateIfCondition,
+  evaluateSwitchNode,
   extractFieldsFromSample,
   getByPath,
   getNextNodeNumber,
+  resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
+  resolveTemplatePreservingType,
   resolveTemplateString,
   setByPath,
   splitTemplateSegments,
+  validateWorkflowGraph,
 } from './index.js';
 
 describe('@api-ops/shared', () => {
@@ -472,5 +476,105 @@ describe('@api-ops/shared', () => {
     expect(
       resolveTemplateString('/api/v1/users/{{#2.body.data.id}}/roles?dept={{#1.dept}}', ctx)
     ).toBe('/api/v1/users/usr_55/roles?dept=IT');
+  });
+
+  it('evaluates expression pipe filters, {{now}}, Switch routing, StickyNote exclusion, and Pre-Flight Graph Validation', () => {
+    const ctx = {
+      input: {
+        email: '  Alice.Wong@CORP.TH  ',
+        tags: 'admin,ops,lead',
+        emptyField: '',
+        amountStr: '42.5',
+        createdAt: '2026-06-15T14:30:00Z',
+        role: 'ROLE_OPS',
+      },
+    };
+
+    expect(resolveTemplateString('{{input.email | trim | lower}}', ctx)).toBe('alice.wong@corp.th');
+    expect(resolveTemplateString('{{input.email | trim | upper}}', ctx)).toBe('ALICE.WONG@CORP.TH');
+    expect(resolveTemplateString('{{input.emptyField | default("N/A")}}', ctx)).toBe('N/A');
+    expect(resolveTemplatePreservingType('{{input.amountStr | number}}', ctx)).toBe(42.5);
+    expect(resolveExpressionValue('{{input.tags | split(",") | length}}', ctx)).toBe(3);
+    expect(resolveExpressionValue('{{input.tags | split(",") | first | upper}}', ctx)).toBe('ADMIN');
+    expect(resolveExpressionValue('{{input.tags | split(",") | join(" | ")}}', ctx)).toBe(
+      'admin | ops | lead'
+    );
+    expect(resolveTemplateString('{{input.createdAt | date("YYYY-MM-DD")}}', ctx)).toBe('2026-06-15');
+    expect(resolveTemplateString('{{now | date("YYYY")}}', ctx)).toMatch(/^\d{4}$/);
+
+    // Switch multi-branch router
+    const swMatched = evaluateSwitchNode(
+      {
+        valueExpression: '{{input.role}}',
+        cases: [
+          { id: 'case_1', label: 'Admin', operator: 'eq', value: 'ROLE_ADMIN' },
+          { id: 'case_2', label: 'Ops', operator: 'eq', value: 'ROLE_OPS' },
+        ],
+      },
+      ctx
+    );
+    expect(swMatched.matchedHandle).toBe('case_2');
+    expect(swMatched.matchedLabel).toBe('Ops');
+
+    const swFallback = evaluateSwitchNode(
+      {
+        valueExpression: '{{input.role}}',
+        cases: [{ id: 'case_1', label: 'Admin', operator: 'eq', value: 'ROLE_ADMIN' }],
+      },
+      ctx
+    );
+    expect(swFallback.matchedHandle).toBe('default');
+
+    // Sticky notes are excluded from #1..#N numbering
+    const numbered = resolveNodeNumbers(
+      [
+        { id: 'note_1', type: 'sticky_note', position: { x: 0, y: 0 } },
+        { id: 'form_1', type: 'manual_form', position: { x: 100, y: 0 } },
+        { id: 'http_1', type: 'http_request', position: { x: 300, y: 0 } },
+      ],
+      [{ source: 'form_1', target: 'http_1' }]
+    );
+    expect(numbered.note_1).toBeUndefined();
+    expect(numbered.form_1).toBe(1);
+    expect(numbered.http_1).toBe(2);
+
+    // Pre-Flight Graph Validation detects broken variables, missing connection, unbound custom node, empty loop
+    const issues = validateWorkflowGraph(
+      [
+        { id: 'note_1', type: 'sticky_note', label: 'Doc', config: { text: '{{ghost_node.x}}' } },
+        {
+          id: 'http_bad',
+          type: 'http_request',
+          label: 'Bad HTTP',
+          config: {
+            connectionId: 'missing_conn',
+            method: 'POST',
+            path: '/users/{{non_existent_node.id}}',
+            bodyMode: 'none',
+          },
+        },
+        {
+          id: 'loop_empty',
+          type: 'loop',
+          label: 'Empty Loop',
+          config: {},
+        },
+        {
+          id: 'cnode_empty',
+          type: 'custom_node',
+          label: 'Unbound Custom',
+          config: { customNodeId: '' },
+        },
+      ],
+      [],
+      { connectionIds: new Set(['conn_demo']) }
+    );
+    const codes = new Set(issues.map((i) => i.code));
+    expect(codes.has('missing_connection')).toBe(true);
+    expect(codes.has('broken_variable')).toBe(true);
+    expect(codes.has('missing_loop_body')).toBe(true);
+    expect(codes.has('unbound_custom_node')).toBe(true);
+    // Sticky notes must never trigger validation errors
+    expect(issues.some((i) => i.nodeId === 'note_1')).toBe(false);
   });
 });

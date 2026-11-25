@@ -9,6 +9,7 @@ import {
   CustomNodeInstanceConfigSchema,
   deriveFlowOutput,
   evaluateIfCondition,
+  evaluateSwitchNode,
   ExcelInputConfigSchema,
   ExportExcelConfigSchema,
   FieldMapperConfigSchema,
@@ -22,14 +23,20 @@ import {
   resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
+  SetFieldsConfigSchema,
+  SwitchConfigSchema,
+  WaitConfigSchema,
   type EnvType,
   type ExecutionDetail,
   type ExecutionItemLog,
   type ExecutionMode,
   type ExecutionNodeRun,
+  type ExecutionStepLog,
   type ExecutionStreamEvent,
   type ExecutionSummary,
   type HttpRequestConfig,
+  type SetFieldsConfig,
+  type TriggerType,
   type WorkflowGraph,
   type WorkflowNode,
 } from '@api-ops/shared';
@@ -44,6 +51,7 @@ import { buildFullUrl, resolveConnectionForExecution } from '../services/connect
 import { runUserCode } from '../services/codeRunner.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateExportReport } from '../services/excelService.js';
+import { sendExecutionNotification } from '../services/schedulerService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
 
 interface ActiveRunHandle {
@@ -103,6 +111,65 @@ export interface StartExecutionParams {
   parentExecutionId?: string;
   confirmProd?: boolean;
   graphOverride?: WorkflowGraph;
+  triggeredBy?: string | null;
+  triggerType?: TriggerType;
+  webhookPayload?: unknown;
+}
+
+function setNestedPathValue(target: Record<string, unknown>, pathStr: string, value: unknown): void {
+  const parts = pathStr.split('.').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return;
+  let curr: Record<string, unknown> = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (typeof curr[key] !== 'object' || curr[key] === null || Array.isArray(curr[key])) {
+      curr[key] = {};
+    }
+    curr = curr[key] as Record<string, unknown>;
+  }
+  curr[parts[parts.length - 1]] = value;
+}
+
+function applySetFields(
+  cfg: SetFieldsConfig,
+  baseInput: unknown,
+  runtimeContext: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> =
+    cfg.keepExisting && baseInput && typeof baseInput === 'object' && !Array.isArray(baseInput)
+      ? structuredClone(baseInput as Record<string, unknown>)
+      : {};
+
+  for (const field of cfg.fields) {
+    const key = field.key.trim();
+    if (!key) continue;
+    let val: unknown;
+    switch (field.valueType) {
+      case 'string':
+        val = resolveTemplateString(field.value, runtimeContext);
+        break;
+      case 'number': {
+        const s = resolveTemplateString(field.value, runtimeContext).trim();
+        const n = Number(s);
+        val = Number.isNaN(n) ? null : n;
+        break;
+      }
+      case 'boolean': {
+        const s = resolveTemplateString(field.value, runtimeContext).trim().toLowerCase();
+        val = ['true', '1', 'yes', 'y'].includes(s);
+        break;
+      }
+      case 'json':
+        val = resolveJsonTemplate(field.value, runtimeContext);
+        break;
+      case 'auto':
+      default:
+        val = resolveTemplatePreservingType(field.value, runtimeContext);
+        break;
+    }
+    setNestedPathValue(result, key, val);
+  }
+  return result;
 }
 
 interface ItemInputEntry {
@@ -239,9 +306,19 @@ function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']):
 }
 
 export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targetNodeId?: string) {
-  let activeIds = new Set(graph.nodes.map((n) => n.id));
+  if (mode === 'dry_run') {
+    return {
+      hasMutatingRequests: false,
+      mutatingActions: [],
+      estimatedRows: 0,
+    };
+  }
+  let activeIds = new Set(
+    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
+  );
   if (mode === 'run_to_node' && targetNodeId) {
-    activeIds = getUpstreamAncestors(graph, targetNodeId);
+    const ancestors = getUpstreamAncestors(graph, targetNodeId);
+    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
   }
   const mutatingNodes = graph.nodes.filter((n) => {
     if (!activeIds.has(n.id) || n.type !== 'http_request') return false;
@@ -307,8 +384,8 @@ export async function startWorkflowExecution(
     }
   }
 
-  // Enforce PROD confirmation on backend as well
-  if (params.env === 'PROD' && !params.confirmProd) {
+  // Enforce PROD confirmation on backend as well (skip for dry_run since no HTTP requests are sent)
+  if (params.env === 'PROD' && !params.confirmProd && params.mode !== 'dry_run') {
     const risk = inspectProdRisk(graph, params.mode, params.targetNodeId);
     if (risk.hasMutatingRequests) {
       const err = new Error('Production execution requires explicit confirmation') as Error & {
@@ -323,6 +400,8 @@ export async function startWorkflowExecution(
 
   const executionId = `exec_${nanoid(12)}`;
   const startedAt = new Date().toISOString();
+  const triggeredBy = params.triggeredBy ?? 'human';
+  const triggerType: TriggerType = params.triggerType ?? 'manual';
 
   const summary: ExecutionSummary = {
     id: executionId,
@@ -332,6 +411,8 @@ export async function startWorkflowExecution(
     mode: params.mode,
     targetNodeId: params.targetNodeId ?? null,
     parentExecutionId: params.parentExecutionId ?? null,
+    triggeredBy,
+    triggerType,
     status: 'running',
     totalItems: 0,
     successCount: 0,
@@ -353,6 +434,8 @@ export async function startWorkflowExecution(
       mode: summary.mode,
       targetNodeId: summary.targetNodeId,
       parentExecutionId: summary.parentExecutionId,
+      triggeredBy,
+      triggerType,
       status: summary.status,
       totalItems: 0,
       successCount: 0,
@@ -369,7 +452,7 @@ export async function startWorkflowExecution(
   runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
 
   // Fire async execution loop in background while immediately returning executionId for SSE subscription
-  void executeGraphAsync(ctx, graph, summary, handle.abortController.signal);
+  void executeGraphAsync(ctx, graph, summary, handle.abortController.signal, params.webhookPayload);
 
   return summary;
 }
@@ -379,7 +462,8 @@ async function executeHttpRequestNode(
   node: WorkflowNode,
   env: EnvType,
   runtimeContext: Record<string, unknown>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  dryRun = false
 ): Promise<{
   ok: boolean;
   status: number | null;
@@ -435,6 +519,31 @@ async function executeHttpRequestNode(
   }
 
   const maskedHeaders = maskHeadersForAudit(finalHeaders, resolvedConn.secretHeaderKeys);
+
+  // Dry-Run Preview Mode: resolve everything cleanly WITHOUT sending any HTTP request!
+  if (dryRun) {
+    return {
+      ok: true,
+      status: 0,
+      body: {
+        _dryRun: true,
+        wouldSend: {
+          method: cfg.method,
+          url,
+          headers: maskedHeaders,
+          body: requestBody ?? null,
+        },
+      },
+      headers: {},
+      durationMs: 0,
+      method: cfg.method,
+      url,
+      maskedHeaders,
+      requestBody,
+      errorMessage: null,
+    };
+  }
+
   const maxAttempts = 1 + (cfg.retries ?? 0);
 
   let lastResult = {
@@ -523,8 +632,29 @@ async function executeHttpRequestNode(
       signal.removeEventListener('abort', onParentAbort);
     }
 
+    // Smart Retry: only retry on transient network errors, HTTP 429, or 5xx server errors
+    const isTransient =
+      lastResult.status === null || lastResult.status === 429 || lastResult.status >= 500;
+    if (!isTransient) break;
+
     if (attempt < maxAttempts - 1 && !signal.aborted) {
-      await sleep(cfg.retryDelayMs ?? 1000, signal);
+      let waitMs = Math.min(
+        30000,
+        (cfg.retryDelayMs ?? 1000) * Math.pow(2, attempt) + Math.floor(Math.random() * 200)
+      );
+      const retryAfter = lastResult.headers['retry-after'] ?? lastResult.headers['Retry-After'];
+      if (retryAfter) {
+        const asSec = Number(retryAfter);
+        if (!Number.isNaN(asSec) && asSec >= 0) {
+          waitMs = Math.min(30000, asSec * 1000);
+        } else {
+          const parsedDate = Date.parse(retryAfter);
+          if (!Number.isNaN(parsedDate)) {
+            waitMs = Math.max(0, Math.min(30000, parsedDate - Date.now()));
+          }
+        }
+      }
+      await sleep(waitMs, signal);
     }
   }
 
@@ -535,7 +665,8 @@ async function executeGraphAsync(
   ctx: DbContext,
   graph: WorkflowGraph,
   summary: ExecutionSummary,
-  signal: AbortSignal
+  signal: AbortSignal,
+  webhookPayload?: unknown
 ): Promise<void> {
   const executionId = summary.id;
   const nodeOutputs: Record<string, unknown> = {};
@@ -543,20 +674,27 @@ async function executeGraphAsync(
   const topFlowOutputs = new Map<string, unknown>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const executableNodes = graph.nodes.filter((n) => n.type !== 'sticky_note');
+  const executableNodeIds = new Set(executableNodes.map((n) => n.id));
+  const executableEdges = graph.edges.filter(
+    (e) => executableNodeIds.has(e.source) && executableNodeIds.has(e.target)
+  );
+  const execGraph: WorkflowGraph = { nodes: executableNodes, edges: executableEdges };
+  const nodeById = new Map(executableNodes.map((n) => [n.id, n]));
   const nodeNumberById = resolveNodeNumbers(
-    graph.nodes.map((n) => ({
+    executableNodes.map((n) => ({
       id: n.id,
       type: n.type,
       position: n.position,
       nodeNumber: n.data.nodeNumber,
     })),
-    graph.edges
+    executableEdges
   );
 
   const buildTopContext = (flowInput: unknown): Record<string, unknown> => ({
     ...nodeOutputs,
     $node: topDollarNode,
+    ...(webhookPayload !== undefined ? { webhook: webhookPayload, trigger: webhookPayload } : {}),
     ...(flowInput !== undefined ? { input: flowInput, $input: flowInput } : {}),
   });
 
@@ -585,13 +723,13 @@ async function executeGraphAsync(
   try {
     // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
     const loopScopes = analyzeLoopScopes(
-      graph.nodes.map((n) => ({
+      executableNodes.map((n) => ({
         id: n.id,
         type: n.type,
         label: n.data.label,
         config: n.data.config,
       })),
-      graph.edges
+      executableEdges
     );
     const loopScopeMap = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
     const allLoopBodyNodeIds = new Set<string>();
@@ -604,8 +742,8 @@ async function executeGraphAsync(
     // If run_to_node, compute allowed node set (works both top-level and inside loops!)
     const allowedNodeIds =
       summary.mode === 'run_to_node' && summary.targetNodeId
-        ? getUpstreamAncestors(graph, summary.targetNodeId)
-        : new Set(graph.nodes.map((n) => n.id));
+        ? getUpstreamAncestors(execGraph, summary.targetNodeId)
+        : new Set(executableNodes.map((n) => n.id));
 
     // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
@@ -691,6 +829,34 @@ async function executeGraphAsync(
               ? (item as Record<string, unknown>)
               : { value: item }),
         }));
+
+        // Checkpoint Resume: skip itemIndex values that already succeeded in parentExecutionId
+        if (depth === 0 && summary.mode === 'resume_incomplete' && summary.parentExecutionId) {
+          const prevLogs = await ctx.db
+            .select()
+            .from(executionItemLogs)
+            .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
+            .all();
+          const matchingSuccess = prevLogs.filter(
+            (r) => r.status === 'success' && r.loopNodeId === loopNode.id
+          );
+          const successRows =
+            matchingSuccess.length > 0
+              ? matchingSuccess
+              : prevLogs.filter((r) => r.status === 'success');
+          const doneIndices = new Set(successRows.map((r) => r.itemIndex));
+          const beforeCount = entries.length;
+          entries = entries.filter((e) => !doneIndices.has(e.itemIndex));
+          const skippedNow = beforeCount - entries.length;
+          if (skippedNow > 0) {
+            summary.skippedCount += skippedNow;
+            await ctx.db
+              .update(executions)
+              .set({ skippedCount: summary.skippedCount })
+              .where(eq(executions.id, executionId))
+              .run();
+          }
+        }
       }
 
       const scope = loopScopeMap.get(loopNode.id);
@@ -711,10 +877,10 @@ async function executeGraphAsync(
         .run();
 
       const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
-      const bodyNodes = graph.nodes.filter(
+      const bodyNodes = executableNodes.filter(
         (n) => directBodyIds.has(n.id) && allowedNodeIds.has(n.id)
       );
-      const bodyEdges = graph.edges.filter(
+      const bodyEdges = executableEdges.filter(
         (e) =>
           directBodyIds.has(e.source) &&
           directBodyIds.has(e.target) &&
@@ -772,6 +938,7 @@ async function executeGraphAsync(
 
         const iterSkipped = new Set<string>();
         const iterDisabledEdges = new Set<string>();
+        const stepLogs: ExecutionStepLog[] = [];
         let lastHttp: Awaited<ReturnType<typeof executeHttpRequestNode>> | null = null;
         let itemFailed = false;
         let itemError: string | null = null;
@@ -783,7 +950,7 @@ async function executeGraphAsync(
           if (iterSkipped.has(bNode.id)) continue;
 
           // Transitive branch pruning: skip if not directly fed by Loop and ALL incoming body edges are skipped/disabled
-          const directFromLoop = graph.edges.some(
+          const directFromLoop = executableEdges.some(
             (e) => e.source === loopNode.id && e.sourceHandle !== 'done' && e.target === bNode.id
           );
           const incomingInBody = bodyEdges.filter((e) => e.target === bNode.id);
@@ -809,6 +976,52 @@ async function executeGraphAsync(
               : entry.item;
           iterContext.input = stepInput;
           iterContext.$input = stepInput;
+
+          // Muted / Disabled Node: bypass cleanly while forwarding stepInput downstream
+          if (bNode.data.disabled) {
+            recordIterOutput(bNode, stepInput ?? { muted: true }, stepInput);
+            bumpNestedStat(bNode.id, false, stepInput ?? { muted: true });
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: 0,
+              dataPreview: 'Muted (bypassed)',
+            });
+            continue;
+          }
+
+          // Pinned Sample Data (DEV/UAT only — NEVER short-circuits PROD!)
+          if (bNode.data.pinnedOutput !== undefined && summary.env !== 'PROD') {
+            const pinned = bNode.data.pinnedOutput;
+            const flowVal = deriveFlowOutput(bNode.type, pinned, { insideLoop: true });
+            recordIterOutput(bNode, pinned, flowVal);
+            bumpNestedStat(bNode.id, false, pinned);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: 0,
+              dataPreview: '📌 Pinned Data',
+            });
+            continue;
+          }
 
           const stepStartedMs = Date.now();
           const currentItemHint = summarizeDataPreview(stepInput ?? entry.item);
@@ -864,7 +1077,14 @@ async function executeGraphAsync(
               error: childRes.autoStoppedReason,
             });
           } else if (bNode.type === 'http_request') {
-            const res = await executeHttpRequestNode(ctx, bNode, summary.env, iterContext, signal);
+            const res = await executeHttpRequestNode(
+              ctx,
+              bNode,
+              summary.env,
+              iterContext,
+              signal,
+              summary.mode === 'dry_run'
+            );
             const httpOut = {
               ok: res.ok,
               status: res.status,
@@ -877,6 +1097,20 @@ async function executeGraphAsync(
             };
             recordIterOutput(bNode, httpOut, httpOut);
             lastHttp = res;
+            stepLogs.push({
+              nodeId: bNode.id,
+              nodeLabel: bNode.data.label,
+              nodeType: bNode.type,
+              ok: res.ok,
+              httpMethod: res.method,
+              requestUrl: res.url,
+              maskedHeaders: res.maskedHeaders,
+              requestBody: res.requestBody ?? null,
+              httpStatus: res.status,
+              responseBody: res.body ?? null,
+              errorMessage: res.errorMessage,
+              durationMs: res.durationMs,
+            });
             if (!res.ok) {
               itemFailed = true;
               itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
@@ -895,7 +1129,10 @@ async function executeGraphAsync(
               phase: 'completed',
               status: res.ok ? 'success' : 'failed',
               durationMs: res.durationMs,
-              dataPreview: `${res.method} ${res.status ?? 'ERR'}${currentItemHint ? ` · ${currentItemHint}` : ''}`,
+              dataPreview:
+                summary.mode === 'dry_run'
+                  ? `DRY-RUN ${res.method} ${res.url}`
+                  : `${res.method} ${res.status ?? 'ERR'}${currentItemHint ? ` · ${currentItemHint}` : ''}`,
               error: res.errorMessage,
             });
           } else if (bNode.type === 'if_condition') {
@@ -903,7 +1140,6 @@ async function executeGraphAsync(
             const passed = evaluateIfCondition(ifCfg, iterContext);
             const branch: 'true' | 'false' = passed ? 'true' : 'false';
             const ifOut = { passed, branch };
-            // If Condition transparently passes through the incoming `stepInput` for downstream nodes!
             recordIterOutput(bNode, ifOut, stepInput);
             const disabledHandle = passed ? 'false' : 'true';
             for (const e of bodyEdges) {
@@ -927,6 +1163,73 @@ async function executeGraphAsync(
               branch,
               durationMs: Date.now() - stepStartedMs,
               dataPreview: `Branch: ${branch.toUpperCase()}`,
+            });
+          } else if (bNode.type === 'switch') {
+            const swCfg = SwitchConfigSchema.parse(bNode.data.config);
+            const swRes = evaluateSwitchNode(swCfg, iterContext);
+            recordIterOutput(bNode, swRes, stepInput);
+            for (const e of bodyEdges) {
+              if (e.source === bNode.id && (e.sourceHandle || 'default') !== swRes.matchedHandle) {
+                iterDisabledEdges.add(e.id);
+              }
+            }
+            bumpNestedStat(bNode.id, false, swRes);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: `Route: ${swRes.matchedLabel}`,
+            });
+          } else if (bNode.type === 'set_fields') {
+            const sfCfg = SetFieldsConfigSchema.parse(bNode.data.config);
+            const sfOut = applySetFields(sfCfg, stepInput, iterContext);
+            recordIterOutput(bNode, sfOut, sfOut);
+            bumpNestedStat(bNode.id, false, sfOut);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: summarizeDataPreview(sfOut),
+            });
+          } else if (bNode.type === 'wait') {
+            const wCfg = WaitConfigSchema.parse(bNode.data.config);
+            const waitMs = summary.mode === 'dry_run' ? 0 : wCfg.delayMs;
+            if (waitMs > 0) await sleep(waitMs, signal);
+            const waitOut = { waitedMs: waitMs, note: wCfg.note };
+            recordIterOutput(bNode, waitOut, stepInput);
+            bumpNestedStat(bNode.id, false, waitOut);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: `Waited ${waitMs}ms`,
             });
           } else if (bNode.type === 'field_mapper') {
             const fmCfg = FieldMapperConfigSchema.parse(bNode.data.config);
@@ -1164,6 +1467,7 @@ async function executeGraphAsync(
           responseBody: lastHttp?.body ?? null,
           errorMessage: itemError,
           durationMs,
+          steps: stepLogs.length > 0 ? stepLogs : undefined,
           createdAt: new Date().toISOString(),
         };
 
@@ -1282,10 +1586,10 @@ async function executeGraphAsync(
       };
     };
 
-    const topLevelNodes = graph.nodes.filter(
+    const topLevelNodes = executableNodes.filter(
       (n) => !allLoopBodyNodeIds.has(n.id) && allowedNodeIds.has(n.id)
     );
-    const topLevelEdges = graph.edges.filter(
+    const topLevelEdges = executableEdges.filter(
       (e) =>
         !allLoopBodyNodeIds.has(e.source) &&
         !allLoopBodyNodeIds.has(e.target) &&
@@ -1295,7 +1599,7 @@ async function executeGraphAsync(
 
     const orderedTopNodes = topologicalOrder(topLevelNodes, topLevelEdges);
 
-    // Track disabled branches from top-level If nodes (transitive branch pruning)
+    // Track disabled branches from top-level If/Switch nodes (transitive branch pruning)
     const skippedNodeIds = new Set<string>();
     const disabledTopEdgeIds = new Set<string>();
 
@@ -1344,7 +1648,7 @@ async function executeGraphAsync(
         let output: unknown = null;
         let itemCount = 0;
 
-        const incomingEdges = graph.edges.filter(
+        const incomingEdges = executableEdges.filter(
           (e) =>
             e.target === node.id &&
             !skippedNodeIds.has(e.source) &&
@@ -1362,6 +1666,89 @@ async function executeGraphAsync(
             ? topFlowOutputs.get(primarySourceId)
             : primarySourceOutput;
         const nodeContext = buildTopContext(flowInput);
+
+        // 1. Muted / Disabled node bypasses execution while passing flowInput downstream cleanly
+        if (node.data.disabled) {
+          output = flowInput ?? { muted: true };
+          nodeOutputs[node.id] = output;
+          topDollarNode[node.id] = output;
+          topDollarNode[node.data.label] = output;
+          topDollarNode[`#${nodeNumberById[node.id]}`] = output;
+          topFlowOutputs.set(node.id, flowInput);
+          const preview = makePreview(output);
+          await ctx.db
+            .update(executionNodeRuns)
+            .set({
+              status: 'skipped',
+              itemCount: 0,
+              outputPreviewJson: safeJsonStringify(preview),
+              outputJson: safeJsonStringify(output),
+              finishedAt: new Date().toISOString(),
+            })
+            .where(eq(executionNodeRuns.id, nodeRunId))
+            .run();
+          runRegistry.emit(executionId, {
+            type: 'node:completed',
+            nodeId: node.id,
+            status: 'success',
+            itemCount: 0,
+            outputPreview: preview,
+            output,
+            dataPreview: 'Muted (bypassed)',
+            durationMs: 0,
+          });
+          continue;
+        }
+
+        // 2. Pinned Sample Data (honored in DEV/UAT only — NEVER short-circuits PROD!)
+        if (node.data.pinnedOutput !== undefined && summary.env !== 'PROD') {
+          output = node.data.pinnedOutput;
+          if (Array.isArray(output)) {
+            itemCount = output.length;
+          } else if (
+            output &&
+            typeof output === 'object' &&
+            Array.isArray((output as { items?: unknown[] }).items)
+          ) {
+            itemCount = (output as { items: unknown[] }).items.length;
+          } else {
+            itemCount = 1;
+          }
+          nodeOutputs[node.id] = output;
+          topDollarNode[node.id] = output;
+          topDollarNode[node.data.label] = output;
+          topDollarNode[`#${nodeNumberById[node.id]}`] = output;
+          topFlowOutputs.set(
+            node.id,
+            deriveFlowOutput(node.type, output, {
+              viaHandle: node.type === 'loop' ? 'done' : undefined,
+              insideLoop: false,
+            })
+          );
+          const preview = makePreview(output);
+          await ctx.db
+            .update(executionNodeRuns)
+            .set({
+              status: 'success',
+              itemCount,
+              outputPreviewJson: safeJsonStringify(preview),
+              outputJson: safeJsonStringify(output),
+              finishedAt: new Date().toISOString(),
+            })
+            .where(eq(executionNodeRuns.id, nodeRunId))
+            .run();
+          runRegistry.emit(executionId, {
+            type: 'node:completed',
+            nodeId: node.id,
+            status: 'success',
+            itemCount,
+            outputPreview: preview,
+            output,
+            dataPreview: '📌 Pinned Data',
+            durationMs: 0,
+          });
+          continue;
+        }
 
         switch (node.type) {
           case 'excel_input': {
@@ -1390,6 +1777,14 @@ async function executeGraphAsync(
                 else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
                 else record[f.name] = f.value;
               }
+            }
+            if (
+              webhookPayload !== undefined &&
+              typeof webhookPayload === 'object' &&
+              webhookPayload !== null &&
+              !Array.isArray(webhookPayload)
+            ) {
+              record = { ...record, ...(webhookPayload as Record<string, unknown>) };
             }
             output = {
               ...record,
@@ -1633,6 +2028,56 @@ async function executeGraphAsync(
             break;
           }
 
+          case 'switch': {
+            const cfg = SwitchConfigSchema.parse(node.data.config);
+            const swRes = evaluateSwitchNode(cfg, nodeContext);
+            output = swRes;
+            itemCount = 1;
+            for (const e of topLevelEdges) {
+              if (e.source === node.id && (e.sourceHandle || 'default') !== swRes.matchedHandle) {
+                disabledTopEdgeIds.add(e.id);
+              }
+            }
+            break;
+          }
+
+          case 'set_fields': {
+            const cfg = SetFieldsConfigSchema.parse(node.data.config);
+            const extractedArr = extractArrayFromOutput(primarySourceOutput);
+            if (extractedArr.length > 0) {
+              const transformed = extractedArr.map((rowItem) => {
+                const rowCtx = { ...nodeContext, input: rowItem, $input: rowItem };
+                return applySetFields(cfg, rowItem, rowCtx);
+              });
+              output = {
+                ...(transformed[0] ?? {}),
+                item: transformed[0],
+                items: transformed,
+                rows: transformed,
+              };
+              itemCount = transformed.length;
+            } else {
+              const single = applySetFields(cfg, flowInput, nodeContext);
+              output = {
+                ...single,
+                item: single,
+                items: [single],
+                rows: [single],
+              };
+              itemCount = 1;
+            }
+            break;
+          }
+
+          case 'wait': {
+            const cfg = WaitConfigSchema.parse(node.data.config);
+            const waitMs = summary.mode === 'dry_run' ? 0 : cfg.delayMs;
+            if (waitMs > 0) await sleep(waitMs, signal);
+            output = { waitedMs: waitMs, note: cfg.note };
+            itemCount = 1;
+            break;
+          }
+
           case 'merge': {
             const cfg = MergeConfigSchema.parse(node.data.config);
             const collected: unknown[] = [];
@@ -1662,7 +2107,14 @@ async function executeGraphAsync(
               singleContext.loop = { item: flowInput, index: 0, rowNumber: 1, total: 1, originalRow: flowInput };
             }
 
-            const res = await executeHttpRequestNode(ctx, node, summary.env, singleContext, signal);
+            const res = await executeHttpRequestNode(
+              ctx,
+              node,
+              summary.env,
+              singleContext,
+              signal,
+              summary.mode === 'dry_run'
+            );
             output = {
               ok: res.ok,
               status: res.status,
@@ -1696,6 +2148,22 @@ async function executeGraphAsync(
               responseBody: res.body ?? null,
               errorMessage: res.errorMessage,
               durationMs: res.durationMs,
+              steps: [
+                {
+                  nodeId: node.id,
+                  nodeLabel: node.data.label,
+                  nodeType: node.type,
+                  ok: res.ok,
+                  httpMethod: res.method,
+                  requestUrl: res.url,
+                  maskedHeaders: res.maskedHeaders,
+                  requestBody: res.requestBody ?? null,
+                  httpStatus: res.status,
+                  responseBody: res.body ?? null,
+                  errorMessage: res.errorMessage,
+                  durationMs: res.durationMs,
+                },
+              ],
               createdAt: new Date().toISOString(),
             };
             await insertItemLog(ctx, itemLog);
@@ -1729,6 +2197,16 @@ async function executeGraphAsync(
 
           case 'export_excel': {
             const cfg = ExportExcelConfigSchema.parse(node.data.config);
+            if (summary.mode === 'dry_run') {
+              output = {
+                _dryRun: true,
+                fileName: `${cfg.fileName}.${cfg.format}`,
+                rowCount: allItemLogs.length,
+                format: cfg.format,
+              };
+              itemCount = allItemLogs.length;
+              break;
+            }
             const exportDir = path.join(ctx.dataDir, 'exports');
             const sortedLogs = [...allItemLogs].sort((a, b) => a.itemIndex - b.itemIndex);
             const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
@@ -1748,7 +2226,7 @@ async function executeGraphAsync(
         topDollarNode[node.id] = output;
         topDollarNode[node.data.label] = output;
         topDollarNode[`#${nodeNumberById[node.id]}`] = output;
-        if (node.type === 'if_condition') {
+        if (node.type === 'if_condition' || node.type === 'switch' || node.type === 'wait') {
           topFlowOutputs.set(node.id, flowInput);
         } else {
           topFlowOutputs.set(
@@ -1835,6 +2313,7 @@ async function executeGraphAsync(
       .run();
 
     runRegistry.emit(executionId, { type: 'execution:finished', execution: summary });
+    void sendExecutionNotification(ctx, summary);
   }
 }
 
@@ -1857,6 +2336,7 @@ async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Promise<vo
       responseBodyJson: item.responseBody !== undefined ? safeJsonStringify(item.responseBody) : null,
       errorMessage: item.errorMessage,
       durationMs: item.durationMs,
+      stepsJson: item.steps && item.steps.length > 0 ? safeJsonStringify(item.steps) : null,
       createdAt: item.createdAt,
     })
     .run();
@@ -1918,6 +2398,7 @@ export async function getExecutionDetail(
       responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
       errorMessage: r.errorMessage,
       durationMs: r.durationMs,
+      steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
       createdAt: r.createdAt,
     }));
 
@@ -1929,6 +2410,8 @@ export async function getExecutionDetail(
     mode: execRow.mode as ExecutionMode,
     targetNodeId: execRow.targetNodeId,
     parentExecutionId: execRow.parentExecutionId,
+    triggeredBy: execRow.triggeredBy,
+    triggerType: (execRow.triggerType || 'manual') as TriggerType,
     status: execRow.status as ExecutionDetail['status'],
     totalItems: execRow.totalItems,
     successCount: execRow.successCount,

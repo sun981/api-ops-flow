@@ -5,7 +5,9 @@ import {
   formatSamplePreview,
   getByPath,
   parsePathSegments,
+  resolveRawExpression,
   setByPath,
+  splitExpressionPipes,
   type VariableSuggestion,
 } from './expression.js';
 import { analyzeLoopScopes, type LoopScopeInfo } from './loopScope.js';
@@ -15,6 +17,7 @@ import type {
   ManualFormConfig,
   MergeConfig,
   NodeType,
+  SetFieldsConfig,
 } from './types.js';
 
 export interface UpstreamGraphNode {
@@ -22,6 +25,8 @@ export interface UpstreamGraphNode {
   type: NodeType;
   label: string;
   nodeNumber?: number;
+  disabled?: boolean;
+  pinnedOutput?: unknown;
   position?: { x: number; y: number };
   config: Record<string, unknown>;
 }
@@ -110,11 +115,13 @@ export function resolveNodeNumbers(
   nodes: readonly NumberableGraphNode[],
   edges: readonly UpstreamGraphEdge[] = []
 ): Record<string, number> {
-  if (nodes.length === 0) return {};
+  // Sticky notes are visual annotations — never assign them execution step numbers!
+  const execNodes = nodes.filter((n) => n.type !== 'sticky_note');
+  if (execNodes.length === 0) return {};
 
   const indexById = new Map<string, number>();
   const nodeById = new Map<string, NumberableGraphNode>();
-  nodes.forEach((n, idx) => {
+  execNodes.forEach((n, idx) => {
     indexById.set(n.id, idx);
     nodeById.set(n.id, n);
   });
@@ -133,7 +140,7 @@ export function resolveNodeNumbers(
 
   // Analyze Loop scopes so each Loop's `item` body is numbered right after the Loop, before `done`
   const loopScopes = analyzeLoopScopes(
-    nodes.map((n) => ({ id: n.id, type: n.type ?? 'unknown' })),
+    execNodes.map((n) => ({ id: n.id, type: n.type ?? 'unknown' })),
     edges
   );
   const scopeByLoopId = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
@@ -214,11 +221,11 @@ export function resolveNodeNumbers(
   };
 
   // Start from top-level nodes (outside any loop body)
-  const topLevelIds = new Set(nodes.filter((n) => !allLoopBodyIds.has(n.id)).map((n) => n.id));
+  const topLevelIds = new Set(execNodes.filter((n) => !allLoopBodyIds.has(n.id)).map((n) => n.id));
   emitOrderedSubset(topLevelIds);
 
   // Catch any orphaned nodes (e.g. disconnected cycle inside a malformed graph)
-  const remaining = new Set(nodes.filter((n) => !emitted.has(n.id)).map((n) => n.id));
+  const remaining = new Set(execNodes.filter((n) => !emitted.has(n.id)).map((n) => n.id));
   if (remaining.size > 0) {
     emitOrderedSubset(remaining);
   }
@@ -385,6 +392,23 @@ export function inferStaticNodeOutput(node: UpstreamGraphNode): unknown {
 
     case 'if_condition':
       return { passed: true, branch: 'true' };
+
+    case 'switch':
+      return { matchedHandle: 'default', matchedLabel: 'Default', evaluatedValue: null };
+
+    case 'set_fields': {
+      const cfg = node.config as Partial<SetFieldsConfig>;
+      const out: Record<string, unknown> = {};
+      for (const f of cfg.fields ?? []) {
+        if (f.key?.trim()) {
+          out[f.key.trim()] = f.value || `(${f.key})`;
+        }
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    }
+
+    case 'wait':
+      return { delayedMs: Number(node.config?.delayMs ?? 1000) };
 
     case 'merge': {
       const cfg = node.config as Partial<MergeConfig>;
@@ -752,7 +776,10 @@ export function analyzeUpstreamContext(
     const uNode = nodesById.get(uid);
     if (!uNode) continue;
 
-    if (liveNodeOutputs[uid] !== undefined) {
+    if (uNode.pinnedOutput !== undefined) {
+      effectiveOutputs.set(uid, uNode.pinnedOutput);
+      liveSet.add(uid);
+    } else if (liveNodeOutputs[uid] !== undefined) {
       effectiveOutputs.set(uid, liveNodeOutputs[uid]);
       liveSet.add(uid);
     } else {
@@ -828,11 +855,16 @@ export function analyzeUpstreamContext(
       sourceHandle: primaryEdge.sourceHandle ?? null,
     };
 
-    // Walk back through If Condition nodes to find the actual data producer for `{{input}}`
+    // Walk back through transparent pass-through nodes (If, Switch, Wait, or Disabled/Muted)
     let cursorNode: UpstreamGraphNode | undefined = directParentNode;
     let cursorHandle: string | null | undefined = primaryEdge.sourceHandle;
     const seen = new Set<string>([selectedNodeId]);
-    while (cursorNode && cursorNode.type === 'if_condition' && !seen.has(cursorNode.id)) {
+    const isPassThrough = (n: UpstreamGraphNode) =>
+      n.disabled === true ||
+      n.type === 'if_condition' ||
+      n.type === 'switch' ||
+      n.type === 'wait';
+    while (cursorNode && isPassThrough(cursorNode) && !seen.has(cursorNode.id)) {
       seen.add(cursorNode.id);
       const prevEdge = edges.find((e) => e.target === cursorNode!.id && nodesById.has(e.source));
       if (!prevEdge) break;
@@ -1106,16 +1138,32 @@ export function describeExpressionReferences(
   }
 
   return exprs.map((raw) => {
-    const segments = parsePathSegments(raw);
+    const { basePath, pipes } = splitExpressionPipes(raw);
+    const pipeSuffix = pipes.length > 0 ? ` | ${pipes.join(' | ')}` : '';
+    const segments = parsePathSegments(basePath);
     const first = segments[0];
-    const rootKey = first !== undefined ? String(first) : raw;
-    const resolvedValue = getByPath(analysis.previewContext, raw);
+    const rootKey = first !== undefined ? String(first) : basePath;
+    const resolvedValue = resolveRawExpression(raw, analysis.previewContext);
     const isResolved = resolvedValue !== undefined;
+
+    if (rootKey === 'now' || rootKey === '$now') {
+      return {
+        raw,
+        rootKey,
+        sourceLabel: 'System Time',
+        sourceType: 'input_scope',
+        fieldPath: `now${pipeSuffix}`,
+        resolvedValue,
+        isResolved: true,
+        isUnknownNode: false,
+      };
+    }
 
     if (rootKey === 'input' || rootKey === '$input') {
       const parentLabel = analysis.immediateParent?.label;
       const parentId = analysis.immediateParent?.id;
-      const fieldPath = segments.length > 1 ? segments.slice(1).join('.') : '(whole input)';
+      const fieldPath =
+        (segments.length > 1 ? segments.slice(1).join('.') : '(whole input)') + pipeSuffix;
       return {
         raw,
         rootKey,
@@ -1132,7 +1180,8 @@ export function describeExpressionReferences(
 
     if (rootKey === 'loop') {
       const inner = analysis.enclosingLoops[0];
-      const fieldPath = segments.length > 1 ? segments.slice(1).join('.') : '(loop)';
+      const fieldPath =
+        (segments.length > 1 ? segments.slice(1).join('.') : '(loop)') + pipeSuffix;
       return {
         raw,
         rootKey,
@@ -1149,7 +1198,8 @@ export function describeExpressionReferences(
 
     if (rootKey === 'parentLoop') {
       const outer = analysis.enclosingLoops[1];
-      const fieldPath = segments.length > 1 ? segments.slice(1).join('.') : '(parentLoop)';
+      const fieldPath =
+        (segments.length > 1 ? segments.slice(1).join('.') : '(parentLoop)') + pipeSuffix;
       return {
         raw,
         rootKey,
@@ -1171,7 +1221,8 @@ export function describeExpressionReferences(
         (analysis.nodeLabelById[targetName] !== undefined
           ? targetName
           : Object.entries(analysis.nodeLabelById).find(([, lbl]) => lbl === targetName)?.[0]);
-      const fieldPath = segments.length > 2 ? segments.slice(2).join('.') : '(output)';
+      const fieldPath =
+        (segments.length > 2 ? segments.slice(2).join('.') : '(output)') + pipeSuffix;
       return {
         raw,
         rootKey: '$node',
@@ -1187,7 +1238,8 @@ export function describeExpressionReferences(
     }
 
     if (analysis.nodeLabelById[rootKey] !== undefined) {
-      const fieldPath = segments.length > 1 ? segments.slice(1).join('.') : '(output)';
+      const fieldPath =
+        (segments.length > 1 ? segments.slice(1).join('.') : '(output)') + pipeSuffix;
       const isUpstream = upstreamSet.has(rootKey) || enclosingIds.has(rootKey);
       return {
         raw,
@@ -1208,7 +1260,7 @@ export function describeExpressionReferences(
       rootKey,
       sourceLabel: rootKey,
       sourceType: 'unknown',
-      fieldPath: segments.length > 1 ? segments.slice(1).join('.') : raw,
+      fieldPath: (segments.length > 1 ? segments.slice(1).join('.') : basePath) + pipeSuffix,
       resolvedValue,
       isResolved,
       isUnknownNode: true,

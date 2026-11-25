@@ -44,8 +44,24 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / ลบ Workflow |
 | `POST` | `/api/workflows/:id/duplicate` | คัดลอก Workflow |
 | `POST` | `/api/workflows/:id/review` | อนุมัติหรือปฏิเสธ AI Draft (`approved` / `rejected` + `reviewNote`) |
+| `GET` | `/api/workflows/:id/versions` | รายการ Version snapshots ทั้งหมดของ Workflow |
+| `GET` | `/api/workflows/:id/versions/diff?from=&to=` | เปรียบเทียบโครงสร้างโหนด/เส้นระหว่าง 2 เวอร์ชัน |
+| `POST` | `/api/workflows/:id/versions/:versionId/rollback` | ย้อนคืน Workflow กลับไปยังเวอร์ชันที่เลือก (พร้อมสร้าง snapshot ใหม่) |
+| `GET / PUT` | `/api/workflows/:id/automation` | ตั้งค่า Cron Schedule, Incoming Webhook Trigger และ Notification Webhook |
+| `POST` | `/api/workflows/:id/automation/rotate-webhook-token` | หมุนสร้าง `whk_...` Webhook token ใหม่ (เข้ารหัส AES-256-GCM) |
+| `POST` | `/api/hooks/:workflowId` | Public Incoming Webhook Trigger (ตรวจ `X-Webhook-Token` / `Bearer` / `?token=`, ผสาน JSON body เข้า `manual_form`) |
 | `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
 | `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, นำเข้า Custom Nodes และ auto-remap Connections ตาม ID/ชื่อ |
+
+### Multi-User Auth & RBAC (Opt-In)
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/auth/status` | ตรวจว่า `authEnabled` เปิดอยู่หรือไม่ พร้อมข้อมูล `user` ปัจจุบัน |
+| `POST` | `/api/auth/login` | เข้าสู่ระบบด้วย username/password (ตั้ง `HttpOnly` cookie `api_ops_session` + คืน Bearer token) |
+| `POST` | `/api/auth/logout` | เพิกถอน session และล้าง cookie |
+| `PUT` | `/api/auth/settings` | Admin เปิด/ปิดการบังคับใช้ Auth & RBAC (`{ authEnabled }`) |
+| `GET / POST` | `/api/users` | Admin แสดงรายการ / สร้างบัญชีผู้ใช้ (`admin`, `builder`, `operator`) |
+| `PUT / DELETE` | `/api/users/:id` | Admin แก้ไข role/สถานะ/รหัสผ่าน หรือลบบัญชี (ป้องกันการลบ/ลดสิทธิ์ Admin คนสุดท้าย) |
 
 ### Executions & Live Audit
 | Method | Path | Purpose |

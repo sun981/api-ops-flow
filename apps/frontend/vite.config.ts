@@ -13,4 +13,27 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('@codemirror') || id.includes('@lezer') || id.includes('codemirror')) {
+              return 'codemirror';
+            }
+            if (id.includes('@xyflow')) {
+              return 'xyflow';
+            }
+            if (id.includes('lucide-react')) {
+              return 'lucide';
+            }
+            if (id.includes('react-dom') || id.includes('/react/')) {
+              return 'react-vendor';
+            }
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

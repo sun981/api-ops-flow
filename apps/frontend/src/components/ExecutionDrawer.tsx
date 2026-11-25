@@ -7,6 +7,8 @@ import {
   Download,
   Edit3,
   Eye,
+  FastForward,
+  Layers,
   ListChecks,
   Loader2,
   Play,
@@ -18,6 +20,7 @@ import {
 import type { ExecutionItemLog, ExecutionSummary, NodeType } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from './SyntaxEditor';
+import { VirtualTable } from './VirtualTable';
 
 export interface LiveTraceEvent {
   id: string;
@@ -41,6 +44,7 @@ interface ExecutionDrawerProps {
   onTestFirstRow: () => void;
   onRunFull: () => void;
   onRetryFailed: (executionId: string) => void;
+  onResumeIncomplete?: (executionId: string) => void;
   onItemEdited: (itemId: string, newPayload: unknown) => void;
 }
 
@@ -53,11 +57,13 @@ export function ExecutionDrawer({
   onTestFirstRow,
   onRunFull,
   onRetryFailed,
+  onResumeIncomplete,
   onItemEdited,
 }: ExecutionDrawerProps) {
   const [expanded, setExpanded] = useState(true);
   const [drawerTab, setDrawerTab] = useState<'items' | 'trace'>('items');
   const [inspectItem, setInspectItem] = useState<ExecutionItemLog | null>(null);
+  const [inspectStepIdx, setInspectStepIdx] = useState(0);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
@@ -75,6 +81,11 @@ export function ExecutionDrawer({
     setEditError(null);
   };
 
+  const openInspector = (item: ExecutionItemLog) => {
+    setInspectItem(item);
+    setInspectStepIdx(0);
+  };
+
   const handleSaveEdit = async () => {
     if (!editingItem || !execution) return;
     try {
@@ -89,6 +100,104 @@ export function ExecutionDrawer({
       setSavingEdit(false);
     }
   };
+
+  const renderItemRow = (item: ExecutionItemLog) => (
+    <tr
+      key={item.id}
+      className={`border-b border-slate-800/70 hover:bg-slate-900/70 ${item.status === 'failed' ? 'bg-rose-950/15' : ''}`}
+    >
+      <td className="px-3 py-1.5 font-mono text-slate-400">{item.itemIndex + 1}</td>
+      <td className="px-3 py-1.5">
+        {item.status === 'success' ? (
+          <span className="inline-flex items-center gap-1 text-emerald-400">
+            <CheckCircle2 className="h-3.5 w-3.5" /> OK
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 text-rose-400">
+            <XCircle className="h-3.5 w-3.5" /> Failed
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-1.5 font-mono whitespace-nowrap">
+        <span
+          className={`rounded px-1.5 py-0.5 text-[10px] ${
+            item.httpStatus === 0
+              ? 'bg-cyan-500/20 text-cyan-300'
+              : item.httpStatus && item.httpStatus < 300
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-rose-500/20 text-rose-300'
+          }`}
+        >
+          {item.httpStatus === 0 ? 'DRY' : (item.httpStatus ?? 'ERR')}
+        </span>{' '}
+        <span className="text-[10px] text-slate-500">{item.durationMs}ms</span>
+        {item.steps && item.steps.length > 1 && (
+          <span
+            title={`${item.steps.length} HTTP steps executed in this row`}
+            className="ml-1 inline-flex items-center gap-0.5 rounded bg-indigo-500/20 px-1 py-0.2 text-[9px] font-semibold text-indigo-300"
+          >
+            <Layers className="h-2.5 w-2.5" /> {item.steps.length}
+          </span>
+        )}
+      </td>
+      <td className="max-w-[200px] truncate px-3 py-1.5 font-mono text-[11px] text-slate-300">
+        {item.httpMethod} {item.requestUrl}
+      </td>
+      <td className="max-w-[220px] truncate px-3 py-1.5 font-mono text-[11px] text-slate-400">
+        {JSON.stringify(item.mappedPayload ?? item.requestBody)}
+      </td>
+      <td className="max-w-[260px] truncate px-3 py-1.5 text-[11px]">
+        {item.errorMessage ? (
+          <span className="text-rose-300">{item.errorMessage}</span>
+        ) : (
+          <span className="font-mono text-slate-400">
+            {JSON.stringify(item.responseBody)}
+          </span>
+        )}
+      </td>
+      <td className="sticky right-0 bg-slate-950/95 px-3 py-1.5 text-right shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.6)]">
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => openInspector(item)}
+            title="Inspect full Request/Response & Step Timeline"
+            className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+          >
+            <Eye className="inline h-3 w-3" />
+          </button>
+          {item.status === 'failed' && !isRunning && (
+            <button
+              type="button"
+              onClick={() => openEditor(item)}
+              title="Fix payload before Retry Failed"
+              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              <Edit3 className="h-3 w-3" /> Fix
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+
+  const tableHeader = (
+    <thead className="sticky top-0 z-10 bg-slate-900 text-[10px] uppercase tracking-wider text-slate-400">
+      <tr>
+        <th className="px-3 py-1.5">#</th>
+        <th className="px-3 py-1.5">Status</th>
+        <th className="px-3 py-1.5">HTTP</th>
+        <th className="px-3 py-1.5">Target</th>
+        <th className="px-3 py-1.5">Payload Summary</th>
+        <th className="px-3 py-1.5">Response / Error</th>
+        <th className="sticky right-0 bg-slate-900 px-3 py-1.5 text-right">Actions</th>
+      </tr>
+    </thead>
+  );
+
+  const activeInspectStep =
+    inspectItem?.steps && inspectItem.steps.length > 0
+      ? inspectItem.steps[Math.min(inspectStepIdx, inspectItem.steps.length - 1)]
+      : null;
 
   return (
     <div className="border-t border-slate-800 bg-slate-900">
@@ -157,6 +266,11 @@ export function ExecutionDrawer({
               <span className="text-slate-400">
                 {completed}/{total} · <span className="text-emerald-400">{successCount} OK</span> ·{' '}
                 <span className="text-rose-400">{failedCount} Failed</span>
+                {execution.skippedCount > 0 && (
+                  <>
+                    {' '}· <span className="text-cyan-300">{execution.skippedCount} Skipped</span>
+                  </>
+                )}
               </span>
               {execution.error && (
                 <span className="max-w-xs truncate text-[11px] text-amber-300" title={execution.error}>
@@ -189,6 +303,20 @@ export function ExecutionDrawer({
                   Run All Rows
                 </button>
               )}
+
+              {execution &&
+                onResumeIncomplete &&
+                (execution.status === 'stopped' || execution.status === 'failed') && (
+                  <button
+                    type="button"
+                    onClick={() => onResumeIncomplete(execution.id)}
+                    title="Skip rows that already succeeded and run only remaining rows"
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    <FastForward className="h-3 w-3" />
+                    Resume Remaining
+                  </button>
+                )}
 
               {execution && failedCount > 0 && (
                 <button
@@ -242,150 +370,90 @@ export function ExecutionDrawer({
 
       {/* Item Log Table / Live Node Trace */}
       {expanded && (
-        <div className="h-44 overflow-auto bg-slate-950/70">
+        <div className="h-44 overflow-hidden bg-slate-950/70">
           {drawerTab === 'trace' ? (
-            traceEvents.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                ยังไม่มี Live Node Trace — กด Run เพื่อดูข้อมูลไหลผ่านแต่ละโหนดแบบ Real-time ที่นี่
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-800/60 font-mono text-[11px]">
-                {traceEvents.map((ev) => (
-                  <div
-                    key={ev.id}
-                    className="flex items-center gap-2.5 px-3 py-1.5 hover:bg-slate-900/70"
-                  >
-                    <span className="shrink-0 text-[10px] text-slate-500">{ev.time}</span>
-                    {ev.status === 'running' ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
-                    ) : ev.status === 'success' ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    ) : (
-                      <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-                    )}
-                    {ev.rowText && (
-                      <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
-                        {ev.rowText}
-                      </span>
-                    )}
-                    <span className="shrink-0 font-semibold text-indigo-300">{ev.nodeLabel}</span>
-                    <span className="truncate text-slate-300">
-                      {ev.error ? (
-                        <span className="text-rose-300">{ev.error}</span>
+            <div className="h-full overflow-auto">
+              {traceEvents.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-xs text-slate-500">
+                  ยังไม่มี Live Node Trace — กด Run เพื่อดูข้อมูลไหลผ่านแต่ละโหนดแบบ Real-time ที่นี่
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                  {traceEvents.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="flex items-center gap-2.5 px-3 py-1.5 hover:bg-slate-900/70"
+                    >
+                      <span className="shrink-0 text-[10px] text-slate-500">{ev.time}</span>
+                      {ev.status === 'running' ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                      ) : ev.status === 'success' ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                       ) : (
-                        ev.dataPreview || (ev.status === 'running' ? 'executing...' : 'done')
+                        <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                       )}
-                    </span>
-                    {ev.durationMs !== undefined && (
-                      <span className="ml-auto shrink-0 text-[10px] text-slate-500">
-                        {ev.durationMs}ms
+                      {ev.rowText && (
+                        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-amber-300">
+                          {ev.rowText}
+                        </span>
+                      )}
+                      <span className="shrink-0 font-semibold text-indigo-300">{ev.nodeLabel}</span>
+                      <span className="truncate text-slate-300">
+                        {ev.error ? (
+                          <span className="text-rose-300">{ev.error}</span>
+                        ) : (
+                          ev.dataPreview || (ev.status === 'running' ? 'executing...' : 'done')
+                        )}
                       </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )
+                      {ev.durationMs !== undefined && (
+                        <span className="ml-auto shrink-0 text-[10px] text-slate-500">
+                          {ev.durationMs}ms
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : items.length === 0 ? (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">
               กดปุ่ม <strong className="mx-1 text-amber-300">Test Row 1</strong> เพื่อลองยิงแถวแรก หรือกด{' '}
               <strong className="mx-1 text-indigo-300">Run Workflow</strong> เพื่อยิงทั้งหมดและดูผลแบบ Real-time ที่นี่
             </div>
+          ) : items.length > 100 ? (
+            <VirtualTable
+              items={items}
+              rowHeight={34}
+              maxHeight={176}
+              colSpan={7}
+              header={tableHeader}
+              renderRow={(it) => renderItemRow(it)}
+              tableClassName="w-full text-left text-xs"
+              containerClassName="h-full overflow-auto"
+            />
           ) : (
-            <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-slate-900 text-[10px] uppercase tracking-wider text-slate-400">
-                <tr>
-                  <th className="px-3 py-1.5">#</th>
-                  <th className="px-3 py-1.5">Status</th>
-                  <th className="px-3 py-1.5">HTTP</th>
-                  <th className="px-3 py-1.5">Target</th>
-                  <th className="px-3 py-1.5">Payload Summary</th>
-                  <th className="px-3 py-1.5">Response / Error</th>
-                  <th className="sticky right-0 bg-slate-900 px-3 py-1.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {items.map((item) => (
-                  <tr
-                    key={item.id}
-                    className={`hover:bg-slate-900/70 ${item.status === 'failed' ? 'bg-rose-950/15' : ''}`}
-                  >
-                    <td className="px-3 py-1.5 font-mono text-slate-400">{item.itemIndex + 1}</td>
-                    <td className="px-3 py-1.5">
-                      {item.status === 'success' ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-400">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> OK
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-400">
-                          <XCircle className="h-3.5 w-3.5" /> Failed
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono">
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          item.httpStatus && item.httpStatus < 300
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-rose-500/20 text-rose-300'
-                        }`}
-                      >
-                        {item.httpStatus ?? 'ERR'}
-                      </span>{' '}
-                      <span className="text-[10px] text-slate-500">{item.durationMs}ms</span>
-                    </td>
-                    <td className="max-w-[200px] truncate px-3 py-1.5 font-mono text-[11px] text-slate-300">
-                      {item.httpMethod} {item.requestUrl}
-                    </td>
-                    <td className="max-w-[220px] truncate px-3 py-1.5 font-mono text-[11px] text-slate-400">
-                      {JSON.stringify(item.mappedPayload ?? item.requestBody)}
-                    </td>
-                    <td className="max-w-[260px] truncate px-3 py-1.5 text-[11px]">
-                      {item.errorMessage ? (
-                        <span className="text-rose-300">{item.errorMessage}</span>
-                      ) : (
-                        <span className="font-mono text-slate-400">
-                          {JSON.stringify(item.responseBody)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="sticky right-0 bg-slate-950/95 px-3 py-1.5 text-right shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.6)]">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setInspectItem(item)}
-                          title="Inspect full Request/Response JSON"
-                          className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
-                        >
-                          <Eye className="inline h-3 w-3" />
-                        </button>
-                        {item.status === 'failed' && !isRunning && (
-                          <button
-                            type="button"
-                            onClick={() => openEditor(item)}
-                            title="Fix payload before Retry Failed"
-                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
-                          >
-                            <Edit3 className="h-3 w-3" /> Fix
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="h-full overflow-auto">
+              <table className="w-full text-left text-xs">
+                {tableHeader}
+                <tbody>{items.map((item) => renderItemRow(item))}</tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
 
-      {/* Inspect Modal */}
+      {/* Inspect Modal with Multi-Step Timeline */}
       {inspectItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+          <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <div className="text-xs font-semibold text-white">
-                Row #{inspectItem.itemIndex + 1} · {inspectItem.httpMethod} {inspectItem.requestUrl} (HTTP{' '}
-                {inspectItem.httpStatus ?? 'ERR'})
+                Row #{inspectItem.itemIndex + 1} ·{' '}
+                {activeInspectStep
+                  ? `${activeInspectStep.nodeLabel} (${activeInspectStep.httpMethod} ${activeInspectStep.requestUrl})`
+                  : `${inspectItem.httpMethod} ${inspectItem.requestUrl}`}{' '}
+                (HTTP{' '}
+                {(activeInspectStep ? activeInspectStep.httpStatus : inspectItem.httpStatus) ?? 'ERR'})
               </div>
               <button
                 type="button"
@@ -395,21 +463,66 @@ export function ExecutionDrawer({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {/* Multi-Step Timeline Selector when a loop iteration executed 2+ HTTP steps */}
+            {inspectItem.steps && inspectItem.steps.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 bg-slate-950/80 px-4 py-2">
+                <span className="shrink-0 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Step Timeline ({inspectItem.steps.length}):
+                </span>
+                {inspectItem.steps.map((st, idx) => (
+                  <button
+                    key={`${st.nodeId}_${idx}`}
+                    type="button"
+                    onClick={() => setInspectStepIdx(idx)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      inspectStepIdx === idx
+                        ? 'border-indigo-500 bg-indigo-500/20 text-white'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${st.ok ? 'bg-emerald-400' : 'bg-rose-400'}`}
+                    />
+                    <span className="font-mono text-[10px]">#{idx + 1}</span>
+                    <span>{st.nodeLabel}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {st.httpMethod} {st.httpStatus === 0 ? 'DRY' : (st.httpStatus ?? 'ERR')} ({st.durationMs}ms)
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3 overflow-auto p-4 text-xs">
               <div>
                 <div className="mb-1 font-semibold text-slate-300">Masked Headers</div>
                 <pre className="mb-3 max-h-32 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px] text-amber-300">
-                  {JSON.stringify(inspectItem.maskedHeaders ?? {}, null, 2)}
+                  {JSON.stringify(
+                    (activeInspectStep ? activeInspectStep.maskedHeaders : inspectItem.maskedHeaders) ?? {},
+                    null,
+                    2
+                  )}
                 </pre>
                 <div className="mb-1 font-semibold text-slate-300">Request Body</div>
                 <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px] text-sky-300">
-                  {JSON.stringify(inspectItem.requestBody ?? {}, null, 2)}
+                  {JSON.stringify(
+                    (activeInspectStep ? activeInspectStep.requestBody : inspectItem.requestBody) ?? {},
+                    null,
+                    2
+                  )}
                 </pre>
               </div>
               <div>
                 <div className="mb-1 font-semibold text-slate-300">Response Body</div>
                 <pre className="max-h-[400px] overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px] text-emerald-300">
-                  {JSON.stringify(inspectItem.responseBody ?? inspectItem.errorMessage, null, 2)}
+                  {JSON.stringify(
+                    activeInspectStep
+                      ? (activeInspectStep.responseBody ?? activeInspectStep.errorMessage)
+                      : (inspectItem.responseBody ?? inspectItem.errorMessage),
+                    null,
+                    2
+                  )}
                 </pre>
               </div>
             </div>

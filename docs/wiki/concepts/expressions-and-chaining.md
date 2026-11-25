@@ -31,6 +31,7 @@ All expressions use double braces `{{...}}` and are parsed by `parsePathSegments
 | **Current Loop** *(inside loop only)* | `{{loop.item}}`, `{{loop.item.email}}`, `{{loop.originalRow.ชื่อ}}`, `{{loop.index}}`, `{{loop.rowNumber}}`, `{{loop.total}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นในสุด (**Immutable** — ไม่ถูกโหนด Code/HTTP ทับ) |
 | **Nested Outer Loop** | `{{parentLoop.item.id}}`, `{{loop_outer.item.id}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นนอก (รองรับซ้อนสูงสุด 4 ชั้น) |
 | **Bracket Keys (spaces / Thai / dots)** | `{{excel_1.rows[0]["อีเมล (บริษัท)"]}}`, `{{input["user.code"]}}` | คีย์ที่มีเว้นวรรค จุด หรือสัญลักษณ์พิเศษ |
+| **Built-in Timestamp & Pipe Filters** | `{{input.email \| trim \| lower}}`, `{{input.dept \| default("OPS")}}`, `{{now \| date("YYYY-MM-DD")}}` | แปลงค่าแบบ inline ด้วย Pipe Filters 15 ตัว (`trim`, `lower`, `upper`, `default`, `number`, `string`, `boolean`, `json`, `split`, `join`, `length`, `first`, `last`, `replace`, `slice`, `date`) และตัวแปรเวลาปัจจุบัน `{{now}}` / `{{$now}}` |
 
 > **Prototype Pollution Guard:** `FORBIDDEN_KEYS` (`__proto__`, `constructor`, `prototype`) ถูกบล็อกในทุกขั้นของ `getByPath`, `setByPath`, `walkAndResolve` และ `flattenObjectPaths`
 

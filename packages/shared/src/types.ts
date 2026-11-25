@@ -40,9 +40,13 @@ export const NodeTypeSchema = z.enum([
   'custom_node',
   'loop',
   'if_condition',
+  'switch',
+  'set_fields',
+  'wait',
   'merge',
   'http_request',
   'export_excel',
+  'sticky_note',
 ]);
 export type NodeType = z.infer<typeof NodeTypeSchema>;
 
@@ -278,6 +282,60 @@ export const IfConditionConfigSchema = z.object({
 });
 export type IfConditionConfig = z.infer<typeof IfConditionConfigSchema>;
 
+// 5b. Switch Multi-Branch Router Node
+export const SwitchCaseSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().default(''),
+  operator: ConditionOperatorSchema.default('eq'),
+  value: z.string().default(''),
+});
+export type SwitchCase = z.infer<typeof SwitchCaseSchema>;
+
+export const SwitchConfigSchema = z.object({
+  valueExpression: z.string().default('{{input.role}}'),
+  cases: z.array(SwitchCaseSchema).default([
+    { id: 'case_1', label: 'Case 1', operator: 'eq', value: 'ROLE_ADMIN' },
+    { id: 'case_2', label: 'Case 2', operator: 'eq', value: 'ROLE_USER' },
+  ]),
+});
+export type SwitchConfig = z.infer<typeof SwitchConfigSchema>;
+
+// 5c. Set / Edit Fields (No-Code Transform Node)
+export const SetFieldAssignmentSchema = z.object({
+  key: z.string().default(''),
+  value: z.string().default(''),
+  valueType: z.enum(['auto', 'string', 'number', 'boolean', 'json']).default('auto'),
+});
+export type SetFieldAssignment = z.infer<typeof SetFieldAssignmentSchema>;
+
+export const SetFieldsConfigSchema = z.object({
+  keepExisting: z.boolean().default(true),
+  fields: z.array(SetFieldAssignmentSchema).default([
+    { key: 'normalizedEmail', value: '{{input.email | trim | lower}}', valueType: 'string' },
+  ]),
+});
+export type SetFieldsConfig = z.infer<typeof SetFieldsConfigSchema>;
+
+// 5d. Wait / Delay Node
+export const WaitConfigSchema = z.object({
+  delayMs: z.number().int().min(0).max(60000).default(1000),
+  note: z.string().default(''),
+});
+export type WaitConfig = z.infer<typeof WaitConfigSchema>;
+
+// 5e. Sticky Note (Canvas Documentation Annotation — never executes)
+export const StickyNoteColorSchema = z.enum(['amber', 'sky', 'emerald', 'rose', 'violet']);
+export type StickyNoteColor = z.infer<typeof StickyNoteColorSchema>;
+
+export const StickyNoteConfigSchema = z.object({
+  title: z.string().default('Note'),
+  text: z.string().default('อธิบายขั้นตอนหรือเงื่อนไขของ Workflow ที่นี่...'),
+  color: StickyNoteColorSchema.default('amber'),
+  width: z.number().min(180).max(640).default(280),
+  height: z.number().min(100).max(480).default(160),
+});
+export type StickyNoteConfig = z.infer<typeof StickyNoteConfigSchema>;
+
 // 6. Merge / Collect Node
 export const MergeConfigSchema = z.object({
   mode: z.enum(['collect', 'combine']).default('collect'),
@@ -340,9 +398,13 @@ export type NodeConfigMap = {
   custom_node: CustomNodeInstanceConfig;
   loop: LoopConfig;
   if_condition: IfConditionConfig;
+  switch: SwitchConfig;
+  set_fields: SetFieldsConfig;
+  wait: WaitConfig;
   merge: MergeConfig;
   http_request: HttpRequestConfig;
   export_excel: ExportExcelConfig;
+  sticky_note: StickyNoteConfig;
 };
 
 // Graph structures (compatible with React Flow)
@@ -356,6 +418,8 @@ export const WorkflowNodeSchema = z.object({
   data: z.object({
     label: z.string(),
     nodeNumber: z.number().int().positive().optional(),
+    disabled: z.boolean().optional(),
+    pinnedOutput: z.unknown().optional(),
     config: z.record(z.unknown()),
   }),
 });
@@ -377,6 +441,18 @@ export const WorkflowGraphSchema = z.object({
 });
 export type WorkflowGraph = z.infer<typeof WorkflowGraphSchema>;
 
+export const NotifyOnSchema = z.enum(['never', 'errors_only', 'always']);
+export type NotifyOn = z.infer<typeof NotifyOnSchema>;
+
+export interface WorkflowAutomationSettings {
+  scheduleEnabled: boolean;
+  scheduleCron: string;
+  webhookEnabled: boolean;
+  webhookToken?: string;
+  notifyWebhookUrl: string;
+  notifyOn: NotifyOn;
+}
+
 export interface Workflow {
   id: string;
   name: string;
@@ -387,6 +463,45 @@ export interface Workflow {
   reviewStatus: ReviewStatus;
   reviewNote: string;
   createdBy: string | null;
+  scheduleEnabled?: boolean;
+  scheduleCron?: string;
+  webhookEnabled?: boolean;
+  notifyWebhookUrl?: string;
+  notifyOn?: NotifyOn;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowVersion {
+  id: string;
+  workflowId: string;
+  versionNumber: number;
+  name: string;
+  graph: WorkflowGraph;
+  changeSummary: string;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export interface WorkflowVersionDiff {
+  fromVersion: number;
+  toVersion: number;
+  addedNodes: Array<{ id: string; label: string; type: NodeType }>;
+  removedNodes: Array<{ id: string; label: string; type: NodeType }>;
+  modifiedNodes: Array<{ id: string; label: string; type: NodeType; changes: string[] }>;
+  edgesAdded: number;
+  edgesRemoved: number;
+}
+
+export const UserRoleSchema = z.enum(['admin', 'builder', 'operator']);
+export type UserRole = z.infer<typeof UserRoleSchema>;
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  isActive: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -424,9 +539,16 @@ export interface MappingPreset {
   updatedAt: string;
 }
 
-export type ExecutionMode = 'full' | 'run_to_node' | 'test_first_row' | 'retry_failed';
+export type ExecutionMode =
+  | 'full'
+  | 'run_to_node'
+  | 'test_first_row'
+  | 'retry_failed'
+  | 'dry_run'
+  | 'resume_incomplete';
 export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'stopped';
 export type ItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+export type TriggerType = 'manual' | 'schedule' | 'webhook' | 'mcp';
 
 export interface ExecutionSummary {
   id: string;
@@ -436,6 +558,8 @@ export interface ExecutionSummary {
   mode: ExecutionMode;
   targetNodeId: string | null;
   parentExecutionId: string | null;
+  triggeredBy?: string | null;
+  triggerType?: TriggerType;
   status: ExecutionStatus;
   totalItems: number;
   successCount: number;
@@ -462,6 +586,21 @@ export interface ExecutionNodeRun {
   finishedAt: string | null;
 }
 
+export interface ExecutionStepLog {
+  nodeId: string;
+  nodeLabel: string;
+  nodeType: NodeType;
+  ok: boolean;
+  httpMethod: string | null;
+  requestUrl: string | null;
+  maskedHeaders: Record<string, string> | null;
+  requestBody: unknown;
+  httpStatus: number | null;
+  responseBody: unknown;
+  errorMessage: string | null;
+  durationMs: number;
+}
+
 export interface ExecutionItemLog {
   id: string;
   executionId: string;
@@ -478,6 +617,7 @@ export interface ExecutionItemLog {
   responseBody: unknown;
   errorMessage: string | null;
   durationMs: number;
+  steps?: ExecutionStepLog[];
   createdAt: string;
 }
 
@@ -544,11 +684,19 @@ export function createDefaultNodeConfig(type: NodeType): Record<string, unknown>
       return LoopConfigSchema.parse({});
     case 'if_condition':
       return IfConditionConfigSchema.parse({});
+    case 'switch':
+      return SwitchConfigSchema.parse({});
+    case 'set_fields':
+      return SetFieldsConfigSchema.parse({});
+    case 'wait':
+      return WaitConfigSchema.parse({});
     case 'merge':
       return MergeConfigSchema.parse({});
     case 'http_request':
       return HttpRequestConfigSchema.parse({});
     case 'export_excel':
       return ExportExcelConfigSchema.parse({});
+    case 'sticky_note':
+      return StickyNoteConfigSchema.parse({});
   }
 }
