@@ -4,6 +4,7 @@ import {
   analyzeUpstreamContext,
   applyFieldMappings,
   autoMatchColumns,
+  deduplicateColumnNames,
   describeExpressionReferences,
   detectCandidateDataPaths,
   evaluateIfCondition,
@@ -11,6 +12,7 @@ import {
   extractFieldsFromSample,
   getByPath,
   getNextNodeNumber,
+  parseDelimitedText,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
@@ -576,5 +578,85 @@ describe('@api-ops/shared', () => {
     expect(codes.has('unbound_custom_node')).toBe(true);
     // Sticky notes must never trigger validation errors
     expect(issues.some((i) => i.nodeId === 'note_1')).toBe(false);
+  });
+
+  it('parses RFC 4180 CSV/TSV with multi-line quotes, mid-field quotes, JSON, sep=, and duplicate headers', () => {
+    // 1. Multi-line quoted Thai text + blank line inside quotes + commas + escaped quotes + JSON
+    const csvMulti = [
+      '\uFEFFid,"Customer\nName",address,payload,price',
+      '1,"สมชาย, ใจดี","123 ถ.สุขุมวิท\r\n\r\nแขวงคลองเตย, กทม. 10110","{""role"":""Admin"",""note"":""A, B""}","1,250.00"',
+      '2,TV 55" Smart,จอ 27" IPS 4K,"  keep spaces  ",15000',
+      '3, "Quoted with outer spaces" , "Line 1\rLine 2" ,"""" ,0',
+    ].join('\r\n');
+
+    const parsed = parseDelimitedText(csvMulti);
+    expect(parsed.delimiter).toBe(',');
+    expect(parsed.columns).toEqual(['id', 'Customer Name', 'address', 'payload', 'price']);
+    expect(parsed.rows).toHaveLength(3);
+
+    expect(parsed.rows[0]).toEqual({
+      id: '1',
+      'Customer Name': 'สมชาย, ใจดี',
+      address: '123 ถ.สุขุมวิท\n\nแขวงคลองเตย, กทม. 10110',
+      payload: '{"role":"Admin","note":"A, B"}',
+      price: '1,250.00',
+    });
+
+    // Unquoted mid-field quotes must NOT swallow following commas or columns
+    expect(parsed.rows[1]).toEqual({
+      id: '2',
+      'Customer Name': 'TV 55" Smart',
+      address: 'จอ 27" IPS 4K',
+      payload: '  keep spaces  ',
+      price: '15000',
+    });
+
+    // Spaces outside quotes are stripped; standalone \r inside quotes normalized to \n; """" -> "
+    expect(parsed.rows[2]).toEqual({
+      id: '3',
+      'Customer Name': 'Quoted with outer spaces',
+      address: 'Line 1\nLine 2',
+      payload: '"',
+      price: '0',
+    });
+
+    // 2. Excel sep=; directive and regional semicolon CSV
+    const semiCsv = 'sep=;\nid;name;amount\n1;"บริษัท เอ; บี";1,500\n';
+    const semiParsed = parseDelimitedText(semiCsv);
+    expect(semiParsed.delimiter).toBe(';');
+    expect(semiParsed.columns).toEqual(['id', 'name', 'amount']);
+    expect(semiParsed.rows[0]).toEqual({ id: '1', name: 'บริษัท เอ; บี', amount: '1,500' });
+
+    // Single-column CSV with semicolons inside data must NOT split on ;
+    const oneCol = 'note\nfoo; bar\nbaz; qux\n';
+    const oneColParsed = parseDelimitedText(oneCol);
+    expect(oneColParsed.columns).toEqual(['note']);
+    expect(oneColParsed.rows).toEqual([{ note: 'foo; bar' }, { note: 'baz; qux' }]);
+
+    // 3. Clipboard Paste (TSV from Excel with multi-line cell and commas inside cells)
+    const excelPaste = 'id\tname\taddress\n1\t"สมชาย\nใจดี"\t123 Main St, Bangkok\n';
+    const pasted = parseDelimitedText(excelPaste, { preferTab: true });
+    expect(pasted.delimiter).toBe('\t');
+    expect(pasted.rows[0]).toEqual({
+      id: '1',
+      name: 'สมชาย\nใจดี',
+      address: '123 Main St, Bangkok',
+    });
+
+    // 4. Duplicate column names & extra cells past header width
+    expect(deduplicateColumnNames(['name', 'email', 'name', '', 'name'])).toEqual([
+      'name',
+      'email',
+      'name_2',
+      'Column_4',
+      'name_3',
+    ]);
+    const extraColCsv = 'a,b\n1,2,extra_val\n3,4,\n';
+    const extraParsed = parseDelimitedText(extraColCsv);
+    expect(extraParsed.columns).toEqual(['a', 'b', 'Column_3']);
+    expect(extraParsed.rows).toEqual([
+      { a: '1', b: '2', Column_3: 'extra_val' },
+      { a: '3', b: '4', Column_3: '' },
+    ]);
   });
 });

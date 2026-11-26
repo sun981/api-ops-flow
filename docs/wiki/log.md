@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-11-25
+updated: 2026-11-27
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,21 @@ updated: 2026-11-25
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-11-27] ux | Full-Width Multiline HTTP Endpoint Input & Drag-Resizable Node Inspector
+- **Problem:** HTTP Request endpoint URL shared a cramped `grid-cols-3` row with the HTTP method dropdown (~162px usable width inside fixed `w-96` Inspector), with single-line raw `<input>` and truncated live preview — making long REST endpoints with multiple `{{}}` pills (e.g. Kissflow process URLs) hard to read and edit.
+- **Change:**
+  - Added `multiline`, `stripNewlines`, and `previewPrefix` support to `apps/frontend/src/components/ExpressionInput.tsx` (auto-growing `<textarea>` in Raw mode, wrapped Pill view, full wrapped Live URL preview combining active Connection Base URL).
+  - Updated `apps/frontend/src/components/NodeInspector.tsx` (and `activeEnv` prop from `App.tsx`) to give HTTP Endpoint Path/URL 100% full width under a compact Method + Base URL header, and upgraded the right Inspector sidebar to drag-resizable (`360px–760px`, default `440px`, persisted in `localStorage`).
+- **Wiki pages updated:** `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
+## [2026-11-27] fix | RFC 4180 CSV/TSV Import & Paste Parser + Thai Excel Encoding Fallback
+- **Problem:** CSV import previously split by `\r?\n` before parsing quotes (corrupting multi-line quoted cells), treated mid-field unquoted `"` (e.g. `TV 55" Smart,15000`) as opening quotes that swallowed commas, used naive `split()` for `.tsv` and `NodeInspector` Paste, only decoded UTF-8, and could shift `.xlsx` columns when blank header cells existed.
+- **Fix:**
+  - Added shared RFC 4180 parser `packages/shared/src/csvParser.ts` (`parseDelimitedText`, `parseDelimitedRecords`, `detectDelimitedSeparator`, `deduplicateColumnNames`) supporting multi-line quoted cells, escaped `""`, unquoted mid-field `"`, Excel `sep=` directives, `;` delimiter auto-detection, header deduplication, and extra-column auto-expansion.
+  - Wired into `apps/backend/src/services/excelService.ts` with BOM + strict UTF-8 + Windows-874 (Thai Excel ANSI) / UTF-16LE/BE decoding, fixed `.xlsx` sparse-header column mapping, and included `\r` in CSV export escaping.
+  - Wired into `apps/frontend/src/components/NodeInspector.tsx` (`handlePasteTable` with `preferTab: true`, plus full-text hover `title` on table cells).
+- **Wiki pages updated:** `architecture/node-catalog.md`, `log.md`.
 
 ## [2026-11-25] feature | Platform Roadmap Batch (#2, #5–#14): 4 New Nodes, Pipe Filters, Validation, Dry-Run, Resume, Versions, Triggers, RBAC & Perf
 - **Code changes:**

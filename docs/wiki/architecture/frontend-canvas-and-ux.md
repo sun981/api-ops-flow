@@ -1,7 +1,7 @@
 ---
 title: Frontend Canvas & UX
 type: architecture
-updated: 2026-11-25
+updated: 2026-11-27
 source_files:
   - apps/frontend/src/App.tsx
   - apps/frontend/src/components/WorkflowNodeCard.tsx
@@ -47,10 +47,11 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 3. Node Inspector & n8n-Style Variable Authoring
 
-`NodeInspector.tsx` มี **3 แท็บ** (`Configuration` / `Upstream` / `Output`) พร้อมปุ่ม **`⤢ Expand`** เปิดเป็น **3-Pane Full-Screen Modal (Input | Configuration | Output)** สไตล์ n8n:
+`NodeInspector.tsx` เป็น **Drag-Resizable Sidebar** (ค่าเริ่มต้น `440px`, ลากขอบซ้ายปรับได้ `360–760px`, จำค่าใน `localStorage`, ดับเบิลคลิกขอบเพื่อรีเซ็ต) มี **3 แท็บ** (`Configuration` / `Upstream` / `Output`) พร้อมปุ่ม **`⤢ Expand`** เปิดเป็น **3-Pane Full-Screen Modal (Input | Configuration | Output)** สไตล์ n8n:
 
 1. **`Configuration`:**
    - ทุกช่อง Expression ใช้ **`ExpressionInput.tsx`** ในโหมด **Inline Pill / Token** (แสดง `[ #3 POST User › id × ]` สีตามประเภทโหนด, ชี้เมาส์เพื่อดูค่าจริง + ไฮไลต์การ์ดโหนด `#3` บน Canvas, คลิก Pill เพื่อเปลี่ยนฟิลด์, พิมพ์ `{{` หรือกด `Ctrl+Space` เพื่อเปิด Picker, รองรับ Drag & Drop และมีปุ่มสลับ `Raw` เพื่อพิมพ์เอง)
+   - **HTTP Request Endpoint Path / URL:** แยก Method ไว้แถวบนคู่กับ Base URL hint ของ Connection แล้วให้ช่อง Endpoint เต็มความกว้าง 100% ด้วย `ExpressionInput` โหมด `multiline` + `stripNewlines` (textarea ขยายความสูงอัตโนมัติในโหมด Raw และ Live Preview แสดง URL เต็มพร้อม Base URL แบบไม่ตัดคำ)
    - **`VariablePickerPopover.tsx` (2-Pane Smart Picker ~580px):** ฝั่งซ้ายเลือกแหล่งข้อมูล (`Previous Input`, `Current Loop`, `#1`, `#2`, `#3`...), ฝั่งขวาแสดง **⭐ Quick Picks** + หมวดหมู่ฟิลด์ (`Response Body`, `HTTP Status & Headers`, `Loop Item`, `Original Row`), ช่องค้นหาข้ามทุกโหนด, ปุ่ม **▶ Run** บนหัวโหนดที่ยังไม่มี live output และรองรับ **Drag & Drop** (`application/x-apiops-expr`)
    - **HTTP Request JSON Template:** ใช้ `SyntaxEditor` (`forwardRef` รองรับ `insertAtCursor`), รองรับ Drop ตัวแปรจาก Picker/Left Pane ตรงเคอร์เซอร์, Autocomplete เมื่อพิมพ์ `{{`, และ **Live Payload Preview**
 2. **`Upstream (N)` / Left Pane ใน 3-Pane Modal:** แสดง `DATA FLOW CHAIN` breadcrumb, ช่องค้นหา + ปุ่มกรองตามโหนด `#1/#2/#3`, และรายการฟิลด์ที่ **ลากวาง (Drag & Drop)** เข้าช่อง Config ตรงกลางหรือคลิกเพื่อคัดลอกได้ทันที

@@ -30,11 +30,13 @@ import {
 import type { Completion } from '@codemirror/autocomplete';
 import {
   describeExpressionReferences,
+  parseDelimitedText,
   resolveJsonTemplate,
   type CodeNodeConfig,
   type Connection,
   type CustomNodeDefinition,
   type CustomNodeInstanceConfig,
+  type EnvType,
   type ExcelInputConfig,
   type ExportExcelConfig,
   type FieldMapperConfig,
@@ -65,6 +67,7 @@ interface NodeInspectorProps {
   nodeNumber?: number;
   nodeType: NodeType;
   label: string;
+  activeEnv?: EnvType;
   disabled?: boolean;
   pinnedOutput?: unknown;
   validationIssues?: GraphValidationIssue[];
@@ -91,11 +94,17 @@ interface NodeInspectorProps {
   onClose: () => void;
 }
 
+const INSPECTOR_WIDTH_KEY = 'api_ops_inspector_width';
+const DEFAULT_INSPECTOR_WIDTH = 440;
+const MIN_INSPECTOR_WIDTH = 360;
+const MAX_INSPECTOR_WIDTH = 760;
+
 export function NodeInspector({
   nodeId,
   nodeNumber,
   nodeType,
   label,
+  activeEnv = 'DEV',
   disabled,
   pinnedOutput,
   validationIssues = [],
@@ -123,6 +132,51 @@ export function NodeInspector({
 }: NodeInspectorProps) {
   const [tab, setTab] = useState<'config' | 'input' | 'output'>('config');
   const [expandedModal, setExpandedModal] = useState(false);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_INSPECTOR_WIDTH && saved <= MAX_INSPECTOR_WIDTH) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_INSPECTOR_WIDTH;
+  });
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+
+  const startSidebarResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = inspectorWidth;
+    setResizingSidebar(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(
+        MAX_INSPECTOR_WIDTH,
+        Math.max(MIN_INSPECTOR_WIDTH, startWidth + (startX - ev.clientX))
+      );
+      setInspectorWidth(next);
+    };
+    const onUp = (ev: MouseEvent) => {
+      const finalWidth = Math.min(
+        MAX_INSPECTOR_WIDTH,
+        Math.max(MIN_INSPECTOR_WIDTH, startWidth + (startX - ev.clientX))
+      );
+      setInspectorWidth(finalWidth);
+      setResizingSidebar(false);
+      try {
+        localStorage.setItem(INSPECTOR_WIDTH_KEY, String(Math.round(finalWidth)));
+      } catch {
+        // ignore storage errors
+      }
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [showPasteBox, setShowPasteBox] = useState(false);
@@ -201,28 +255,15 @@ export function NodeInspector({
   };
 
   const handlePasteTable = () => {
-    const lines = pasteText
-      .split(/\r?\n/)
-      .map((l) => l.trimEnd())
-      .filter((l) => l.trim().length > 0);
-    if (lines.length < 2) return;
-    const delim = lines[0].includes('\t') ? '\t' : ',';
-    const columns = lines[0].split(delim).map((c, idx) => c.trim() || `Column_${idx + 1}`);
-    const rows = lines.slice(1).map((line) => {
-      const cells = line.split(delim);
-      const row: Record<string, unknown> = {};
-      columns.forEach((col, i) => {
-        row[col] = (cells[i] ?? '').trim();
-      });
-      return row;
-    });
+    const parsed = parseDelimitedText(pasteText, { preferTab: true });
+    if (parsed.columns.length === 0 || parsed.rows.length === 0) return;
     onChangeConfig({
       ...config,
       fileName: 'pasted-table',
       sheets: ['Pasted'],
       sheetName: 'Pasted',
-      columns,
-      rows,
+      columns: parsed.columns,
+      rows: parsed.rows,
     });
     setShowPasteBox(false);
     setPasteText('');
@@ -829,6 +870,7 @@ export function NodeInspector({
                     <td key={col} className="px-1 py-0.5">
                       <input
                         value={String(row[col] ?? '')}
+                        title={String(row[col] ?? '')}
                         onChange={(e) => {
                           const nextRows = rows.map((r, i) =>
                             i === rIdx ? { ...r, [col]: e.target.value } : r
@@ -1965,6 +2007,17 @@ export function NodeInspector({
           }
         }
 
+        const selectedConnection = connections.find((c) => c.id === cfg.connectionId);
+        const activeBaseUrl = selectedConnection?.envs?.[activeEnv]?.baseUrl?.trim() ?? '';
+        const methodColorClass =
+          cfg.method === 'GET'
+            ? 'text-emerald-300 border-emerald-500/40'
+            : cfg.method === 'DELETE'
+              ? 'text-rose-300 border-rose-500/40'
+              : cfg.method === 'PUT' || cfg.method === 'PATCH'
+                ? 'text-amber-300 border-amber-500/40'
+                : 'text-sky-300 border-sky-500/40';
+
         return (
           <div className="space-y-3">
             <div>
@@ -1988,32 +2041,48 @@ export function NodeInspector({
               </select>
             </div>
 
-            <div className="grid grid-cols-3 items-start gap-1.5">
-              <select
-                value={cfg.method ?? 'POST'}
-                disabled={configReadOnly}
-                onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono font-bold text-sky-300"
-              >
-                {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-              <div className="col-span-2">
-                <ExpressionInput
-                  value={cfg.path ?? ''}
-                  disabled={configReadOnly}
-                  onChange={(next) => onChangeConfig({ ...cfg, path: next })}
-                  analysis={upstreamAnalysis}
-                  onRunUpstreamNode={onRunUpstreamNode}
-                  onHoverNode={onHoverNode}
-                  insertMode="cursor"
-                  placeholder="/api/v1/users/{{#2.body.id}}"
-                  buttonLabel="{x}"
-                />
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={cfg.method ?? 'POST'}
+                    disabled={configReadOnly}
+                    onChange={(e) => onChangeConfig({ ...cfg, method: e.target.value })}
+                    className={`rounded-lg border bg-slate-950 px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-indigo-500 ${methodColorClass}`}
+                  >
+                    {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="text-[11px] font-medium text-slate-400">
+                    Endpoint Path / URL
+                  </label>
+                </div>
+                {activeBaseUrl && (
+                  <span
+                    title={`Active Base URL (${activeEnv}): ${activeBaseUrl}`}
+                    className="max-w-[55%] truncate rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+                  >
+                    {activeEnv}: {activeBaseUrl}
+                  </span>
+                )}
               </div>
+              <ExpressionInput
+                value={cfg.path ?? ''}
+                disabled={configReadOnly}
+                onChange={(next) => onChangeConfig({ ...cfg, path: next })}
+                analysis={upstreamAnalysis}
+                onRunUpstreamNode={onRunUpstreamNode}
+                onHoverNode={onHoverNode}
+                insertMode="cursor"
+                multiline
+                stripNewlines
+                previewPrefix={activeBaseUrl || undefined}
+                placeholder="/process/2/{{#1.account_id}}/{{#1.process_id}}/{{#2.body._id}}/progress"
+                buttonLabel="{x}"
+              />
             </div>
 
             {cfg.method !== 'GET' && (
@@ -2553,7 +2622,28 @@ export function NodeInspector({
 
   return (
     <>
-      <div className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900">
+      <div
+        style={{ width: `${inspectorWidth}px` }}
+        className="relative flex h-full shrink-0 flex-col border-l border-slate-800 bg-slate-900"
+      >
+        {/* Left Drag-Resize Handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="ลากเพื่อปรับความกว้างแผงตั้งค่า (ดับเบิลคลิกเพื่อรีเซ็ต)"
+          onMouseDown={startSidebarResize}
+          onDoubleClick={() => {
+            setInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+            try {
+              localStorage.setItem(INSPECTOR_WIDTH_KEY, String(DEFAULT_INSPECTOR_WIDTH));
+            } catch {
+              // ignore storage errors
+            }
+          }}
+          className={`absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize transition ${
+            resizingSidebar ? 'bg-indigo-500/70' : 'hover:bg-indigo-500/40'
+          }`}
+        />
         {/* Sidebar Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">

@@ -3,9 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
 import { buildApp } from './server.js';
 import { DEMO_CONNECTION_ID, DEMO_WORKFLOW_ID } from './db/seed.js';
 import { matchesCronExpression } from './services/schedulerService.js';
+import { parseSpreadsheetBuffer } from './services/excelService.js';
 
 describe('@api-ops/backend E2E integration', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-test-'));
@@ -1224,5 +1226,59 @@ describe('@api-ops/backend E2E integration', () => {
         payload: { authEnabled: false },
       });
     }
+  });
+
+  it('parses CSV (UTF-8 BOM, multi-line quotes, mid-field quotes, Windows-874 Thai, UTF-16LE), TSV, and sparse XLSX cleanly', async () => {
+    // 1. UTF-8 BOM CSV with multi-line quoted text & unquoted mid-field "
+    const utf8Csv = Buffer.from(
+      '\uFEFFcode,title,address,price\r\n' +
+        'P01,TV 55" OLED,"99 ถ.พระราม 9\r\nห้วยขวาง, กทม.",29900\r\n' +
+        'P02,"สายชาร์จ ""USB-C"" 2m","ชั้น 5, อาคาร A",490\r\n',
+      'utf8'
+    );
+    const parsedCsv = await parseSpreadsheetBuffer(utf8Csv, 'kissflow-import.csv');
+    expect(parsedCsv.columns).toEqual(['code', 'title', 'address', 'price']);
+    expect(parsedCsv.rows).toEqual([
+      { code: 'P01', title: 'TV 55" OLED', address: '99 ถ.พระราม 9\nห้วยขวาง, กทม.', price: '29900' },
+      { code: 'P02', title: 'สายชาร์จ "USB-C" 2m', address: 'ชั้น 5, อาคาร A', price: '490' },
+    ]);
+
+    // 2. Legacy Thai Excel ANSI CSV (Windows-874 / TIS-620): "ชื่อ,เมือง\r\nกข,ขอนแก่น"
+    // Windows-874 bytes: ช=0xAA, ื=0xD7, ่=0xE8, อ=0xCD ; ก=0xA1, ข=0xA2
+    const win874Buf = Buffer.from([
+      0xaa, 0xd7, 0xe8, 0xcd, 0x2c, 0x63, 0x6f, 0x64, 0x65, 0x0d, 0x0a,
+      0xa1, 0xa2, 0x2c, 0x30, 0x31, 0x0d, 0x0a,
+    ]);
+    const parsed874 = await parseSpreadsheetBuffer(win874Buf, 'thai-excel.csv');
+    expect(parsed874.columns).toEqual(['ชื่อ', 'code']);
+    expect(parsed874.rows).toEqual([{ ชื่อ: 'กข', code: '01' }]);
+
+    // 3. UTF-16LE BOM CSV
+    const utf16Text = 'id,note\r\n1,"สวัสดี\r\nชาวโลก"\r\n';
+    const utf16Buf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Text, 'utf16le')]);
+    const parsedUtf16 = await parseSpreadsheetBuffer(utf16Buf, 'unicode.csv');
+    expect(parsedUtf16.rows).toEqual([{ id: '1', note: 'สวัสดี\nชาวโลก' }]);
+
+    // 4. TSV with quoted multi-line cell
+    const tsvBuf = Buffer.from('id\tdesc\n1\t"Line A\nLine B"\n', 'utf8');
+    const parsedTsv = await parseSpreadsheetBuffer(tsvBuf, 'export.tsv');
+    expect(parsedTsv.sheetName).toBe('TSV');
+    expect(parsedTsv.rows).toEqual([{ id: '1', desc: 'Line A\nLine B' }]);
+
+    // 5. XLSX with blank header columns in the middle + duplicate header names (no column shift!)
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.getRow(1).getCell(1).value = 'id';
+    ws.getRow(1).getCell(4).value = 'email';
+    ws.getRow(1).getCell(5).value = 'email';
+    ws.getRow(2).getCell(1).value = 'U1';
+    ws.getRow(2).getCell(4).value = 'primary@corp.th';
+    ws.getRow(2).getCell(5).value = 'backup@corp.th';
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+    const parsedXlsx = await parseSpreadsheetBuffer(xlsxBuf, 'sparse.xlsx');
+    expect(parsedXlsx.columns).toEqual(['id', 'email', 'email_2']);
+    expect(parsedXlsx.rows).toEqual([
+      { id: 'U1', email: 'primary@corp.th', email_2: 'backup@corp.th' },
+    ]);
   });
 });

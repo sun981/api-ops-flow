@@ -6,3 +6,4 @@ export * from './conditionEvaluator.js';
 export * from './loopScope.js';
 export * from './upstreamContext.js';
 export * from './graphValidator.js';
+export * from './csvParser.js';

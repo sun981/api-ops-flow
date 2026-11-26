@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Code2, Sparkles, X } from 'lucide-react';
 import {
   describeExpressionReferences,
@@ -25,6 +25,12 @@ interface ExpressionInputProps {
   className?: string;
   inputClassName?: string;
   showPreview?: boolean;
+  /** Render an auto-growing wrapped input & full wrapped preview — ideal for long URLs/endpoints with {{}} pills. */
+  multiline?: boolean;
+  /** Strip newlines on paste/Enter when `multiline` is used for single-line values like URLs. */
+  stripNewlines?: boolean;
+  /** Optional prefix prepended to the resolved preview strip (e.g. Connection Base URL for relative paths). */
+  previewPrefix?: string;
 }
 
 const SINGLE_EXPR_RE = /^\{\{\s*[^}]+\s*\}\}$/;
@@ -80,8 +86,11 @@ export function ExpressionInput({
   className = '',
   inputClassName = '',
   showPreview = true,
+  multiline = false,
+  stripNewlines = false,
+  previewPrefix,
 }: ExpressionInputProps) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
 
   const [rawMode, setRawMode] = useState(false);
@@ -93,6 +102,16 @@ export function ExpressionInput({
 
   const segments = useMemo(() => splitTemplateSegments(value), [value]);
   const hasExpressions = useMemo(() => segments.some((s) => s.type === 'expr'), [segments]);
+
+  // Auto-size textarea height whenever multiline raw editor is visible or value changes
+  useEffect(() => {
+    if (!multiline) return;
+    const el = inputRef.current;
+    if (el && el.tagName === 'TEXTAREA') {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+    }
+  }, [multiline, rawMode, value, hasExpressions]);
 
   const refs = useMemo(
     () => (hasExpressions ? describeExpressionReferences(value, analysis) : []),
@@ -113,9 +132,19 @@ export function ExpressionInput({
   }, [refs, segments]);
 
   const resolvedPreview = useMemo(() => {
-    if (!showPreview || refs.length === 0) return null;
+    if (!showPreview) return null;
+    if (refs.length === 0) {
+      if (!previewPrefix || !value.trim()) return null;
+      const trimmedVal = value.trim();
+      if (/^https?:\/\//i.test(trimmedVal)) return null;
+      const normalizedPath = trimmedVal.startsWith('/') ? trimmedVal : `/${trimmedVal}`;
+      return {
+        hasValue: true,
+        text: `${previewPrefix.replace(/\/+$/, '')}${normalizedPath}`,
+      };
+    }
     const trimmed = value.trim();
-    if (SINGLE_EXPR_RE.test(trimmed)) {
+    if (SINGLE_EXPR_RE.test(trimmed) && !previewPrefix) {
       const val = resolveExpressionValue(trimmed, analysis.previewContext);
       return {
         hasValue: val !== undefined,
@@ -127,11 +156,16 @@ export function ExpressionInput({
     }
     const allResolved = refs.every((r) => r.isResolved);
     const rendered = resolveTemplateString(value, analysis.previewContext);
+    const trimmedRendered = rendered.trim();
+    const withPrefix =
+      previewPrefix && trimmedRendered && !/^https?:\/\//i.test(trimmedRendered)
+        ? `${previewPrefix.replace(/\/+$/, '')}${trimmedRendered.startsWith('/') ? trimmedRendered : `/${trimmedRendered}`}`
+        : rendered;
     return {
       hasValue: allResolved,
-      text: rendered,
+      text: withPrefix,
     };
-  }, [analysis.previewContext, refs, showPreview, value]);
+  }, [analysis.previewContext, previewPrefix, refs, showPreview, value]);
 
   const handleInsert = (expr: string) => {
     if (disabled) return;
@@ -178,10 +212,11 @@ export function ExpressionInput({
     onChange(next);
   };
 
-  const handleRawInputChange = (nextVal: string, selectionStart: number | null) => {
+  const handleRawInputChange = (rawNextVal: string, selectionStart: number | null) => {
+    const nextVal = stripNewlines ? rawNextVal.replace(/[\r\n]+/g, '') : rawNextVal;
     onChange(nextVal);
     // Auto-open the 2-Pane Picker whenever the user types `{{`!
-    const cursor = selectionStart ?? nextVal.length;
+    const cursor = Math.min(selectionStart ?? nextVal.length, nextVal.length);
     if (cursor >= 2 && nextVal.slice(cursor - 2, cursor) === '{{') {
       setReplaceRange(null);
       setPickerInitialGroup(null);
@@ -196,11 +231,12 @@ export function ExpressionInput({
     if (!dropped || !dropped.includes('{{')) return;
     e.preventDefault();
     setDragOver(false);
+    const sanitized = stripNewlines ? dropped.replace(/[\r\n]+/g, '') : dropped;
     if (insertMode === 'replace') {
-      onChange(dropped);
+      onChange(sanitized);
       setRawMode(false);
     } else {
-      onChange(`${value}${dropped}`);
+      onChange(`${value}${sanitized}`);
     }
   };
 
@@ -235,7 +271,9 @@ export function ExpressionInput({
                 }
               }}
               title="คลิกที่ช่องว่างเพื่อแก้ไขข้อความ, คลิกที่ Pill เพื่อเปลี่ยนฟิลด์, หรือลากตัวแปรมาวางที่นี่"
-              className={`flex min-h-[30px] w-full flex-wrap items-center gap-1 rounded-lg border bg-slate-950 px-2 py-1 text-xs transition ${
+              className={`flex w-full flex-wrap items-center gap-1 rounded-lg border bg-slate-950 text-xs transition ${
+                multiline ? 'min-h-[42px] px-2.5 py-1.5 leading-relaxed' : 'min-h-[30px] px-2 py-1'
+              } ${
                 dragOver
                   ? 'border-cyan-400 ring-2 ring-cyan-400/40'
                   : 'border-slate-700 hover:border-slate-500'
@@ -307,7 +345,9 @@ export function ExpressionInput({
                     )}
                     <span className="max-w-[96px] truncate">{shortSource}</span>
                     <span className="opacity-50">›</span>
-                    <span className="max-w-[115px] truncate font-mono text-[10px] font-semibold">
+                    <span
+                      className={`${multiline ? 'max-w-[180px]' : 'max-w-[115px]'} truncate font-mono text-[10px] font-semibold`}
+                    >
                       {shortField}
                     </span>
                     {!disabled && (
@@ -328,9 +368,43 @@ export function ExpressionInput({
                 );
               })}
             </div>
+          ) : multiline ? (
+            <textarea
+              ref={(node) => {
+                inputRef.current = node;
+              }}
+              rows={2}
+              value={value}
+              disabled={disabled}
+              onChange={(e) => handleRawInputChange(e.target.value, e.target.selectionStart)}
+              onBlur={() => {
+                if (hasExpressions && !pickerOpen) setRawMode(false);
+              }}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === ' ') {
+                  e.preventDefault();
+                  setReplaceRange(null);
+                  setPickerInitialGroup(null);
+                  setPickerOpen(true);
+                } else if (e.key === 'Enter' && (stripNewlines || !e.shiftKey)) {
+                  e.preventDefault();
+                  if (hasExpressions) setRawMode(false);
+                  else e.currentTarget.blur();
+                }
+              }}
+              placeholder={placeholder}
+              className={
+                inputClassName ||
+                `block w-full resize-y break-all rounded-lg border bg-slate-950 px-2.5 py-1.5 font-mono text-xs leading-relaxed text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60 ${
+                  dragOver ? 'border-cyan-400 ring-2 ring-cyan-400/40' : 'border-slate-700'
+                }`
+              }
+            />
           ) : (
             <input
-              ref={inputRef}
+              ref={(node) => {
+                inputRef.current = node;
+              }}
               value={value}
               disabled={disabled}
               onChange={(e) => handleRawInputChange(e.target.value, e.target.selectionStart)}
@@ -403,14 +477,18 @@ export function ExpressionInput({
 
       {/* Live Resolved Preview Strip */}
       {showPreview && resolvedPreview && (
-        <div className="flex items-center gap-1.5 rounded-md border border-slate-800/80 bg-slate-950/80 px-2 py-1 font-mono text-[10px]">
+        <div
+          className={`flex gap-1.5 rounded-md border border-slate-800/80 bg-slate-950/80 px-2 py-1 font-mono text-[10px] ${
+            multiline ? 'items-start' : 'items-center'
+          }`}
+        >
           <Sparkles
-            className={`h-2.5 w-2.5 shrink-0 ${
+            className={`h-2.5 w-2.5 shrink-0 ${multiline ? 'mt-0.5' : ''} ${
               resolvedPreview.hasValue ? 'text-emerald-400' : 'text-amber-400'
             }`}
           />
           <span
-            className={`truncate ${
+            className={`${multiline ? 'break-all whitespace-pre-wrap leading-relaxed' : 'truncate'} ${
               resolvedPreview.hasValue ? 'text-emerald-300' : 'text-amber-300/80'
             }`}
             title={resolvedPreview.text}

@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { getByPath, type ExecutionItemLog, type ExportExcelConfig } from '@api-ops/shared';
+import {
+  deduplicateColumnNames,
+  getByPath,
+  parseDelimitedText,
+  type ExecutionItemLog,
+  type ExportExcelConfig,
+} from '@api-ops/shared';
 
 export interface ParsedSheetResult {
   fileName: string;
@@ -27,32 +33,39 @@ function normalizeCellValue(val: ExcelJS.CellValue): unknown {
   return val;
 }
 
-function parseCsvLine(line: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
-        current += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        current += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      result.push(current);
-      current = '';
-    } else {
-      current += ch;
-    }
+/**
+ * Decode CSV/TSV file buffers with BOM + UTF-8 + Thai Excel (Windows-874 / TIS-620) fallback.
+ */
+export function decodeSpreadsheetTextBuffer(buffer: Buffer): string {
+  if (buffer.length === 0) return '';
+
+  // UTF-8 BOM
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(buffer.subarray(3));
   }
-  result.push(current);
-  return result;
+  // UTF-16LE BOM
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buffer.subarray(2));
+  }
+  // UTF-16BE BOM
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(buffer.subarray(2));
+  }
+
+  // Prefer strict UTF-8 first
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    // Fallback for legacy Excel ANSI exports (e.g. Thai Windows-874 / TIS-620)
+    for (const encoding of ['windows-874', 'windows-1252'] as const) {
+      try {
+        return new TextDecoder(encoding).decode(buffer);
+      } catch {
+        // try next encoding
+      }
+    }
+    return buffer.toString('utf8');
+  }
 }
 
 export async function parseSpreadsheetBuffer(
@@ -63,29 +76,18 @@ export async function parseSpreadsheetBuffer(
   const ext = path.extname(fileName).toLowerCase();
 
   if (ext === '.csv' || ext === '.tsv') {
-    const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    const rawLines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (rawLines.length === 0) {
-      return { fileName, sheets: ['CSV'], sheetName: 'CSV', columns: [], rows: [] };
-    }
-    const delimiter = ext === '.tsv' ? '\t' : ',';
-    const splitLine = (line: string) =>
-      delimiter === '\t' ? line.split('\t') : parseCsvLine(line);
-
-    const headers = splitLine(rawLines[0]).map((h, i) => h.trim() || `Column_${i + 1}`);
-    const rows: Record<string, unknown>[] = [];
-    for (let i = 1; i < rawLines.length; i++) {
-      const cells = splitLine(rawLines[i]);
-      const row: Record<string, unknown> = {};
-      let hasValue = false;
-      headers.forEach((col, idx) => {
-        const v = (cells[idx] ?? '').trim();
-        if (v !== '') hasValue = true;
-        row[col] = v;
-      });
-      if (hasValue) rows.push(row);
-    }
-    return { fileName, sheets: ['CSV'], sheetName: 'CSV', columns: headers, rows };
+    const text = decodeSpreadsheetTextBuffer(buffer);
+    const parsed = parseDelimitedText(text, {
+      delimiter: ext === '.tsv' ? '\t' : undefined,
+    });
+    const sheetLabel = ext === '.tsv' ? 'TSV' : 'CSV';
+    return {
+      fileName,
+      sheets: [sheetLabel],
+      sheetName: sheetLabel,
+      columns: parsed.columns,
+      rows: parsed.rows,
+    };
   }
 
   const workbook = new ExcelJS.Workbook();
@@ -99,18 +101,31 @@ export async function parseSpreadsheetBuffer(
   const worksheet =
     (requestedSheet ? workbook.getWorksheet(requestedSheet) : undefined) ?? workbook.worksheets[0];
 
-  const columns: string[] = [];
   const headerRow = worksheet.getRow(1);
   const colCount = Math.max(headerRow.cellCount, worksheet.columnCount);
+  const rawHeaderEntries: Array<{ colIndex: number; rawName: string }> = [];
   for (let c = 1; c <= colCount; c++) {
     const rawHeader = normalizeCellValue(headerRow.getCell(c).value);
-    const label = String(rawHeader ?? '').trim();
+    const label = String(rawHeader ?? '').replace(/[\r\n]+/g, ' ').trim();
     if (label) {
-      columns.push(label);
-    } else if (c <= headerRow.actualCellCount) {
-      columns.push(`Column_${c}`);
+      rawHeaderEntries.push({ colIndex: c, rawName: label });
+    } else if (c <= worksheet.columnCount) {
+      // Check if any data row actually has a value in this unnamed column
+      let hasDataInCol = false;
+      worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+        if (rowNumber === 1 || hasDataInCol) return;
+        const val = normalizeCellValue(row.getCell(c).value);
+        if (val !== '' && val !== null && val !== undefined) {
+          hasDataInCol = true;
+        }
+      });
+      if (hasDataInCol) {
+        rawHeaderEntries.push({ colIndex: c, rawName: `Column_${c}` });
+      }
     }
   }
+
+  const columns = deduplicateColumnNames(rawHeaderEntries.map((e) => e.rawName));
 
   const rows: Record<string, unknown>[] = [];
   worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
@@ -118,7 +133,7 @@ export async function parseSpreadsheetBuffer(
     const obj: Record<string, unknown> = {};
     let hasValue = false;
     columns.forEach((colName, idx) => {
-      const val = normalizeCellValue(row.getCell(idx + 1).value);
+      const val = normalizeCellValue(row.getCell(rawHeaderEntries[idx].colIndex).value);
       if (val !== '' && val !== null && val !== undefined) hasValue = true;
       obj[colName] = val;
     });
@@ -203,7 +218,7 @@ export async function generateExportReport(
   if (format === 'csv') {
     const escapeCsv = (val: unknown) => {
       const s = val === null || val === undefined ? '' : String(val);
-      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
         return `"${s.replace(/"/g, '""')}"`;
       }
       return s;

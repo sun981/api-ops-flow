@@ -1,12 +1,14 @@
 ---
 title: Node Catalog (14 Built-in Types)
 type: architecture
-updated: 2026-11-25
+updated: 2026-11-27
 source_files:
   - packages/shared/src/types.ts
+  - packages/shared/src/csvParser.ts
   - packages/shared/src/fieldMapperEngine.ts
   - packages/shared/src/schemaExtractor.ts
   - packages/shared/src/conditionEvaluator.ts
+  - apps/backend/src/services/excelService.ts
   - apps/backend/src/engine/executor.ts
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/StickyNoteNode.tsx
@@ -23,7 +25,7 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 
 | Category | `type` | UI Title | Handles | Key Config Fields | Runtime Output (`ctx[nodeId]`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Input** | `excel_input` | Excel / CSV Input | Out: default | `fileName`, `sheetName`, `sheets[]`, `columns[]`, `rows[]`, `hasHeader` | `{ fileName, sheetName, columns, rows, items }` |
+| **Input** | `excel_input` | Excel / CSV Input | Out: default | `fileName`, `sheetName`, `sheets[]`, `columns[]`, `rows[]`, `hasHeader` | `{ fileName, sheetName, columns, rows, items }` — CSV/TSV และ Paste ใช้ RFC 4180 parser ร่วมกัน (`packages/shared/src/csvParser.ts`) รองรับ multi-line quoted cells, mid-field `"`, `sep=`, `;`, Windows-874/UTF-16LE และ deduplicate header |
 | **Input** | `manual_form` | Manual Form Input | Out: default | `mode` (`form`/`json`), `fields[]`, `rawJson` | `{ ...record, item, items: [record], rows: [record] }` (ผสาน `webhookPayload` อัตโนมัติเมื่อถูกทริกเกอร์ผ่าน Webhook) |
 | **Transform** | `field_mapper` | Field Mapper | In / Out | `schemaSource` (GET path, `dataPath`, `candidatePaths`, `sampleResponse`), `targetFields[]`, `mappings[]`, `presetId` | Top-level: `{ ...first, item, items, rows, originalRows, validationErrors }`<br>Loop: `{ ...mapped, item: mapped, items }` |
 | **Transform** | `set_fields` | Set / Edit Fields | In / Out | `keepExisting` (merge/replace), `fields[]` (`key` dot-path, `value` with expressions & pipe filters, `valueType`: `auto`/`string`/`number`/`boolean`/`json`) | Top-level: แปลงทุกแถวหากต้นน้ำเป็น array หรือแปลง object เดี่ยว<br>Loop: แปลง object ของรอบปัจจุบัน |

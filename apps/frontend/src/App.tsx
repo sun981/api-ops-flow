@@ -2198,6 +2198,7 @@ export default function App() {
               nodeNumber={nodeNumberById[selectedNode.id]}
               nodeType={selectedNode.data.nodeType}
               label={selectedNode.data.label}
+              activeEnv={activeEnv}
               disabled={selectedNode.data.disabled}
               pinnedOutput={selectedNode.data.pinnedOutput}
               validationIssues={issuesByNodeId[selectedNode.id] ?? []}
