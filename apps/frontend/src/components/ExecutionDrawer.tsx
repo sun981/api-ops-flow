@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
   Activity,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Download,
   Edit3,
   Eye,
@@ -14,6 +16,7 @@ import {
   Play,
   RotateCcw,
   Square,
+  Webhook,
   X,
   XCircle,
 } from 'lucide-react';
@@ -263,6 +266,26 @@ export function ExecutionDrawer({
               <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                 {execution.mode}
               </span>
+              {execution.triggerType && execution.triggerType !== 'manual' && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                    execution.triggerType === 'mcp'
+                      ? 'bg-fuchsia-500/20 text-fuchsia-200'
+                      : execution.triggerType === 'schedule'
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'bg-cyan-500/20 text-cyan-200'
+                  }`}
+                >
+                  {execution.triggerType === 'mcp' && <Bot className="h-3 w-3" />}
+                  {execution.triggerType === 'schedule' && <Clock className="h-3 w-3" />}
+                  {execution.triggerType === 'webhook' && <Webhook className="h-3 w-3" />}
+                  {execution.triggerType === 'mcp'
+                    ? 'MCP Agent'
+                    : execution.triggerType === 'schedule'
+                      ? 'Cron'
+                      : 'Webhook'}
+                </span>
+              )}
               <span className="text-slate-400">
                 {completed}/{total} · <span className="text-emerald-400">{successCount} OK</span> ·{' '}
                 <span className="text-rose-400">{failedCount} Failed</span>

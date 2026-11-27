@@ -668,6 +668,28 @@ export type ExecutionStreamEvent =
   | { type: 'item:logged'; item: ExecutionItemLog }
   | { type: 'execution:finished'; execution: ExecutionSummary };
 
+export interface ActiveExecutionSnapshot {
+  execution: ExecutionSummary;
+  currentNodeId: string | null;
+  currentNodeLabel: string | null;
+  currentRowText: string | null;
+  currentDataPreview: string | null;
+  completedItems: number;
+  totalItems: number;
+  successCount: number;
+  failedCount: number;
+  updatedAt: string;
+}
+
+export type ActiveTasksStreamEvent =
+  | {
+      type: 'active:snapshot';
+      active: ActiveExecutionSnapshot[];
+      recent: ActiveExecutionSnapshot[];
+    }
+  | { type: 'active:upsert'; task: ActiveExecutionSnapshot }
+  | { type: 'active:removed'; executionId: string };
+
 export function createDefaultNodeConfig(type: NodeType): Record<string, unknown> {
   switch (type) {
     case 'excel_input':

@@ -1,7 +1,7 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-11-25
+updated: 2026-11-27
 source_files:
   - apps/backend/src/server.ts
   - apps/backend/src/routes/connections.ts
@@ -69,7 +69,9 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `POST` | `/api/executions/inspect-risk` | ตรวจจับ Mutating HTTP requests และประมาณจำนวนแถวก่อนยิง `PROD` |
 | `POST` | `/api/executions/run` | เริ่มรัน (`full` / `run_to_node` / `test_first_row` / `retry_failed`) คืน `202` พร้อม `execution` (หรือ `409` หาก PROD ขาด `confirmProd`) |
 | `POST` | `/api/executions/:id/stop` | ส่งสัญญาณ `AbortController.abort()` หยุดการรันทันที |
-| `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time |
+| `GET` | `/api/executions/active` | รายการงานที่กำลังรันอยู่ (`active`) และงานที่เพิ่งจบใน 5 นาที (`recent`) พร้อมโหนดปัจจุบัน, `currentRowText`, ตัวนับ items และ `triggerType` |
+| `GET` | `/api/executions/active/stream` | Global SSE stream broadcast (`active:snapshot` / `active:upsert` / `active:removed`) ให้ UI เห็นงานจาก MCP, Cron, Webhook และแท็บอื่นแบบ real-time |
+| `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time (replay event ที่ผ่านมาทั้งหมดเมื่อ attach กลางคัน) |
 | `GET` | `/api/executions` | ประวัติ Execution ทั้งหมด (Audit Logs) |
 | `GET` | `/api/executions/:id` | รายละเอียดเต็ม (`nodeRuns` + `itemLogs`) |
 | `PATCH` | `/api/executions/:id/items/:itemId` | แก้ `mappedPayload` ของแถวที่ failed เพื่อเตรียม `retry_failed` |
@@ -94,7 +96,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (12 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (13 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -109,6 +111,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `list_workflows` | ดูรายการ Workflow | Read-only |
 | `get_workflow` | อ่าน Workflow Graph JSON เต็ม | Read-only |
 | `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph | บังคับ `reviewStatus = 'pending_review'` |
-| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`) พร้อมคืน `liveSnapshot` เมื่อ `waitForCompletion: false` หรือ timeout | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
+| `list_active_executions` | ดูรายการงานที่กำลังรันและเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
 | `patch_execution_item` | แก้ payload แถวที่ failed ก่อน `retry_failed` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |

@@ -8,6 +8,7 @@ import { buildApp } from './server.js';
 import { DEMO_CONNECTION_ID, DEMO_WORKFLOW_ID } from './db/seed.js';
 import { matchesCronExpression } from './services/schedulerService.js';
 import { parseSpreadsheetBuffer } from './services/excelService.js';
+import { runRegistry } from './engine/executor.js';
 
 describe('@api-ops/backend E2E integration', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-test-'));
@@ -1280,5 +1281,180 @@ describe('@api-ops/backend E2E integration', () => {
     expect(parsedXlsx.rows).toEqual([
       { id: 'U1', email: 'primary@corp.th', email_2: 'backup@corp.th' },
     ]);
+  });
+
+  it('tracks live Current Tasks across MCP & manual runs via /api/executions/active, global SSE events, and MCP list_active_executions (excluding PROD)', async () => {
+    // 1. Create an approved workflow with a short Wait node so we can inspect active state mid-flight
+    const createRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Active Task Monitor Workflow',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'form_t',
+              type: 'manual_form',
+              position: { x: 40, y: 100 },
+              data: {
+                label: 'Seed Input',
+                config: {
+                  mode: 'form',
+                  fields: [{ name: 'tag', label: 'Tag', type: 'string', value: 'mcp-live' }],
+                },
+              },
+            },
+            {
+              id: 'wait_t',
+              type: 'wait',
+              position: { x: 260, y: 100 },
+              data: { label: 'Slow Step', config: { delayMs: 250, note: 'Simulate work' } },
+            },
+            {
+              id: 'set_t',
+              type: 'set_fields',
+              position: { x: 480, y: 100 },
+              data: {
+                label: 'Finalize Output',
+                config: {
+                  keepExisting: true,
+                  fields: [{ key: 'done', value: 'yes', valueType: 'string' }],
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'et1', source: 'form_t', target: 'wait_t' },
+            { id: 'et2', source: 'wait_t', target: 'set_t' },
+          ],
+        },
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const wfId = createRes.json().item.id as string;
+
+    const settingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = settingsRes.json().token as string;
+    const callMcp = async (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: Date.now(), method, params },
+      });
+
+    // Verify 13th tool list_active_executions is registered
+    const listToolsRes = await callMcp('tools/list');
+    const toolNames = (listToolsRes.json().result.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(toolNames).toContain('list_active_executions');
+
+    // Subscribe to global RunRegistry events
+    const observedEvents: Array<{ type: string; executionId?: string; status?: string; nodeLabel?: string | null }> = [];
+    const unsubGlobal = runRegistry.subscribeGlobal((ev) => {
+      if (ev.type === 'active:upsert') {
+        observedEvents.push({
+          type: ev.type,
+          executionId: ev.task.execution.id,
+          status: ev.task.execution.status,
+          nodeLabel: ev.task.currentNodeLabel,
+        });
+      }
+    });
+
+    try {
+      // 2. Start workflow via MCP with waitForCompletion: false
+      const mcpStart = await callMcp('tools/call', {
+        name: 'run_workflow_dev',
+        arguments: {
+          workflowId: wfId,
+          env: 'DEV',
+          mode: 'full',
+          waitForCompletion: false,
+        },
+      });
+      expect(mcpStart.json().result.isError).toBe(false);
+      const mcpPayload = JSON.parse(mcpStart.json().result.content[0].text) as {
+        execution: { id: string; triggerType: string; triggeredBy: string };
+        liveSnapshot: { execution: { id: string } } | null;
+      };
+      const mcpExecId = mcpPayload.execution.id;
+      expect(mcpPayload.execution.triggerType).toBe('mcp');
+      expect(mcpPayload.execution.triggeredBy).toBe('mcp-agent');
+      expect(mcpPayload.liveSnapshot?.execution.id).toBe(mcpExecId);
+
+      // Also start a non-mutating PROD run directly (human) to verify MCP hides PROD tasks!
+      const prodStart = await backend.app.inject({
+        method: 'POST',
+        url: '/api/executions/run',
+        payload: { workflowId: wfId, env: 'PROD', mode: 'full', confirmProd: true },
+      });
+      expect(prodStart.statusCode).toBe(202);
+      const prodExecId = prodStart.json().execution.id as string;
+
+      // Give executor ~40ms to reach the 250ms wait node
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 3. Human REST endpoint /api/executions/active shows BOTH active tasks with live node label
+      const activeRest = await backend.app.inject({ method: 'GET', url: '/api/executions/active' });
+      expect(activeRest.statusCode).toBe(200);
+      const activeBody = activeRest.json() as {
+        active: Array<{
+          execution: { id: string; triggerType: string; env: string };
+          currentNodeLabel: string | null;
+        }>;
+        recent: Array<{ execution: { id: string } }>;
+      };
+      const mcpActive = activeBody.active.find((t) => t.execution.id === mcpExecId);
+      const prodActive = activeBody.active.find((t) => t.execution.id === prodExecId);
+      expect(mcpActive).toBeDefined();
+      expect(mcpActive!.execution.triggerType).toBe('mcp');
+      expect(mcpActive!.currentNodeLabel).toBe('Slow Step');
+      expect(prodActive).toBeDefined();
+
+      // 4. MCP list_active_executions shows DEV MCP task and MUST exclude PROD task
+      const mcpActiveRes = await callMcp('tools/call', {
+        name: 'list_active_executions',
+        arguments: { workflowId: wfId },
+      });
+      expect(mcpActiveRes.json().result.isError).toBe(false);
+      const mcpActiveData = JSON.parse(mcpActiveRes.json().result.content[0].text) as {
+        active: Array<{ execution: { id: string; env: string } }>;
+        recent: Array<{ execution: { id: string; env: string } }>;
+      };
+      expect(mcpActiveData.active.some((t) => t.execution.id === mcpExecId)).toBe(true);
+      expect(mcpActiveData.active.some((t) => t.execution.id === prodExecId)).toBe(false);
+      expect(mcpActiveData.active.every((t) => t.execution.env !== 'PROD')).toBe(true);
+
+      // 5. Stop the PROD run mid-flight and let MCP DEV run finish naturally
+      const stopRes = await backend.app.inject({
+        method: 'POST',
+        url: `/api/executions/${prodExecId}/stop`,
+      });
+      expect(stopRes.statusCode).toBe(200);
+      expect(stopRes.json().stopped).toBe(true);
+
+      const mcpFinal = await waitForExecutionDone(mcpExecId);
+      const prodFinal = await waitForExecutionDone(prodExecId);
+      expect(mcpFinal.status).toBe('completed');
+      expect(prodFinal.status).toBe('stopped');
+
+      // 6. Both executions should now appear in `recent` and no longer in `active`
+      const afterRest = await backend.app.inject({ method: 'GET', url: '/api/executions/active' });
+      const afterBody = afterRest.json() as {
+        active: Array<{ execution: { id: string } }>;
+        recent: Array<{ execution: { id: string; status: string } }>;
+      };
+      expect(afterBody.active.some((t) => t.execution.id === mcpExecId)).toBe(false);
+      expect(afterBody.recent.find((t) => t.execution.id === mcpExecId)?.execution.status).toBe('completed');
+      expect(afterBody.recent.find((t) => t.execution.id === prodExecId)?.execution.status).toBe('stopped');
+
+      // Global subscriber saw both live running node step and completion upsert for mcpExecId
+      const mcpEvents = observedEvents.filter((e) => e.executionId === mcpExecId);
+      expect(mcpEvents.some((e) => e.status === 'running' && e.nodeLabel === 'Slow Step')).toBe(true);
+      expect(mcpEvents.some((e) => e.status === 'completed')).toBe(true);
+    } finally {
+      unsubGlobal();
+    }
   });
 });

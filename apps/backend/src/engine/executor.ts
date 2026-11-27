@@ -26,6 +26,8 @@ import {
   SetFieldsConfigSchema,
   SwitchConfigSchema,
   WaitConfigSchema,
+  type ActiveExecutionSnapshot,
+  type ActiveTasksStreamEvent,
   type EnvType,
   type ExecutionDetail,
   type ExecutionItemLog,
@@ -59,21 +61,90 @@ interface ActiveRunHandle {
   abortController: AbortController;
   events: ExecutionStreamEvent[];
   finished: boolean;
+  snapshot: ActiveExecutionSnapshot;
+  itemLoggedCount: number;
+  itemSuccessCount: number;
+  itemFailedCount: number;
+  lastBroadcastMs: number;
+  throttleTimer: ReturnType<typeof setTimeout> | null;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function cloneSnapshot(s: ActiveExecutionSnapshot): ActiveExecutionSnapshot {
+  return {
+    ...s,
+    execution: { ...s.execution },
+  };
 }
 
 class RunRegistry {
   private runs = new Map<string, ActiveRunHandle>();
+  private globalEmitter = new EventEmitter();
 
-  create(executionId: string): ActiveRunHandle {
+  constructor() {
+    this.globalEmitter.setMaxListeners(100);
+  }
+
+  create(summary: ExecutionSummary): ActiveRunHandle {
+    const now = new Date().toISOString();
     const handle: ActiveRunHandle = {
       emitter: new EventEmitter(),
       abortController: new AbortController(),
       events: [],
       finished: false,
+      snapshot: {
+        execution: { ...summary },
+        currentNodeId: null,
+        currentNodeLabel: null,
+        currentRowText: null,
+        currentDataPreview: null,
+        completedItems: 0,
+        totalItems: summary.totalItems,
+        successCount: summary.successCount,
+        failedCount: summary.failedCount,
+        updatedAt: now,
+      },
+      itemLoggedCount: 0,
+      itemSuccessCount: 0,
+      itemFailedCount: 0,
+      lastBroadcastMs: 0,
+      throttleTimer: null,
+      cleanupTimer: null,
     };
     handle.emitter.setMaxListeners(50);
-    this.runs.set(executionId, handle);
+    this.runs.set(summary.id, handle);
     return handle;
+  }
+
+  private broadcastUpsert(handle: ActiveRunHandle, immediate: boolean): void {
+    const nowMs = Date.now();
+    const minIntervalMs = 100;
+
+    if (immediate || nowMs - handle.lastBroadcastMs >= minIntervalMs) {
+      if (handle.throttleTimer) {
+        clearTimeout(handle.throttleTimer);
+        handle.throttleTimer = null;
+      }
+      handle.lastBroadcastMs = nowMs;
+      this.globalEmitter.emit('global', {
+        type: 'active:upsert',
+        task: cloneSnapshot(handle.snapshot),
+      } satisfies ActiveTasksStreamEvent);
+      return;
+    }
+
+    if (!handle.throttleTimer) {
+      const waitMs = Math.max(10, minIntervalMs - (nowMs - handle.lastBroadcastMs));
+      handle.throttleTimer = setTimeout(() => {
+        handle.throttleTimer = null;
+        handle.lastBroadcastMs = Date.now();
+        this.globalEmitter.emit('global', {
+          type: 'active:upsert',
+          task: cloneSnapshot(handle.snapshot),
+        } satisfies ActiveTasksStreamEvent);
+      }, waitMs);
+      handle.throttleTimer.unref?.();
+    }
   }
 
   emit(executionId: string, event: ExecutionStreamEvent): void {
@@ -81,16 +152,134 @@ class RunRegistry {
     if (!handle) return;
     handle.events.push(event);
     handle.emitter.emit('event', event);
+
+    const now = new Date().toISOString();
+    const snap = handle.snapshot;
+    let immediate = false;
+
+    switch (event.type) {
+      case 'execution:started':
+        snap.execution = { ...event.execution };
+        snap.totalItems = event.execution.totalItems;
+        snap.successCount = event.execution.successCount;
+        snap.failedCount = event.execution.failedCount;
+        snap.updatedAt = now;
+        immediate = true;
+        break;
+      case 'node:started':
+        snap.currentNodeId = event.nodeId;
+        snap.currentNodeLabel = event.nodeLabel;
+        snap.currentRowText = null;
+        snap.currentDataPreview = null;
+        snap.updatedAt = now;
+        immediate = true;
+        break;
+      case 'node:completed':
+        if (snap.currentNodeId === event.nodeId) {
+          snap.currentDataPreview = event.dataPreview ?? `${event.itemCount} item(s)`;
+        }
+        snap.updatedAt = now;
+        immediate = true;
+        break;
+      case 'loop:node_step':
+        snap.currentNodeId = event.nodeId;
+        snap.currentNodeLabel = event.nodeLabel;
+        snap.currentRowText = event.iterationPath || `Row ${event.itemIndex + 1}/${event.total}`;
+        snap.currentDataPreview = event.dataPreview ?? null;
+        snap.totalItems = Math.max(snap.totalItems, event.total);
+        snap.execution.totalItems = snap.totalItems;
+        snap.updatedAt = now;
+        break;
+      case 'loop:progress':
+        snap.completedItems = Math.max(snap.completedItems, event.completed);
+        snap.totalItems = Math.max(
+          snap.totalItems,
+          event.total,
+          event.successCount + event.failedCount
+        );
+        snap.successCount = Math.max(snap.successCount, event.successCount);
+        snap.failedCount = Math.max(snap.failedCount, event.failedCount);
+        snap.execution.totalItems = snap.totalItems;
+        snap.execution.successCount = snap.successCount;
+        snap.execution.failedCount = snap.failedCount;
+        snap.updatedAt = now;
+        break;
+      case 'item:logged':
+        handle.itemLoggedCount += 1;
+        if (event.item.status === 'success') handle.itemSuccessCount += 1;
+        else if (event.item.status === 'failed') handle.itemFailedCount += 1;
+        snap.completedItems = Math.max(snap.completedItems, handle.itemLoggedCount);
+        snap.totalItems = Math.max(snap.totalItems, handle.itemLoggedCount);
+        snap.successCount = Math.max(snap.successCount, handle.itemSuccessCount);
+        snap.failedCount = Math.max(snap.failedCount, handle.itemFailedCount);
+        snap.execution.totalItems = snap.totalItems;
+        snap.execution.successCount = snap.successCount;
+        snap.execution.failedCount = snap.failedCount;
+        snap.updatedAt = now;
+        break;
+      case 'execution:finished':
+        handle.finished = true;
+        snap.execution = { ...event.execution };
+        snap.totalItems = event.execution.totalItems;
+        snap.successCount = event.execution.successCount;
+        snap.failedCount = event.execution.failedCount;
+        snap.completedItems = Math.max(
+          snap.completedItems,
+          event.execution.successCount + event.execution.failedCount
+        );
+        snap.updatedAt = now;
+        immediate = true;
+        break;
+    }
+
+    this.broadcastUpsert(handle, immediate);
+
     if (event.type === 'execution:finished') {
-      handle.finished = true;
-      setTimeout(() => {
+      if (handle.cleanupTimer) clearTimeout(handle.cleanupTimer);
+      handle.cleanupTimer = setTimeout(() => {
+        if (handle.throttleTimer) {
+          clearTimeout(handle.throttleTimer);
+          handle.throttleTimer = null;
+        }
         this.runs.delete(executionId);
+        this.globalEmitter.emit('global', {
+          type: 'active:removed',
+          executionId,
+        } satisfies ActiveTasksStreamEvent);
       }, 5 * 60 * 1000);
+      handle.cleanupTimer.unref?.();
     }
   }
 
   get(executionId: string): ActiveRunHandle | undefined {
     return this.runs.get(executionId);
+  }
+
+  getSnapshot(executionId: string): ActiveExecutionSnapshot | undefined {
+    const handle = this.runs.get(executionId);
+    return handle ? cloneSnapshot(handle.snapshot) : undefined;
+  }
+
+  listTasks(): { active: ActiveExecutionSnapshot[]; recent: ActiveExecutionSnapshot[] } {
+    const active: ActiveExecutionSnapshot[] = [];
+    const recent: ActiveExecutionSnapshot[] = [];
+    for (const handle of this.runs.values()) {
+      const snap = cloneSnapshot(handle.snapshot);
+      if (handle.finished) recent.push(snap);
+      else active.push(snap);
+    }
+    active.sort((a, b) => b.execution.startedAt.localeCompare(a.execution.startedAt));
+    recent.sort((a, b) =>
+      (b.execution.finishedAt ?? b.updatedAt).localeCompare(a.execution.finishedAt ?? a.updatedAt)
+    );
+    return { active, recent: recent.slice(0, 20) };
+  }
+
+  subscribeGlobal(listener: (event: ActiveTasksStreamEvent) => void): () => void {
+    this.globalEmitter.on('global', listener);
+    return () => {
+      this.globalEmitter.off('global', listener);
+    };
   }
 
   stop(executionId: string): boolean {
@@ -448,7 +637,7 @@ export async function startWorkflowExecution(
     })
     .run();
 
-  const handle = runRegistry.create(executionId);
+  const handle = runRegistry.create(summary);
   runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
 
   // Fire async execution loop in background while immediately returning executionId for SSE subscription

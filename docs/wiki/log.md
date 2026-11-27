@@ -10,6 +10,14 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-11-27] feature | Global Current Tasks Monitor & Live Attach for MCP / Cron / Webhook Executions
+- **Problem:** When an AI agent triggered `run_workflow_dev` via `/mcp` (or when Cron/Webhook/another browser tab triggered an execution), the web UI had no global awareness of in-flight runs because it only subscribed to `/api/executions/:id/stream` after a local Run button click.
+- **Change:**
+  - **Shared (`@api-ops/shared`):** Added `ActiveExecutionSnapshot` and `ActiveTasksStreamEvent` types in `packages/shared/src/types.ts`.
+  - **Backend (`@api-ops/backend`):** Upgraded `RunRegistry` in `apps/backend/src/engine/executor.ts` to maintain live per-execution snapshots (`currentNodeId`, `currentNodeLabel`, `currentRowText`, `currentDataPreview`, `completedItems`/`totalItems`, `successCount`/`failedCount`) and broadcast throttled `active:upsert` / `active:removed` events over a global emitter; added `GET /api/executions/active` and `GET /api/executions/active/stream` (SSE with initial snapshot + heartbeat) in `apps/backend/src/routes/executions.ts`; added 13th MCP tool `list_active_executions` (non-PROD only) and `liveSnapshot` field on `run_workflow_dev` in `apps/backend/src/routes/mcp.ts`.
+  - **Frontend (`@api-ops/frontend`):** Created portal-rendered `CurrentTasksMenu.tsx` in the Top Navbar, added global `subscribeActiveTasks` SSE watcher in `App.tsx`, refactored `attachToExecution()` for 1-click **Watch Live** (with full event replay, auto-fetching newly MCP-created workflows, and **Inspect** for recently finished runs), added optional **Auto-watch** for externally triggered runs on the active canvas, added a dismissible Live External Task Banner below the navbar, and surfaced `MCP Agent` / `Cron` / `Webhook` trigger badges on the Live HUD and `ExecutionDrawer`.
+- **Wiki pages updated:** `architecture/api-and-mcp-reference.md`, `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
 ## [2026-11-27] ux | Full-Width Multiline HTTP Endpoint Input & Drag-Resizable Node Inspector
 - **Problem:** HTTP Request endpoint URL shared a cramped `grid-cols-3` row with the HTTP method dropdown (~162px usable width inside fixed `w-96` Inspector), with single-line raw `<input>` and truncated live preview — making long REST endpoints with multiple `{{}}` pills (e.g. Kissflow process URLs) hard to read and edit.
 - **Change:**

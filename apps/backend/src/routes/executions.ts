@@ -6,6 +6,7 @@ import { z } from 'zod';
 import {
   EnvTypeSchema,
   WorkflowGraphSchema,
+  type ActiveTasksStreamEvent,
   type EnvType,
   type ExecutionMode,
   type ExecutionStreamEvent,
@@ -156,6 +157,45 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     handle.emitter.on('event', onEvent);
     req.raw.on('close', () => {
       handle.emitter.off('event', onEvent);
+    });
+
+    return reply;
+  });
+
+  app.get('/api/executions/active', async () => {
+    return runRegistry.listTasks();
+  });
+
+  app.get('/api/executions/active/stream', async (req, reply) => {
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const writeEvent = (ev: ActiveTasksStreamEvent) => {
+      if (reply.raw.writableEnded) return;
+      reply.raw.write(`data: ${JSON.stringify(ev)}\n\n`);
+    };
+
+    const initial = runRegistry.listTasks();
+    writeEvent({
+      type: 'active:snapshot',
+      active: initial.active,
+      recent: initial.recent,
+    });
+
+    const unsubscribe = runRegistry.subscribeGlobal(writeEvent);
+    const heartbeat = setInterval(() => {
+      if (reply.raw.writableEnded) return;
+      reply.raw.write(': keep-alive\n\n');
+    }, 25_000);
+    heartbeat.unref?.();
+
+    req.raw.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
     });
 
     return reply;

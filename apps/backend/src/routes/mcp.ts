@@ -23,7 +23,7 @@ import {
   rotateMcpToken,
   setMcpEnabled,
 } from '../services/mcpSettingsService.js';
-import { getExecutionDetail, startWorkflowExecution } from '../engine/executor.js';
+import { getExecutionDetail, runRegistry, startWorkflowExecution } from '../engine/executor.js';
 import { executionItemLogs } from '../db/schema.js';
 
 interface JsonRpcRequest {
@@ -207,6 +207,17 @@ export const MCP_TOOLS_CATALOG = [
         executionId: { type: 'string' },
       },
       required: ['executionId'],
+    },
+  },
+  {
+    name: 'list_active_executions',
+    description:
+      'List currently running and recently finished non-PROD workflow executions with live node progress, row counters, and trigger source.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string', description: 'Optional workflow ID filter' },
+      },
     },
   },
   {
@@ -493,7 +504,10 @@ async function executeMcpTool(
 
       const shouldWait = args.waitForCompletion !== false;
       if (!shouldWait) {
-        return { execution: summary };
+        return {
+          execution: summary,
+          liveSnapshot: runRegistry.getSnapshot(summary.id) ?? null,
+        };
       }
 
       const deadline = Date.now() + 60000;
@@ -505,7 +519,11 @@ async function executeMcpTool(
         await new Promise((r) => setTimeout(r, 100));
       }
       const latest = await getExecutionDetail(ctx, summary.id);
-      return { execution: latest ?? summary, timedOutWaiting: true };
+      return {
+        execution: latest ?? summary,
+        liveSnapshot: runRegistry.getSnapshot(summary.id) ?? null,
+        timedOutWaiting: true,
+      };
     }
 
     case 'get_execution_detail': {
@@ -513,6 +531,18 @@ async function executeMcpTool(
       const detail = await getExecutionDetail(ctx, executionId);
       if (!detail) throw new Error(`Execution "${executionId}" not found`);
       return { execution: detail };
+    }
+
+    case 'list_active_executions': {
+      const wfFilter = typeof args.workflowId === 'string' ? args.workflowId : null;
+      const tasks = runRegistry.listTasks();
+      // Guardrail: never expose PROD executions to MCP tools
+      const filterTask = (t: (typeof tasks.active)[number]) =>
+        t.execution.env !== 'PROD' && (!wfFilter || t.execution.workflowId === wfFilter);
+      return {
+        active: tasks.active.filter(filterTask),
+        recent: tasks.recent.filter(filterTask),
+      };
     }
 
     case 'patch_execution_item': {

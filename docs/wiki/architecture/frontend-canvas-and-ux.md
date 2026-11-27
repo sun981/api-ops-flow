@@ -13,6 +13,7 @@ source_files:
   - apps/frontend/src/components/FieldMapperModal.tsx
   - apps/frontend/src/components/CodeEditorModal.tsx
   - apps/frontend/src/components/ExecutionDrawer.tsx
+  - apps/frontend/src/components/CurrentTasksMenu.tsx
   - apps/frontend/src/utils/graphLayout.ts
 ---
 
@@ -64,7 +65,8 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 - **`SyntaxEditor.tsx` (CodeMirror 6 + One Dark):** ใช้แทน `<textarea>` เสมอสำหรับ JavaScript, Python และ JSON; รองรับ `Mod-Enter` shortcut, custom autocomplete (ทั้ง dot-identifier และ `{{...` template), และ imperative `insertAtCursor()`
 - **`FieldMapperModal.tsx`:** GET Schema Discovery + Data Path Picker + SVG Bezier Drag & Drop Mapping + Transforms/Lookup Table + Dry-run JSON Preview + Mapping Presets (ดึงคอลัมน์ต้นทางได้ทั้งจาก Excel, Manual Form, Code, HTTP และ Loop)
 - **`CodeEditorModal.tsx`:** Dual JS/Python editor + Snippets + Test Run (`Ctrl+Enter`) + ปุ่ม **Insert Upstream Var** แปลงตัวแปรจากโหนดต้นน้ำเป็น JS (`nodes.id?.body?.data?.id`) หรือ Python (`nodes.get("id", {}).get("body")...`) ตรงตำแหน่งเคอร์เซอร์
-- **`ExecutionDrawer.tsx`:** แท็บ `Items` (Inspect Request/Response JSON, Inline Fix Payload + `Retry Failed`, Export `.xlsx`) และแท็บ `Live Node Trace` (chronological trace ทุกโหนด/ทุกแถว)
+- **`ExecutionDrawer.tsx`:** แท็บ `Items` (Inspect Request/Response JSON, Inline Fix Payload + `Retry Failed`, Export `.xlsx`) และแท็บ `Live Node Trace` (chronological trace ทุกโหนด/ทุกแถว) พร้อมป้ายระบุแหล่งที่มา (`MCP Agent`, `Cron`, `Webhook`)
+- **`CurrentTasksMenu.tsx` + Live External Task Banner (`App.tsx`):** ปุ่ม `Tasks` / `N Running` บน Top Navbar ที่เชื่อมต่อ Global SSE (`/api/executions/active/stream`) ตลอดเวลา แสดงรายการงานที่กำลังรันและเพิ่งจบจากทุกแหล่ง (`MCP Agent`, `Cron`, `Webhook`, `Manual`) พร้อมโหนดปัจจุบัน, progress bar, elapsed timer, ปุ่ม **Watch Live** (สลับไป Workflow นั้นและ attach เข้า `/api/executions/:id/stream` เพื่อ replay + ดูสดบน Canvas), ปุ่ม **Stop** ฉุกเฉิน, สวิตช์ **Auto-watch** เมื่อ Workflow ที่เปิดอยู่ถูกรันจากภายนอก, และแถบ Live Progress Banner ใต้ Navbar สำหรับงานที่กำลังรันอยู่บน Workflow/แท็บอื่น
 
 ### Related Pages
 - [Expressions, Chaining & Upstream Context](../concepts/expressions-and-chaining.md)

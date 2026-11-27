@@ -1,4 +1,6 @@
 import type {
+  ActiveExecutionSnapshot,
+  ActiveTasksStreamEvent,
   CodeExecutionMode,
   CodeLanguage,
   Connection,
@@ -255,6 +257,39 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+  },
+
+  async listActiveExecutions(): Promise<{
+    active: ActiveExecutionSnapshot[];
+    recent: ActiveExecutionSnapshot[];
+  }> {
+    return apiFetch('/api/executions/active');
+  },
+
+  subscribeActiveTasks(
+    onEvent: (ev: ActiveTasksStreamEvent) => void,
+    onConnectionChange?: (connected: boolean) => void
+  ): () => void {
+    const es = new EventSource('/api/executions/active/stream');
+    es.onopen = () => {
+      onConnectionChange?.(true);
+    };
+    es.onmessage = (msg) => {
+      onConnectionChange?.(true);
+      try {
+        const parsed = JSON.parse(msg.data) as ActiveTasksStreamEvent;
+        onEvent(parsed);
+      } catch {
+        // ignore parse error
+      }
+    };
+    es.onerror = () => {
+      onConnectionChange?.(false);
+    };
+    return () => {
+      es.close();
+      onConnectionChange?.(false);
+    };
   },
 
   subscribeExecutionStream(

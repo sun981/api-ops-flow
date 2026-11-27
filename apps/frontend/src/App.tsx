@@ -27,6 +27,7 @@ import {
   History,
   KeyRound,
   LayoutGrid,
+  Loader2,
   Lock,
   LogOut,
   Maximize2,
@@ -43,6 +44,7 @@ import {
   Unlock,
   Users,
   Workflow as WorkflowIcon,
+  X,
 } from 'lucide-react';
 import {
   analyzeLoopScopes,
@@ -51,6 +53,7 @@ import {
   getNextNodeNumber,
   resolveNodeNumbers,
   validateWorkflowGraph,
+  type ActiveExecutionSnapshot,
   type CodeNodeConfig,
   type Connection,
   type CustomNodeDefinition,
@@ -63,6 +66,7 @@ import {
   type GraphValidationIssue,
   type MappingPreset,
   type NodeType,
+  type TriggerType,
   type UserAccount,
   type Workflow,
   type WorkflowGraph,
@@ -79,6 +83,7 @@ import { LoopBoundaryLayer } from './components/LoopBoundaryLayer';
 import { autoLayoutNodes } from './utils/graphLayout';
 import { NodeInspector } from './components/NodeInspector';
 import { ExecutionDrawer, type LiveTraceEvent } from './components/ExecutionDrawer';
+import { CurrentTasksMenu, formatTriggerBadge } from './components/CurrentTasksMenu';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
 import { LoginScreen } from './components/LoginScreen';
@@ -305,6 +310,7 @@ export default function App() {
     rowText?: string;
     dataPreview?: string;
     status: 'running' | 'success' | 'failed';
+    triggerType?: TriggerType;
   } | null>(null);
   const [workflowSearch, setWorkflowSearch] = useState('');
   const [nodeRuntime, setNodeRuntime] = useState<Record<string, NodeRuntimeBadge>>({});
@@ -313,6 +319,19 @@ export default function App() {
   const [pendingProdRun, setPendingProdRun] = useState<PendingProdRun | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
 
+  // Global active tasks (MCP / Cron / Webhook / other tabs)
+  const [activeTasks, setActiveTasks] = useState<ActiveExecutionSnapshot[]>([]);
+  const [recentTasks, setRecentTasks] = useState<ActiveExecutionSnapshot[]>([]);
+  const [tasksStreamConnected, setTasksStreamConnected] = useState(false);
+  const [autoFollowActive, setAutoFollowActive] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('api_ops_auto_follow_tasks') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [dismissedBannerIds, setDismissedBannerIds] = useState<string[]>([]);
+
   // Keep latest callbacks, workflowId & nodes/edges in refs for node data bindings / SSE
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
@@ -320,6 +339,17 @@ export default function App() {
   edgesRef.current = edges;
   const activeWorkflowIdRef = useRef(activeWorkflowId);
   activeWorkflowIdRef.current = activeWorkflowId;
+  const workflowsRef = useRef(workflows);
+  workflowsRef.current = workflows;
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
+  const pageTabRef = useRef(pageTab);
+  pageTabRef.current = pageTab;
+  const autoFollowActiveRef = useRef(autoFollowActive);
+  autoFollowActiveRef.current = autoFollowActive;
+  const watchingExecutionIdRef = useRef<string | null>(null);
+  const localRunPendingRef = useRef(false);
+  const seenRunningIdsRef = useRef<Set<string>>(new Set());
   const rfInstanceRef = useRef<ReactFlowInstance<Node<CanvasNodeData>, Edge> | null>(null);
   const [showLoopBoundaries, setShowLoopBoundaries] = useState(true);
   const runHandlerRef = useRef<(nodeId: string) => void>(() => {});
@@ -455,7 +485,11 @@ export default function App() {
   }, []);
 
   const loadWorkflowIntoCanvas = useCallback(
-    (wf: Workflow) => {
+    (wf: Workflow, opts?: { skipHydration?: boolean }) => {
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = null;
+      watchingExecutionIdRef.current = null;
+      setIsRunning(false);
       setActiveWorkflowId(wf.id);
       activeWorkflowIdRef.current = wf.id;
       setWorkflowName(wf.name);
@@ -490,6 +524,8 @@ export default function App() {
       setTimeout(() => {
         rfInstanceRef.current?.fitView({ padding: 0.18, duration: 260 });
       }, 45);
+
+      if (opts?.skipHydration) return;
 
       // Persistent Last Output Hydration: restore nodeOutputs from latest execution automatically!
       void api
@@ -837,6 +873,168 @@ export default function App() {
     [activeEnv, activeWorkflowId, edges, isLocked, nodes, showToast, workflowName]
   );
 
+  const attachToExecution = useCallback((summary: ExecutionSummary) => {
+    unsubscribeRef.current?.();
+    watchingExecutionIdRef.current = summary.id;
+    seenRunningIdsRef.current.add(summary.id);
+    setCurrentExecution(summary);
+    setIsRunning(summary.status === 'running');
+    setNodeRuntime({});
+    setLiveItems([]);
+    setTraceEvents([]);
+    setActiveNodeId(null);
+    setActiveHud({
+      nodeLabel: 'Initializing pipeline...',
+      status: 'running',
+      triggerType: summary.triggerType,
+    });
+
+    const pushTrace = (entry: Omit<LiveTraceEvent, 'id' | 'time'>) => {
+      const nowTime = new Date().toLocaleTimeString('th-TH', { hour12: false });
+      setTraceEvents((prev) => [
+        { ...entry, id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, time: nowTime },
+        ...prev.slice(0, 499),
+      ]);
+    };
+
+    unsubscribeRef.current = api.subscribeExecutionStream(
+      summary.id,
+      (ev) => {
+        if (ev.type === 'execution:started') {
+          setCurrentExecution(ev.execution);
+        } else if (ev.type === 'node:started') {
+          setActiveNodeId(ev.nodeId);
+          setActiveHud({
+            nodeLabel: ev.nodeLabel,
+            status: 'running',
+            triggerType: summary.triggerType,
+          });
+          setNodeRuntime((prev) => ({
+            ...prev,
+            [ev.nodeId]: { status: 'running', progressText: 'Running...' },
+          }));
+          pushTrace({
+            nodeId: ev.nodeId,
+            nodeLabel: ev.nodeLabel,
+            nodeType: ev.nodeType,
+            status: 'running',
+          });
+        } else if (ev.type === 'node:completed') {
+          setNodeRuntime((prev) => ({
+            ...prev,
+            [ev.nodeId]: {
+              status: ev.status,
+              itemCount: ev.itemCount,
+              dataPreview: ev.dataPreview,
+              durationMs: ev.durationMs,
+              error: ev.error,
+            },
+          }));
+          if (ev.output !== undefined) {
+            setNodeOutputs((prev) => ({ ...prev, [ev.nodeId]: ev.output }));
+          }
+          const matchedNode = nodesRef.current.find((n) => n.id === ev.nodeId);
+          pushTrace({
+            nodeId: ev.nodeId,
+            nodeLabel: matchedNode?.data.label ?? ev.nodeId,
+            status: ev.status,
+            dataPreview: ev.dataPreview ?? `${ev.itemCount} item(s)`,
+            durationMs: ev.durationMs,
+            error: ev.error,
+          });
+        } else if (ev.type === 'loop:node_step') {
+          const rowText = ev.iterationPath || `Row ${ev.itemIndex + 1}/${ev.total}`;
+          if (ev.phase === 'started') {
+            setActiveNodeId(ev.nodeId);
+            setActiveHud({
+              nodeLabel: ev.nodeLabel,
+              rowText,
+              dataPreview: ev.dataPreview,
+              status: 'running',
+              triggerType: summary.triggerType,
+            });
+            setNodeRuntime((prev) => ({
+              ...prev,
+              [ev.nodeId]: {
+                status: 'running',
+                progressText: rowText,
+                dataPreview: ev.dataPreview,
+              },
+            }));
+          } else {
+            const st = ev.status ?? 'success';
+            setNodeRuntime((prev) => ({
+              ...prev,
+              [ev.nodeId]: {
+                status: st,
+                progressText: rowText,
+                dataPreview: ev.dataPreview,
+                durationMs: ev.durationMs,
+                error: ev.error,
+              },
+            }));
+            pushTrace({
+              nodeId: ev.nodeId,
+              nodeLabel: ev.nodeLabel,
+              nodeType: ev.nodeType,
+              rowText,
+              status: st,
+              dataPreview: ev.dataPreview,
+              durationMs: ev.durationMs,
+              error: ev.error,
+            });
+          }
+        } else if (ev.type === 'loop:progress') {
+          setNodeRuntime((prev) => ({
+            ...prev,
+            [ev.loopNodeId]: {
+              status: 'running',
+              progressText: `${ev.completed}/${ev.total} (${ev.successCount} OK, ${ev.failedCount} Fail)`,
+            },
+          }));
+          setCurrentExecution((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  totalItems: Math.max(prev.totalItems, ev.total, ev.successCount + ev.failedCount),
+                  successCount: ev.successCount,
+                  failedCount: ev.failedCount,
+                }
+              : prev
+          );
+        } else if (ev.type === 'item:logged') {
+          setLiveItems((prev) => {
+            if (prev.some((i) => i.id === ev.item.id)) return prev;
+            const next = [...prev, ev.item];
+            setCurrentExecution((execPrev) =>
+              execPrev
+                ? {
+                    ...execPrev,
+                    totalItems: Math.max(execPrev.totalItems, next.length),
+                  }
+                : execPrev
+            );
+            return next;
+          });
+        } else if (ev.type === 'execution:finished') {
+          setCurrentExecution(ev.execution);
+          setIsRunning(false);
+          setActiveNodeId(null);
+          setActiveHud({
+            nodeLabel: `Finished (${ev.execution.status.toUpperCase()})`,
+            dataPreview: `${ev.execution.successCount} OK · ${ev.execution.failedCount} Failed`,
+            status: ev.execution.status === 'failed' ? 'failed' : 'success',
+            triggerType: ev.execution.triggerType ?? summary.triggerType,
+          });
+        }
+      },
+      () => {
+        setIsRunning(false);
+        setActiveNodeId(null);
+      }
+    );
+  }, []);
+
   const executeWorkflowNow = useCallback(
     async (opts: {
       workflowId: string;
@@ -848,6 +1046,7 @@ export default function App() {
       graphOverride?: WorkflowGraph;
     }) => {
       unsubscribeRef.current?.();
+      localRunPendingRef.current = true;
       setIsRunning(true);
       setNodeRuntime({});
       setLiveItems([]);
@@ -855,156 +1054,198 @@ export default function App() {
       setActiveNodeId(null);
       setActiveHud({ nodeLabel: 'Initializing pipeline...', status: 'running' });
 
-      const pushTrace = (entry: Omit<LiveTraceEvent, 'id' | 'time'>) => {
-        const nowTime = new Date().toLocaleTimeString('th-TH', { hour12: false });
-        setTraceEvents((prev) => [
-          { ...entry, id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, time: nowTime },
-          ...prev.slice(0, 499),
-        ]);
-      };
-
       try {
         const summary = await api.startExecution(opts);
-        setCurrentExecution(summary);
-
-        unsubscribeRef.current = api.subscribeExecutionStream(
-          summary.id,
-          (ev) => {
-            if (ev.type === 'execution:started') {
-              setCurrentExecution(ev.execution);
-            } else if (ev.type === 'node:started') {
-              setActiveNodeId(ev.nodeId);
-              setActiveHud({ nodeLabel: ev.nodeLabel, status: 'running' });
-              setNodeRuntime((prev) => ({
-                ...prev,
-                [ev.nodeId]: { status: 'running', progressText: 'Running...' },
-              }));
-              pushTrace({
-                nodeId: ev.nodeId,
-                nodeLabel: ev.nodeLabel,
-                nodeType: ev.nodeType,
-                status: 'running',
-              });
-            } else if (ev.type === 'node:completed') {
-              setNodeRuntime((prev) => ({
-                ...prev,
-                [ev.nodeId]: {
-                  status: ev.status,
-                  itemCount: ev.itemCount,
-                  dataPreview: ev.dataPreview,
-                  durationMs: ev.durationMs,
-                  error: ev.error,
-                },
-              }));
-              if (ev.output !== undefined) {
-                setNodeOutputs((prev) => ({ ...prev, [ev.nodeId]: ev.output }));
-              }
-              const matchedNode = nodesRef.current.find((n) => n.id === ev.nodeId);
-              pushTrace({
-                nodeId: ev.nodeId,
-                nodeLabel: matchedNode?.data.label ?? ev.nodeId,
-                status: ev.status,
-                dataPreview: ev.dataPreview ?? `${ev.itemCount} item(s)`,
-                durationMs: ev.durationMs,
-                error: ev.error,
-              });
-            } else if (ev.type === 'loop:node_step') {
-              const rowText = ev.iterationPath || `Row ${ev.itemIndex + 1}/${ev.total}`;
-              if (ev.phase === 'started') {
-                setActiveNodeId(ev.nodeId);
-                setActiveHud({
-                  nodeLabel: ev.nodeLabel,
-                  rowText,
-                  dataPreview: ev.dataPreview,
-                  status: 'running',
-                });
-                setNodeRuntime((prev) => ({
-                  ...prev,
-                  [ev.nodeId]: {
-                    status: 'running',
-                    progressText: rowText,
-                    dataPreview: ev.dataPreview,
-                  },
-                }));
-              } else {
-                const st = ev.status ?? 'success';
-                setNodeRuntime((prev) => ({
-                  ...prev,
-                  [ev.nodeId]: {
-                    status: st,
-                    progressText: rowText,
-                    dataPreview: ev.dataPreview,
-                    durationMs: ev.durationMs,
-                    error: ev.error,
-                  },
-                }));
-                pushTrace({
-                  nodeId: ev.nodeId,
-                  nodeLabel: ev.nodeLabel,
-                  nodeType: ev.nodeType,
-                  rowText,
-                  status: st,
-                  dataPreview: ev.dataPreview,
-                  durationMs: ev.durationMs,
-                  error: ev.error,
-                });
-              }
-            } else if (ev.type === 'loop:progress') {
-              setNodeRuntime((prev) => ({
-                ...prev,
-                [ev.loopNodeId]: {
-                  status: 'running',
-                  progressText: `${ev.completed}/${ev.total} (${ev.successCount} OK, ${ev.failedCount} Fail)`,
-                },
-              }));
-              setCurrentExecution((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      totalItems: Math.max(prev.totalItems, ev.total, ev.successCount + ev.failedCount),
-                      successCount: ev.successCount,
-                      failedCount: ev.failedCount,
-                    }
-                  : prev
-              );
-            } else if (ev.type === 'item:logged') {
-              setLiveItems((prev) => {
-                const next = [...prev, ev.item];
-                setCurrentExecution((execPrev) =>
-                  execPrev
-                    ? {
-                        ...execPrev,
-                        totalItems: Math.max(execPrev.totalItems, next.length),
-                      }
-                    : execPrev
-                );
-                return next;
-              });
-            } else if (ev.type === 'execution:finished') {
-              setCurrentExecution(ev.execution);
-              setIsRunning(false);
-              setActiveNodeId(null);
-              setActiveHud({
-                nodeLabel: `Finished (${ev.execution.status.toUpperCase()})`,
-                dataPreview: `${ev.execution.successCount} OK · ${ev.execution.failedCount} Failed`,
-                status: ev.execution.status === 'failed' ? 'failed' : 'success',
-              });
-            }
-          },
-          () => {
-            setIsRunning(false);
-            setActiveNodeId(null);
-          }
-        );
+        attachToExecution(summary);
       } catch (err) {
         setIsRunning(false);
         setActiveNodeId(null);
         setActiveHud(null);
         showToast(err instanceof Error ? err.message : 'Execution failed to start');
+      } finally {
+        localRunPendingRef.current = false;
+      }
+    },
+    [attachToExecution, showToast]
+  );
+
+  const handleToggleAutoFollow = useCallback((val: boolean) => {
+    setAutoFollowActive(val);
+    try {
+      localStorage.setItem('api_ops_auto_follow_tasks', val ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleWatchTask = useCallback(
+    async (task: ActiveExecutionSnapshot) => {
+      const ex = task.execution;
+      let wf = workflowsRef.current.find((w) => w.id === ex.workflowId);
+      if (!wf) {
+        try {
+          const fresh = await api.listWorkflows();
+          setWorkflows(fresh);
+          wf = fresh.find((w) => w.id === ex.workflowId);
+        } catch {
+          // ignore
+        }
+      }
+
+      setPageTab('canvas');
+      if (wf && wf.id !== activeWorkflowIdRef.current) {
+        loadWorkflowIntoCanvas(wf, { skipHydration: true });
+      }
+      setActiveEnv(ex.env);
+      setDismissedBannerIds((prev) => prev.filter((id) => id !== ex.id));
+
+      if (ex.status === 'running') {
+        attachToExecution(ex);
+        showToast(`Watching "${ex.workflowName}" live (${ex.env})`);
+        return;
+      }
+
+      // Recently finished task: inspect full persisted detail on canvas + drawer
+      try {
+        unsubscribeRef.current?.();
+        unsubscribeRef.current = null;
+        const detail = await api.getExecutionDetail(ex.id);
+        watchingExecutionIdRef.current = detail.id;
+        setCurrentExecution(detail);
+        setLiveItems(detail.itemLogs);
+        setTraceEvents([]);
+        setIsRunning(false);
+        setActiveNodeId(null);
+        const runtimeMap: Record<string, NodeRuntimeBadge> = {};
+        const outputsMap: Record<string, unknown> = {};
+        for (const nr of detail.nodeRuns) {
+          runtimeMap[nr.nodeId] = {
+            status: nr.status === 'failed' ? 'failed' : nr.status === 'running' ? 'running' : 'success',
+            itemCount: nr.itemCount,
+            error: nr.error,
+          };
+          if (nr.output !== undefined && nr.output !== null) {
+            outputsMap[nr.nodeId] = nr.output;
+          }
+        }
+        setNodeRuntime(runtimeMap);
+        if (Object.keys(outputsMap).length > 0) {
+          setNodeOutputs((prev) => ({ ...prev, ...outputsMap }));
+        }
+        setActiveHud({
+          nodeLabel: `Finished (${detail.status.toUpperCase()})`,
+          dataPreview: `${detail.successCount} OK · ${detail.failedCount} Failed`,
+          status: detail.status === 'failed' ? 'failed' : 'success',
+          triggerType: detail.triggerType,
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to load execution detail');
+      }
+    },
+    [attachToExecution, loadWorkflowIntoCanvas, showToast]
+  );
+
+  const handleStopTaskById = useCallback(
+    async (executionId: string) => {
+      try {
+        await api.stopExecution(executionId);
+        showToast('Stop signal sent');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to stop task');
       }
     },
     [showToast]
   );
+
+  // Global Active Tasks live stream (MCP, Cron, Webhook, and other sessions)
+  useEffect(() => {
+    if (!authLoaded || (authEnabled && !currentUser)) {
+      setActiveTasks([]);
+      setRecentTasks([]);
+      setTasksStreamConnected(false);
+      return;
+    }
+
+    const unsub = api.subscribeActiveTasks(
+      (ev) => {
+        if (ev.type === 'active:snapshot') {
+          setActiveTasks(ev.active);
+          setRecentTasks(ev.recent);
+          for (const t of ev.active) {
+            seenRunningIdsRef.current.add(t.execution.id);
+          }
+          return;
+        }
+
+        if (ev.type === 'active:removed') {
+          setActiveTasks((prev) => prev.filter((t) => t.execution.id !== ev.executionId));
+          setRecentTasks((prev) => prev.filter((t) => t.execution.id !== ev.executionId));
+          return;
+        }
+
+        if (ev.type === 'active:upsert') {
+          const task = ev.task;
+          const ex = task.execution;
+          if (ex.status === 'running') {
+            setActiveTasks((prev) => {
+              const filtered = prev.filter((t) => t.execution.id !== ex.id);
+              return [task, ...filtered].sort((a, b) =>
+                b.execution.startedAt.localeCompare(a.execution.startedAt)
+              );
+            });
+            setRecentTasks((prev) => prev.filter((t) => t.execution.id !== ex.id));
+
+            // If MCP created a new workflow and ran it, refresh workspace workflows silently
+            if (!workflowsRef.current.some((w) => w.id === ex.workflowId)) {
+              void refreshCustomAndWorkflows().catch(() => {});
+            }
+
+            if (!seenRunningIdsRef.current.has(ex.id)) {
+              seenRunningIdsRef.current.add(ex.id);
+              const isOwnManualClick =
+                localRunPendingRef.current && (ex.triggerType ?? 'manual') === 'manual';
+              if (
+                !isOwnManualClick &&
+                ex.mode !== 'dry_run' &&
+                watchingExecutionIdRef.current !== ex.id &&
+                autoFollowActiveRef.current &&
+                !isRunningRef.current &&
+                pageTabRef.current === 'canvas' &&
+                activeWorkflowIdRef.current === ex.workflowId
+              ) {
+                setActiveEnv(ex.env);
+                attachToExecution(ex);
+                const src =
+                  ex.triggerType === 'mcp'
+                    ? 'MCP Agent'
+                    : ex.triggerType === 'schedule'
+                      ? 'Cron'
+                      : ex.triggerType === 'webhook'
+                        ? 'Webhook'
+                        : 'External run';
+                showToast(`${src} started "${ex.workflowName}" (${ex.env}) — watching live`);
+              }
+            }
+          } else {
+            setActiveTasks((prev) => prev.filter((t) => t.execution.id !== ex.id));
+            setRecentTasks((prev) => {
+              const filtered = prev.filter((t) => t.execution.id !== ex.id);
+              return [task, ...filtered]
+                .sort((a, b) =>
+                  (b.execution.finishedAt ?? b.updatedAt).localeCompare(
+                    a.execution.finishedAt ?? a.updatedAt
+                  )
+                )
+                .slice(0, 20);
+            });
+          }
+        }
+      },
+      setTasksStreamConnected
+    );
+
+    return () => unsub();
+  }, [authEnabled, authLoaded, attachToExecution, currentUser, refreshCustomAndWorkflows, showToast]);
 
   const requestRun = useCallback(
     async (
@@ -1082,6 +1323,7 @@ export default function App() {
         confirmProd: false,
         graphOverride: graph,
       });
+      seenRunningIdsRef.current.add(summary.id);
       // Subscribe to stream and collect simulated items cleanly
       const unsub = api.subscribeExecutionStream(
         summary.id,
@@ -1482,6 +1724,17 @@ export default function App() {
     [customNodes, workflows]
   );
 
+  const unwatchedActiveTasks = useMemo(
+    () =>
+      activeTasks.filter(
+        (t) =>
+          t.execution.mode !== 'dry_run' &&
+          t.execution.id !== currentExecution?.id &&
+          !dismissedBannerIds.includes(t.execution.id)
+      ),
+    [activeTasks, currentExecution?.id, dismissedBannerIds]
+  );
+
   if (authLoaded && authEnabled && !currentUser) {
     return (
       <LoginScreen
@@ -1575,6 +1828,18 @@ export default function App() {
 
         {/* Center/Right Controls */}
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Global Current Tasks & Live Activity Monitor */}
+          <CurrentTasksMenu
+            activeTasks={activeTasks}
+            recentTasks={recentTasks}
+            streamConnected={tasksStreamConnected}
+            watchingExecutionId={currentExecution?.status === 'running' ? currentExecution.id : null}
+            autoFollow={autoFollowActive}
+            onToggleAutoFollow={handleToggleAutoFollow}
+            onWatchTask={(task) => void handleWatchTask(task)}
+            onStopTask={(execId) => void handleStopTaskById(execId)}
+          />
+
           {/* Global Environment Switcher */}
           <div className="flex shrink-0 items-center gap-0.5 rounded-xl border border-slate-700 bg-slate-950 p-0.5 text-[11px] font-bold">
             {(['DEV', 'UAT', 'PROD'] as const).map((env) => (
@@ -1711,6 +1976,80 @@ export default function App() {
           PRODUCTION ENVIRONMENT ACTIVE — Mutating requests will fire against live PROD endpoints (Confirmation required)
         </div>
       )}
+
+      {/* Live External Task Progress Banner (e.g., MCP Agent / Cron / Webhook running in background) */}
+      {unwatchedActiveTasks.length > 0 && (() => {
+        const top = unwatchedActiveTasks[0];
+        const ex = top.execution;
+        const badge = formatTriggerBadge(ex.triggerType, ex.triggeredBy);
+        const BadgeIcon = badge.Icon;
+        return (
+          <div
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
+              ex.triggerType === 'mcp'
+                ? 'border-fuchsia-500/40 bg-fuchsia-950/70 text-fuchsia-100'
+                : 'border-sky-500/40 bg-sky-950/70 text-sky-100'
+            }`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-300" />
+              <span
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 text-[10px] font-bold ${badge.className}`}
+              >
+                <BadgeIcon className="h-3 w-3" />
+                {badge.label}
+              </span>
+              <span className="truncate font-bold text-white">{ex.workflowName}</span>
+              <span className="rounded bg-slate-900/80 px-1.5 py-0.2 font-mono text-[10px] font-bold text-emerald-300">
+                {ex.env}
+              </span>
+              <span className="text-slate-300">
+                → <strong className="text-sky-200">{top.currentNodeLabel || 'Starting...'}</strong>
+              </span>
+              {top.currentRowText && (
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-bold text-amber-300">
+                  {top.currentRowText}
+                </span>
+              )}
+              {top.totalItems > 0 && (
+                <span className="font-mono text-[11px] text-slate-300">
+                  ({top.completedItems}/{top.totalItems} · {top.successCount} OK
+                  {top.failedCount > 0 ? `, ${top.failedCount} Fail` : ''})
+                </span>
+              )}
+              {unwatchedActiveTasks.length > 1 && (
+                <span className="rounded-full bg-slate-900/90 px-2 py-0.2 text-[10px] font-semibold text-slate-300">
+                  +{unwatchedActiveTasks.length - 1} more
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleWatchTask(top)}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-sky-500"
+              >
+                <Eye className="h-3 w-3" /> Watch Live
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStopTaskById(ex.id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+              >
+                <Square className="h-3 w-3" /> Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedBannerIds((prev) => [...prev, ex.id])}
+                title="Dismiss banner (task remains visible in Current Tasks menu)"
+                className="rounded p-1 text-slate-300 hover:bg-slate-800/80 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* AI Draft Workflow Human Review Banner */}
       {pageTab === 'canvas' && activeWorkflowObj && activeWorkflowObj.reviewStatus === 'pending_review' && (
@@ -2023,6 +2362,23 @@ export default function App() {
                           : 'bg-emerald-400'
                     }`}
                   />
+                  {activeHud.triggerType && activeHud.triggerType !== 'manual' && (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                        activeHud.triggerType === 'mcp'
+                          ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                          : activeHud.triggerType === 'schedule'
+                            ? 'bg-amber-500/25 text-amber-200'
+                            : 'bg-cyan-500/25 text-cyan-200'
+                      }`}
+                    >
+                      {activeHud.triggerType === 'mcp'
+                        ? 'MCP'
+                        : activeHud.triggerType === 'schedule'
+                          ? 'CRON'
+                          : 'WEBHOOK'}
+                    </span>
+                  )}
                   {activeHud.rowText && (
                     <span className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-300">
                       {activeHud.rowText}
