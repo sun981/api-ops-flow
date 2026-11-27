@@ -11,6 +11,7 @@ import { registerConnectionRoutes } from './routes/connections.js';
 import { registerWorkflowRoutes } from './routes/workflows.js';
 import { registerPresetRoutes } from './routes/presets.js';
 import { registerExcelRoutes } from './routes/excel.js';
+import { registerFileRoutes } from './routes/files.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import { registerCodeRoutes } from './routes/code.js';
 import { registerCustomNodeRoutes } from './routes/customNodes.js';
@@ -28,10 +29,10 @@ export async function buildApp(options?: {
   serveStatic?: boolean;
   enableScheduler?: boolean;
 }) {
-  const app = Fastify({ logger: false, bodyLimit: 25 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 35 * 1024 * 1024 });
 
   await app.register(cors, { origin: true, credentials: true });
-  await app.register(multipart, { limits: { fileSize: 20 * 1024 * 1024 } });
+  await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
 
   const dbCtx: DbContext = createDatabase(options?.dataDir);
   await seedStarterData(dbCtx);
@@ -78,6 +79,7 @@ export async function buildApp(options?: {
   registerWorkflowRoutes(app, dbCtx);
   registerPresetRoutes(app, dbCtx);
   registerExcelRoutes(app);
+  registerFileRoutes(app, dbCtx);
   registerExecutionRoutes(app, dbCtx);
   registerCodeRoutes(app);
   registerCustomNodeRoutes(app, dbCtx);

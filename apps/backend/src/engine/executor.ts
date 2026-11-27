@@ -53,6 +53,12 @@ import { buildFullUrl, resolveConnectionForExecution } from '../services/connect
 import { runUserCode } from '../services/codeRunner.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateExportReport } from '../services/excelService.js';
+import {
+  decodeBase64Payload,
+  inferMimeType,
+  MAX_UPLOAD_BYTES,
+  readUploadedFile,
+} from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
 
@@ -689,7 +695,13 @@ async function executeHttpRequestNode(
     finalHeaders[h.key.trim()] = resolveTemplateString(h.value, runtimeContext);
   }
 
+  type ResolvedMultipartPart =
+    | { key: string; type: 'text'; text: string }
+    | { key: string; type: 'file'; buffer: Buffer; fileName: string; mimeType: string };
+
   let requestBody: unknown = undefined;
+  let multipartParts: ResolvedMultipartPart[] | null = null;
+
   if (cfg.method !== 'GET' && cfg.bodyMode !== 'none') {
     if (cfg.bodyMode === 'mapped') {
       const expr = cfg.bodyExpression?.trim() || '{{input}}';
@@ -700,9 +712,201 @@ async function executeHttpRequestNode(
       }
     } else if (cfg.bodyMode === 'json') {
       requestBody = resolveJsonTemplate(cfg.rawBody, runtimeContext);
+    } else if (cfg.bodyMode === 'multipart') {
+      // Strip any manual Content-Type so fetch(FormData) emits the exact multipart boundary
+      for (const hKey of Object.keys(finalHeaders)) {
+        if (hKey.toLowerCase() === 'content-type') {
+          delete finalHeaders[hKey];
+        }
+      }
+
+      const maskedHeadersForError = maskHeadersForAudit(finalHeaders, resolvedConn.secretHeaderKeys);
+      const summaryFields: Array<Record<string, unknown>> = [];
+      const resolvedParts: ResolvedMultipartPart[] = [];
+
+      try {
+        for (const field of cfg.multipartFields ?? []) {
+          if (!field.enabled || !field.key.trim()) continue;
+          const fieldKey = field.key.trim();
+
+          if (field.type === 'text') {
+            const val = resolveTemplateString(field.value ?? '', runtimeContext);
+            resolvedParts.push({ key: fieldKey, type: 'text', text: val });
+            summaryFields.push({ key: fieldKey, type: 'text', value: val });
+            continue;
+          }
+
+          // type === 'file'
+          const fileNameOverride = field.fileName
+            ? resolveTemplateString(field.fileName, runtimeContext).trim()
+            : '';
+          const mimeOverride = field.mimeType
+            ? resolveTemplateString(field.mimeType, runtimeContext).trim()
+            : '';
+          const source = field.fileSource ?? 'uploaded';
+
+          if (source === 'uploaded') {
+            const resolvedFileId = resolveTemplateString(field.fileId ?? '', runtimeContext).trim();
+            if (!resolvedFileId) {
+              throw new Error(`Multipart file field "${fieldKey}" is missing a fileId`);
+            }
+            const { meta, buffer } = await readUploadedFile(ctx, resolvedFileId);
+            const finalName = fileNameOverride || meta.originalName;
+            const finalMime = mimeOverride || meta.mimeType || inferMimeType(finalName);
+            resolvedParts.push({
+              key: fieldKey,
+              type: 'file',
+              buffer,
+              fileName: finalName,
+              mimeType: finalMime,
+            });
+            summaryFields.push({
+              key: fieldKey,
+              type: 'file',
+              fileSource: 'uploaded',
+              fileId: meta.id,
+              fileName: finalName,
+              mimeType: finalMime,
+              sizeBytes: buffer.length,
+            });
+          } else if (source === 'base64') {
+            const resolvedB64 = resolveTemplateString(field.base64Data ?? '', runtimeContext).trim();
+            if (!resolvedB64) {
+              throw new Error(`Multipart file field "${fieldKey}" has empty base64 data`);
+            }
+            const { buffer, dataUriMime } = decodeBase64Payload(resolvedB64);
+            const finalName = fileNameOverride || 'attachment.bin';
+            const finalMime = mimeOverride || dataUriMime || inferMimeType(finalName);
+            resolvedParts.push({
+              key: fieldKey,
+              type: 'file',
+              buffer,
+              fileName: finalName,
+              mimeType: finalMime,
+            });
+            summaryFields.push({
+              key: fieldKey,
+              type: 'file',
+              fileSource: 'base64',
+              fileName: finalName,
+              mimeType: finalMime,
+              sizeBytes: buffer.length,
+            });
+          } else {
+            // source === 'url'
+            const resolvedFileUrl = resolveTemplateString(field.fileUrl ?? '', runtimeContext).trim();
+            if (!/^https?:\/\//i.test(resolvedFileUrl)) {
+              throw new Error(
+                `Multipart file field "${fieldKey}" URL must start with http:// or https:// (got "${resolvedFileUrl}")`
+              );
+            }
+            if (dryRun) {
+              let guessedName = fileNameOverride;
+              if (!guessedName) {
+                try {
+                  guessedName = path.basename(new URL(resolvedFileUrl).pathname) || 'attachment.bin';
+                } catch {
+                  guessedName = 'attachment.bin';
+                }
+              }
+              summaryFields.push({
+                key: fieldKey,
+                type: 'file',
+                fileSource: 'url',
+                fileUrl: resolvedFileUrl,
+                fileName: guessedName,
+                mimeType: mimeOverride || inferMimeType(guessedName),
+              });
+            } else {
+              const dlController = new AbortController();
+              const dlTimer = setTimeout(() => dlController.abort(), cfg.timeoutMs);
+              const onAbort = () => dlController.abort();
+              signal.addEventListener('abort', onAbort, { once: true });
+              try {
+                const dlRes = await fetch(resolvedFileUrl, { signal: dlController.signal });
+                if (!dlRes.ok) {
+                  throw new Error(
+                    `Failed to download file for field "${fieldKey}" from ${resolvedFileUrl}: HTTP ${dlRes.status}`
+                  );
+                }
+                const arrBuf = await dlRes.arrayBuffer();
+                const buffer = Buffer.from(arrBuf);
+                if (buffer.length > MAX_UPLOAD_BYTES) {
+                  throw new Error(
+                    `Downloaded file for "${fieldKey}" exceeds ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit`
+                  );
+                }
+                let inferredName = fileNameOverride;
+                if (!inferredName) {
+                  const cd = dlRes.headers.get('content-disposition') ?? '';
+                  const cdMatch = /filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i.exec(cd);
+                  if (cdMatch?.[1]) {
+                    try {
+                      inferredName = path.basename(decodeURIComponent(cdMatch[1].replace(/"/g, '')));
+                    } catch {
+                      inferredName = path.basename(cdMatch[1].replace(/"/g, ''));
+                    }
+                  }
+                }
+                if (!inferredName) {
+                  try {
+                    inferredName = path.basename(new URL(resolvedFileUrl).pathname) || 'attachment.bin';
+                  } catch {
+                    inferredName = 'attachment.bin';
+                  }
+                }
+                const dlContentType = dlRes.headers.get('content-type')?.split(';')[0]?.trim();
+                const finalMime = mimeOverride || inferMimeType(inferredName, dlContentType);
+                resolvedParts.push({
+                  key: fieldKey,
+                  type: 'file',
+                  buffer,
+                  fileName: inferredName,
+                  mimeType: finalMime,
+                });
+                summaryFields.push({
+                  key: fieldKey,
+                  type: 'file',
+                  fileSource: 'url',
+                  fileUrl: resolvedFileUrl,
+                  fileName: inferredName,
+                  mimeType: finalMime,
+                  sizeBytes: buffer.length,
+                });
+              } finally {
+                clearTimeout(dlTimer);
+                signal.removeEventListener('abort', onAbort);
+              }
+            }
+          }
+        }
+      } catch (prepErr) {
+        return {
+          ok: false,
+          status: null,
+          body: null,
+          headers: {},
+          durationMs: 0,
+          method: cfg.method,
+          url,
+          maskedHeaders: maskedHeadersForError,
+          requestBody: { _multipart: true, fields: summaryFields },
+          errorMessage: prepErr instanceof Error ? prepErr.message : String(prepErr),
+        };
+      }
+
+      multipartParts = resolvedParts;
+      requestBody = {
+        _multipart: true,
+        fields: summaryFields,
+      };
     }
 
-    if (requestBody !== undefined && !Object.keys(finalHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+    if (
+      cfg.bodyMode !== 'multipart' &&
+      requestBody !== undefined &&
+      !Object.keys(finalHeaders).some((k) => k.toLowerCase() === 'content-type')
+    ) {
       finalHeaders['Content-Type'] = 'application/json';
     }
   }
@@ -761,10 +965,29 @@ async function executeHttpRequestNode(
     signal.addEventListener('abort', onParentAbort, { once: true });
 
     try {
+      let fetchBody: FormData | string | undefined;
+      if (multipartParts !== null) {
+        const fd = new FormData();
+        for (const part of multipartParts) {
+          if (part.type === 'text') {
+            fd.append(part.key, part.text);
+          } else {
+            fd.append(
+              part.key,
+              new Blob([new Uint8Array(part.buffer)], { type: part.mimeType }),
+              part.fileName
+            );
+          }
+        }
+        fetchBody = fd;
+      } else if (requestBody !== undefined) {
+        fetchBody = JSON.stringify(requestBody);
+      }
+
       const res = await fetch(url, {
         method: cfg.method,
         headers: finalHeaders,
-        body: requestBody !== undefined ? JSON.stringify(requestBody) : undefined,
+        body: fetchBody,
         signal: timeoutController.signal,
       });
 

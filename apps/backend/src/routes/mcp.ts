@@ -6,12 +6,20 @@ import {
   CodeExecutionModeSchema,
   CodeLanguageSchema,
   CustomNodeParamSchema,
+  ExcelInputConfigSchema,
   WorkflowGraphSchema,
   type EnvType,
+  type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflows } from '../db/schema.js';
 import { fetchSchemaSampleViaGet, listConnections } from '../services/connectionService.js';
+import { parseSpreadsheetBuffer } from '../services/excelService.js';
+import {
+  decodeBase64Payload,
+  listUploadedFiles,
+  saveUploadedFile,
+} from '../services/fileStorageService.js';
 import {
   createCustomNode,
   listCustomNodes,
@@ -232,6 +240,62 @@ export const MCP_TOOLS_CATALOG = [
         mappedPayload: { type: 'object' },
       },
       required: ['executionId', 'itemId', 'mappedPayload'],
+    },
+  },
+  {
+    name: 'upload_spreadsheet_to_node',
+    description:
+      'Parse and upload a spreadsheet (.xlsx, .xls, .csv, .tsv) directly into a workflow excel_input node via base64 content or raw csvText. Supports optional sheet selection and append mode for multi-batch data loading. Automatically sets reviewStatus=pending_review.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string', description: 'Target workflow ID' },
+        nodeId: {
+          type: 'string',
+          description: 'Optional excel_input node ID (auto-detected if the workflow has exactly one excel_input node)',
+        },
+        fileName: { type: 'string', description: 'Spreadsheet file name, e.g. users_batch1.xlsx or data.csv' },
+        contentBase64: {
+          type: 'string',
+          description: 'Base64-encoded file bytes (or data URI). Use for .xlsx/.xls or binary-encoded CSV.',
+        },
+        csvText: {
+          type: 'string',
+          description: 'Raw UTF-8 CSV or TSV text string (alternative to contentBase64 for text files).',
+        },
+        sheet: { type: 'string', description: 'Optional Excel worksheet name' },
+        append: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, append parsed rows to existing rows in the node instead of replacing.',
+        },
+      },
+      required: ['workflowId', 'fileName'],
+    },
+  },
+  {
+    name: 'upload_file',
+    description:
+      'Upload a binary or text file (PDF, image, Excel, ZIP, etc.) into the API Ops Flow file vault and return its fileId for use in http_request multipart/form-data file uploads.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileName: { type: 'string', description: 'Original file name with extension, e.g. invoice.pdf' },
+        contentBase64: { type: 'string', description: 'Base64-encoded file bytes (or data:mime;base64,... URI)' },
+        mimeType: { type: 'string', description: 'Optional MIME type (auto-inferred from fileName if omitted)' },
+      },
+      required: ['fileName', 'contentBase64'],
+    },
+  },
+  {
+    name: 'list_uploaded_files',
+    description:
+      'List files currently stored in the server uploaded file vault (id, originalName, mimeType, sizeBytes, uploadedBy) for attaching to http_request multipart uploads.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', default: 50 },
+      },
     },
   },
 ];
@@ -567,6 +631,128 @@ async function executeMcpTool(
         .where(eq(executionItemLogs.id, itemId))
         .run();
       return { ok: true, executionId, itemId, mappedPayload: args.mappedPayload };
+    }
+
+    case 'upload_spreadsheet_to_node': {
+      const workflowId = String(args.workflowId ?? '').trim();
+      const fileName = String(args.fileName ?? '').trim();
+      if (!workflowId) throw new Error('workflowId is required');
+      if (!fileName) throw new Error('fileName is required');
+
+      const hasBase64 = typeof args.contentBase64 === 'string' && args.contentBase64.trim().length > 0;
+      const hasCsvText = typeof args.csvText === 'string' && args.csvText.length > 0;
+      if (!hasBase64 && !hasCsvText) {
+        throw new Error('Either contentBase64 or csvText is required');
+      }
+
+      const wfRow = await ctx.db.select().from(workflows).where(eq(workflows.id, workflowId)).get();
+      if (!wfRow) throw new Error(`Workflow "${workflowId}" not found`);
+
+      const graph = JSON.parse(wfRow.graphJson) as WorkflowGraph;
+      const excelNodes = graph.nodes.filter((n) => n.type === 'excel_input');
+      const requestedNodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : '';
+
+      let targetNode = requestedNodeId
+        ? graph.nodes.find((n) => n.id === requestedNodeId)
+        : excelNodes.length === 1
+          ? excelNodes[0]
+          : undefined;
+
+      if (!targetNode) {
+        if (requestedNodeId) {
+          throw new Error(`Node "${requestedNodeId}" not found in workflow "${workflowId}"`);
+        }
+        throw new Error(
+          excelNodes.length === 0
+            ? `Workflow "${workflowId}" has no excel_input node`
+            : `Workflow "${workflowId}" has ${excelNodes.length} excel_input nodes (${excelNodes.map((n) => n.id).join(', ')}); please specify nodeId`
+        );
+      }
+      if (targetNode.type !== 'excel_input') {
+        throw new Error(`Node "${targetNode.id}" is "${targetNode.type}", expected "excel_input"`);
+      }
+
+      const buffer = hasBase64
+        ? decodeBase64Payload(String(args.contentBase64)).buffer
+        : Buffer.from(String(args.csvText), 'utf8');
+
+      const parsed = await parseSpreadsheetBuffer(
+        buffer,
+        fileName,
+        typeof args.sheet === 'string' && args.sheet.trim() ? args.sheet.trim() : undefined
+      );
+
+      const existingCfg = ExcelInputConfigSchema.parse(targetNode.data.config ?? {});
+      const shouldAppend = args.append === true;
+      const mergedCols = shouldAppend
+        ? Array.from(new Set([...existingCfg.columns, ...parsed.columns]))
+        : parsed.columns;
+      const mergedRows = shouldAppend
+        ? [...existingCfg.rows, ...parsed.rows]
+        : parsed.rows;
+
+      targetNode.data.config = {
+        ...existingCfg,
+        fileName: parsed.fileName,
+        sheetName: parsed.sheetName,
+        sheets: parsed.sheets,
+        columns: mergedCols,
+        rows: mergedRows,
+        hasHeader: true,
+      };
+
+      const now = new Date().toISOString();
+      await ctx.db
+        .update(workflows)
+        .set({
+          graphJson: JSON.stringify(graph),
+          reviewStatus: 'pending_review',
+          reviewNote: `Spreadsheet "${parsed.fileName}" uploaded by AI Agent via MCP — awaiting human review`,
+          updatedAt: now,
+        })
+        .where(eq(workflows.id, workflowId))
+        .run();
+
+      return {
+        workflowId,
+        nodeId: targetNode.id,
+        fileName: parsed.fileName,
+        sheetName: parsed.sheetName,
+        sheets: parsed.sheets,
+        columns: mergedCols,
+        uploadedRows: parsed.rows.length,
+        totalRowsInNode: mergedRows.length,
+        appended: shouldAppend,
+        sampleRows: parsed.rows.slice(0, 5),
+        reviewStatus: 'pending_review',
+      };
+    }
+
+    case 'upload_file': {
+      const fileName = String(args.fileName ?? '').trim();
+      const contentBase64 = String(args.contentBase64 ?? '');
+      if (!fileName) throw new Error('fileName is required');
+      if (!contentBase64.trim()) throw new Error('contentBase64 is required');
+
+      const { buffer, dataUriMime } = decodeBase64Payload(contentBase64);
+      const saved = await saveUploadedFile(ctx, {
+        originalName: fileName,
+        buffer,
+        mimeType: typeof args.mimeType === 'string' && args.mimeType.trim()
+          ? args.mimeType.trim()
+          : dataUriMime,
+        uploadedBy: 'mcp-agent',
+      });
+      return {
+        file: saved,
+        hint: `Attach this file in an http_request node using bodyMode="multipart" and multipartFields=[{ key: "file", type: "file", fileSource: "uploaded", fileId: "${saved.id}", enabled: true }].`,
+      };
+    }
+
+    case 'list_uploaded_files': {
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 50;
+      const items = await listUploadedFiles(ctx, limit);
+      return { items };
     }
 
     default:

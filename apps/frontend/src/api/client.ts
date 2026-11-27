@@ -17,6 +17,7 @@ import type {
   NotifyOn,
   ReviewStatus,
   TargetField,
+  UploadedFileMeta,
   UserAccount,
   UserRole,
   Workflow,
@@ -168,6 +169,30 @@ export const api = {
       method: 'POST',
       body: fd,
     });
+  },
+
+  // Uploaded File Vault (for HTTP multipart/form-data file uploads & MCP)
+  async listUploadedFiles(limit = 100): Promise<UploadedFileMeta[]> {
+    const res = await apiFetch<{ items: UploadedFileMeta[] }>(`/api/files?limit=${limit}`);
+    return res.items;
+  },
+
+  async uploadFile(file: File): Promise<UploadedFileMeta> {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await apiFetch<{ item: UploadedFileMeta }>('/api/files', {
+      method: 'POST',
+      body: fd,
+    });
+    return res.item;
+  },
+
+  async deleteUploadedFile(id: string): Promise<void> {
+    await apiFetch(`/api/files/${id}`, { method: 'DELETE' });
+  },
+
+  getUploadedFileDownloadUrl(id: string): string {
+    return `/api/files/${id}/download`;
   },
 
   // Mapping Presets

@@ -43,6 +43,23 @@ function collectNodeExpressionFields(node: UpstreamGraphNode): Array<{ field: st
       if (c.method !== 'GET' && c.bodyMode === 'json' && c.rawBody) {
         list.push({ field: 'JSON Body', value: c.rawBody });
       }
+      if (c.method !== 'GET' && c.bodyMode === 'multipart') {
+        for (const mf of c.multipartFields ?? []) {
+          if (mf.enabled === false) continue;
+          if (mf.type === 'text' && mf.value) {
+            list.push({ field: `Form "${mf.key}"`, value: mf.value });
+          } else if (mf.type === 'file') {
+            if (mf.fileName) list.push({ field: `File "${mf.key}" Name`, value: mf.fileName });
+            if (mf.fileSource === 'uploaded' && mf.fileId) {
+              list.push({ field: `File "${mf.key}" ID`, value: mf.fileId });
+            } else if (mf.fileSource === 'base64' && mf.base64Data) {
+              list.push({ field: `File "${mf.key}" Base64`, value: mf.base64Data });
+            } else if (mf.fileSource === 'url' && mf.fileUrl) {
+              list.push({ field: `File "${mf.key}" URL`, value: mf.fileUrl });
+            }
+          }
+        }
+      }
       for (const q of c.queryParams ?? []) {
         if (q.enabled !== false && q.value) list.push({ field: `Query "${q.key}"`, value: q.value });
       }

@@ -10,6 +10,14 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-11-27] feature | HTTP `multipart/form-data` File Uploads, File Vault (`/api/files`), & MCP Agent Upload Tools
+- **Problem:** Workflows could only send JSON HTTP bodies (`mapped`/`json`/`none`) and could not upload files via `multipart/form-data`, and MCP agents had no tool to upload `.xlsx`/`.csv` spreadsheets into `excel_input` nodes or store binary attachments on the server.
+- **Change:**
+  - **Shared (`@api-ops/shared`):** Added `MultipartFieldSchema`, `UploadedFileMeta`, extended `HttpRequestConfigSchema` (`bodyMode: 'multipart'`, `multipartFields`), and updated `validateWorkflowGraph()` to validate `{{}}` expressions inside multipart fields.
+  - **Backend (`@api-ops/backend`):** Added `uploaded_files` table + `data/uploads/` file vault (`fileStorageService.ts`, `routes/files.ts`: `GET/POST /api/files`, `GET /api/files/:id/download`, `DELETE /api/files/:id`, 50 MB limit); upgraded `executeHttpRequestNode()` in `executor.ts` to send real `FormData` binary uploads from 3 sources (`uploaded` server fileId, `base64` / data URI, and remote `url` fetch-and-forward) with auto boundary header, retry-safe `FormData` rebuild, dry-run preview, and structured non-binary audit summaries; added 3 MCP tools (`upload_spreadsheet_to_node` with `contentBase64`/`csvText`/`sheet`/`append`, `upload_file`, `list_uploaded_files` — 16 MCP tools total).
+  - **Frontend (`@api-ops/frontend`):** Added `Form / File` (`multipart`) body mode UI in `NodeInspector.tsx` with direct file uploader, dropdown picker of vault files (including MCP-uploaded files), dynamic `{{}}` expressions for `fileId`/`base64`/`url`/`fileName`, and `📎 N file(s)` node summary in `WorkflowNodeCard.tsx`.
+- **Wiki pages updated:** `architecture/api-and-mcp-reference.md`, `architecture/database-and-storage.md`, `log.md`.
+
 ## [2026-11-27] feature | Global Current Tasks Monitor & Live Attach for MCP / Cron / Webhook Executions
 - **Problem:** When an AI agent triggered `run_workflow_dev` via `/mcp` (or when Cron/Webhook/another browser tab triggered an execution), the web UI had no global awareness of in-flight runs because it only subscribed to `/api/executions/:id/stream` after a local Run button click.
 - **Change:**

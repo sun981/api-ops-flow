@@ -234,12 +234,23 @@ function initTables(sqlite: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS uploaded_files (
+      id TEXT PRIMARY KEY,
+      original_name TEXT NOT NULL,
+      stored_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      uploaded_by TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_started ON executions(started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_custom_nodes_status ON custom_nodes(review_status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf ON workflow_versions(workflow_id, version_number DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_uploaded_files_created ON uploaded_files(created_at DESC);
   `);
 
   // Safe idempotent migrations for existing SQLite databases

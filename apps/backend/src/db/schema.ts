@@ -168,3 +168,13 @@ export const sessions = sqliteTable('sessions', {
   expiresAt: text('expires_at').notNull(),
   createdAt: text('created_at').notNull(),
 });
+
+export const uploadedFiles = sqliteTable('uploaded_files', {
+  id: text('id').primaryKey(),
+  originalName: text('original_name').notNull(),
+  storedName: text('stored_name').notNull(),
+  mimeType: text('mime_type').notNull().default('application/octet-stream'),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  uploadedBy: text('uploaded_by').notNull().default('human'),
+  createdAt: text('created_at').notNull(),
+});

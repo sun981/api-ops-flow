@@ -249,6 +249,15 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
     case 'http_request': {
       const method = String(config.method ?? 'POST');
       const p = String(config.path ?? '/');
+      if (config.bodyMode === 'multipart') {
+        const mfs = Array.isArray(config.multipartFields)
+          ? (config.multipartFields as Array<{ enabled?: boolean; type?: string }>).filter(
+              (f) => f.enabled !== false
+            )
+          : [];
+        const fileCount = mfs.filter((f) => f.type === 'file').length;
+        return `${method} ${p} · 📎 ${fileCount} file(s)`;
+      }
       return `${method} ${p}`;
     }
     case 'export_excel': {

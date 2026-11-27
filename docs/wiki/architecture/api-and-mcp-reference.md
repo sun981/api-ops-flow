@@ -27,6 +27,8 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Liveness check (`{ ok: true, service, timestamp }`) |
 | `POST` | `/api/excel/parse` | Upload `.xlsx`/`.xls`/`.csv`/`.tsv` (optional sheet) → คืน `columns`, `rows`, `sheets` |
+| `GET / POST` | `/api/files` | รายการ / อัปโหลดไฟล์เข้า File Vault (`data/uploads/`, รองรับทั้ง `multipart/form-data` สูงสุด 50 MB และ JSON `contentBase64`) สำหรับแนบส่งผ่าน `http_request` โหมด `multipart` |
+| `GET / DELETE` | `/api/files/:id/download` · `/api/files/:id` | ดาวน์โหลดหรือลบไฟล์จาก File Vault |
 | `POST` | `/api/schema/fetch-sample` | ยิง `GET` ผ่าน Connection เพื่อสกัด `targetFields`, `dataPath`, `candidatePaths` (mask secret headers เสมอ) |
 
 ### Connections & Mapping Presets
@@ -96,7 +98,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (13 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (16 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -111,6 +113,9 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `list_workflows` | ดูรายการ Workflow | Read-only |
 | `get_workflow` | อ่าน Workflow Graph JSON เต็ม | Read-only |
 | `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph | บังคับ `reviewStatus = 'pending_review'` |
+| `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
+| `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
+| `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |
 | `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`) พร้อมคืน `liveSnapshot` เมื่อ `waitForCompletion: false` หรือ timeout | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
 | `list_active_executions` | ดูรายการงานที่กำลังรันและเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |

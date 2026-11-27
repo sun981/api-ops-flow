@@ -359,15 +359,39 @@ export const KeyValuePairSchema = z.object({
 });
 export type KeyValuePair = z.infer<typeof KeyValuePairSchema>;
 
+export const MultipartFieldSchema = z.object({
+  key: z.string().default('file'),
+  type: z.enum(['text', 'file']).default('text'),
+  enabled: z.boolean().default(true),
+  value: z.string().default(''),
+  fileSource: z.enum(['uploaded', 'base64', 'url']).default('uploaded'),
+  fileId: z.string().default(''),
+  fileName: z.string().default(''),
+  mimeType: z.string().default(''),
+  base64Data: z.string().default(''),
+  fileUrl: z.string().default(''),
+});
+export type MultipartField = z.infer<typeof MultipartFieldSchema>;
+
+export interface UploadedFileMeta {
+  id: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedBy: string;
+  createdAt: string;
+}
+
 export const HttpRequestConfigSchema = z.object({
   connectionId: z.string().optional(),
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('POST'),
   path: z.string().default('/api/v1/users'),
   queryParams: z.array(KeyValuePairSchema).default([]),
   headers: z.array(KeyValuePairSchema).default([]),
-  bodyMode: z.enum(['mapped', 'json', 'none']).default('mapped'),
+  bodyMode: z.enum(['mapped', 'json', 'multipart', 'none']).default('mapped'),
   bodyExpression: z.string().default('{{input}}'),
   rawBody: z.string().default('{}'),
+  multipartFields: z.array(MultipartFieldSchema).default([]),
   timeoutMs: z.number().int().min(500).max(120000).default(15000),
   retries: z.number().int().min(0).max(5).default(0),
   retryDelayMs: z.number().int().min(100).max(30000).default(1000),

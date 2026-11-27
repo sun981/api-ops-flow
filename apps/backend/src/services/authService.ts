@@ -364,7 +364,8 @@ export function checkRbacPermission(
   }
   if (
     cleanPath.startsWith('/api/executions') ||
-    cleanPath.startsWith('/api/excel')
+    cleanPath.startsWith('/api/excel') ||
+    (m === 'POST' && cleanPath === '/api/files')
   ) {
     return null;
   }

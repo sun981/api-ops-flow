@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
+import multipart from '@fastify/multipart';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { buildApp } from './server.js';
@@ -62,6 +63,42 @@ describe('@api-ops/backend E2E integration', () => {
         status: 'ok',
         data: { userId: id, assignedRole: body.role, ownerEmail: body.ownerEmail, tag: body.tag },
       });
+    });
+
+    await mockServer.register(multipart, { limits: { fileSize: 20 * 1024 * 1024 } });
+
+    mockServer.post('/api/v1/attachments', async (req, reply) => {
+      if (req.headers['x-api-key'] !== 'demo-secret-key-2026') {
+        return reply.code(401).send({ message: 'Unauthorized' });
+      }
+      const fields: Record<string, string> = {};
+      const files: Array<{
+        fieldname: string;
+        filename: string;
+        mimetype: string;
+        size: number;
+        contentUtf8: string;
+      }> = [];
+      for await (const part of req.parts()) {
+        if (part.type === 'file') {
+          const buf = await part.toBuffer();
+          files.push({
+            fieldname: part.fieldname,
+            filename: part.filename,
+            mimetype: part.mimetype,
+            size: buf.length,
+            contentUtf8: buf.toString('utf8'),
+          });
+        } else {
+          fields[part.fieldname] = String(part.value ?? '');
+        }
+      }
+      return reply.code(201).send({ status: 'ok', fields, files });
+    });
+
+    mockServer.get('/api/v1/sample-files/invoice.txt', async (_req, reply) => {
+      reply.header('Content-Type', 'text/plain; charset=utf-8');
+      return reply.send('REMOTE_INVOICE_DATA_2026');
     });
 
     await mockServer.listen({ port: 0, host: '127.0.0.1' });
@@ -1456,5 +1493,278 @@ describe('@api-ops/backend E2E integration', () => {
     } finally {
       unsubGlobal();
     }
+  });
+
+  it('supports MCP upload_spreadsheet_to_node (CSV + XLSX append), upload_file vault, and HTTP multipart/form-data file uploads (uploaded + base64 + URL)', async () => {
+    const settingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = settingsRes.json().token as string;
+    const callMcp = async (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: Date.now(), method, params },
+      });
+
+    // 1. Verify new MCP tools exist (16 tools total)
+    const listToolsRes = await callMcp('tools/list');
+    const toolNames = (listToolsRes.json().result.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(toolNames).toContain('upload_spreadsheet_to_node');
+    expect(toolNames).toContain('upload_file');
+    expect(toolNames).toContain('list_uploaded_files');
+
+    // 2. Agent uploads a binary PDF-like file via MCP upload_file
+    const pdfBytes = Buffer.from('%PDF-1.4 MOCK_CONTRACT_CONTENT', 'utf8');
+    const uploadRes = await callMcp('tools/call', {
+      name: 'upload_file',
+      arguments: {
+        fileName: 'contract_01.pdf',
+        contentBase64: pdfBytes.toString('base64'),
+      },
+    });
+    expect(uploadRes.json().result.isError).toBe(false);
+    const uploadedMeta = JSON.parse(uploadRes.json().result.content[0].text).file as {
+      id: string;
+      originalName: string;
+      mimeType: string;
+      sizeBytes: number;
+      uploadedBy: string;
+    };
+    expect(uploadedMeta.id).toMatch(/^file_/);
+    expect(uploadedMeta.originalName).toBe('contract_01.pdf');
+    expect(uploadedMeta.mimeType).toBe('application/pdf');
+    expect(uploadedMeta.sizeBytes).toBe(pdfBytes.length);
+    expect(uploadedMeta.uploadedBy).toBe('mcp-agent');
+
+    // Verify list_uploaded_files & REST download endpoint
+    const listFilesRes = await callMcp('tools/call', {
+      name: 'list_uploaded_files',
+      arguments: { limit: 20 },
+    });
+    const listedFiles = JSON.parse(listFilesRes.json().result.content[0].text).items as Array<{
+      id: string;
+    }>;
+    expect(listedFiles.some((f) => f.id === uploadedMeta.id)).toBe(true);
+
+    const dlRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/files/${uploadedMeta.id}/download`,
+    });
+    expect(dlRes.statusCode).toBe(200);
+    expect(dlRes.body).toBe('%PDF-1.4 MOCK_CONTRACT_CONTENT');
+
+    // 3. Create workflow with Excel Input -> Loop -> HTTP Request (multipart/form-data)
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Bulk Multipart File Migration',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'excel_up',
+              type: 'excel_input',
+              position: { x: 40, y: 120 },
+              data: { label: 'Migration Batch', config: { columns: [], rows: [] } },
+            },
+            {
+              id: 'loop_up',
+              type: 'loop',
+              position: { x: 280, y: 120 },
+              data: { label: 'Loop Rows', config: { concurrency: 1, delayMs: 0, stopOnConsecutiveErrors: 5 } },
+            },
+            {
+              id: 'http_up',
+              type: 'http_request',
+              position: { x: 520, y: 120 },
+              data: {
+                label: 'POST Attachment',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/attachments',
+                  bodyMode: 'multipart',
+                  multipartFields: [
+                    {
+                      key: 'owner',
+                      type: 'text',
+                      enabled: true,
+                      value: '{{loop.item.email}}',
+                    },
+                    {
+                      key: 'contract',
+                      type: 'file',
+                      enabled: true,
+                      fileSource: 'uploaded',
+                      fileId: '{{loop.item.fileId}}',
+                      fileName: '',
+                      mimeType: '',
+                    },
+                    {
+                      key: 'note_file',
+                      type: 'file',
+                      enabled: true,
+                      fileSource: 'base64',
+                      base64Data: 'data:text/plain;base64,SGVsbG8gQjY0',
+                      fileName: '{{loop.item.tag}}.txt',
+                      mimeType: '',
+                    },
+                    {
+                      key: 'remote_invoice',
+                      type: 'file',
+                      enabled: true,
+                      fileSource: 'url',
+                      fileUrl: `http://127.0.0.1:${mockPort}/api/v1/sample-files/invoice.txt`,
+                      fileName: '',
+                      mimeType: '',
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'eu1', source: 'excel_up', target: 'loop_up' },
+            { id: 'eu2', source: 'loop_up', sourceHandle: 'item', target: 'http_up' },
+          ],
+        },
+      },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    // 4. Agent uploads Batch 1 via csvText (auto-detects single excel_input node)
+    const csvUpload = await callMcp('tools/call', {
+      name: 'upload_spreadsheet_to_node',
+      arguments: {
+        workflowId: wfId,
+        fileName: 'batch1.csv',
+        csvText: `email,fileId,tag\nalice@corp.th,${uploadedMeta.id},note_alice\n`,
+      },
+    });
+    expect(csvUpload.json().result.isError).toBe(false);
+    const csvSummary = JSON.parse(csvUpload.json().result.content[0].text) as {
+      nodeId: string;
+      uploadedRows: number;
+      totalRowsInNode: number;
+      reviewStatus: string;
+    };
+    expect(csvSummary.nodeId).toBe('excel_up');
+    expect(csvSummary.uploadedRows).toBe(1);
+    expect(csvSummary.totalRowsInNode).toBe(1);
+    expect(csvSummary.reviewStatus).toBe('pending_review');
+
+    // 5. Agent appends Batch 2 via real .xlsx contentBase64 + append=true
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Batch2');
+    ws.addRow(['email', 'fileId', 'tag']);
+    ws.addRow(['bob@corp.th', uploadedMeta.id, 'note_bob']);
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+    const xlsxAppend = await callMcp('tools/call', {
+      name: 'upload_spreadsheet_to_node',
+      arguments: {
+        workflowId: wfId,
+        fileName: 'batch2.xlsx',
+        contentBase64: xlsxBuf.toString('base64'),
+        append: true,
+      },
+    });
+    expect(xlsxAppend.json().result.isError).toBe(false);
+    const appendSummary = JSON.parse(xlsxAppend.json().result.content[0].text) as {
+      uploadedRows: number;
+      totalRowsInNode: number;
+      appended: boolean;
+    };
+    expect(appendSummary.uploadedRows).toBe(1);
+    expect(appendSummary.totalRowsInNode).toBe(2);
+    expect(appendSummary.appended).toBe(true);
+
+    // 6. Dry-Run preview resolves multipart metadata cleanly with zero HTTP calls
+    const dryRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'dry_run' },
+    });
+    expect(dryRes.statusCode).toBe(202);
+    const dryDetail = (await waitForExecutionDone(dryRes.json().execution.id)) as {
+      status: string;
+      totalItems: number;
+      itemLogs: Array<{
+        httpStatus: number;
+        requestBody: { _multipart: boolean; fields: Array<Record<string, unknown>> };
+      }>;
+    };
+    expect(dryDetail.status).toBe('completed');
+    expect(dryDetail.totalItems).toBe(2);
+    expect(dryDetail.itemLogs[0].httpStatus).toBe(0);
+    expect(dryDetail.itemLogs[0].requestBody._multipart).toBe(true);
+    expect(dryDetail.itemLogs[0].requestBody.fields).toHaveLength(4);
+
+    // 7. Real execution sends multipart/form-data with all 3 file sources + text field to mockServer!
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const runDetail = (await waitForExecutionDone(runRes.json().execution.id)) as {
+      status: string;
+      successCount: number;
+      failedCount: number;
+      itemLogs: Array<{
+        httpStatus: number;
+        requestBody: { _multipart: boolean; fields: Array<Record<string, unknown>> };
+        responseBody: {
+          fields: Record<string, string>;
+          files: Array<{
+            fieldname: string;
+            filename: string;
+            mimetype: string;
+            size: number;
+            contentUtf8: string;
+          }>;
+        };
+      }>;
+    };
+    expect(runDetail.status).toBe('completed');
+    expect(runDetail.successCount).toBe(2);
+    expect(runDetail.failedCount).toBe(0);
+
+    const row1Resp = runDetail.itemLogs[0].responseBody;
+    expect(row1Resp.fields.owner).toBe('alice@corp.th');
+    expect(row1Resp.files).toHaveLength(3);
+    expect(row1Resp.files.find((f) => f.fieldname === 'contract')).toMatchObject({
+      filename: 'contract_01.pdf',
+      mimetype: 'application/pdf',
+      contentUtf8: '%PDF-1.4 MOCK_CONTRACT_CONTENT',
+    });
+    expect(row1Resp.files.find((f) => f.fieldname === 'note_file')).toMatchObject({
+      filename: 'note_alice.txt',
+      mimetype: 'text/plain',
+      contentUtf8: 'Hello B64',
+    });
+    expect(row1Resp.files.find((f) => f.fieldname === 'remote_invoice')).toMatchObject({
+      filename: 'invoice.txt',
+      contentUtf8: 'REMOTE_INVOICE_DATA_2026',
+    });
+
+    const row2Resp = runDetail.itemLogs[1].responseBody;
+    expect(row2Resp.fields.owner).toBe('bob@corp.th');
+    expect(row2Resp.files.find((f) => f.fieldname === 'note_file')?.filename).toBe('note_bob.txt');
+
+    // Audit log stores structured summary (never raw binary)
+    expect(runDetail.itemLogs[0].requestBody._multipart).toBe(true);
+    expect(runDetail.itemLogs[0].requestBody.fields.find((f) => f.key === 'contract')?.sizeBytes).toBe(
+      pdfBytes.length
+    );
+
+    // 8. Delete uploaded file cleanly via REST API
+    const delRes = await backend.app.inject({
+      method: 'DELETE',
+      url: `/api/files/${uploadedMeta.id}`,
+    });
+    expect(delRes.statusCode).toBe(200);
   });
 });

@@ -1,7 +1,7 @@
 ---
 title: Database & Storage
 type: architecture
-updated: 2026-11-25
+updated: 2026-11-27
 source_files:
   - apps/backend/src/db/schema.ts
   - apps/backend/src/db/index.ts
@@ -20,7 +20,8 @@ source_files:
 data/ (Docker: /app/data — volume api_ops_data)
 ├── api-ops.db        # Main SQLite database (WAL mode)
 ├── .secret.key       # Auto-generated 32-byte AES-256-GCM key (fallback if APP_SECRET_KEY unset)
-└── exports/          # Generated .xlsx / .csv execution reports
+├── exports/          # Generated .xlsx / .csv execution reports
+└── uploads/          # Uploaded File Vault (files for HTTP multipart/form-data & MCP upload_file)
 ```
 
 ---
@@ -34,7 +35,7 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (12 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (13 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
@@ -50,6 +51,7 @@ data/ (Docker: /app/data — volume api_ops_data)
 | `execution_item_logs` | `id` | Permanent per-item HTTP audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`, `steps_json`) |
 | `users` | `id` | Opt-in Multi-User accounts (`username` unique, `display_name`, `password_hash` scrypt+salt, `role`: `admin`/`builder`/`operator`, `is_active`) — seed default `admin` / `admin1234` เมื่อตารางว่าง |
 | `sessions` | `id` | Active login sessions (`user_id` FK cascade, `token_hash` SHA-256, `expires_at` 7-day TTL) |
+| `uploaded_files` | `id` | Metadata ของไฟล์ใน `data/uploads/` (`original_name`, `stored_name`, `mime_type`, `size_bytes`, `uploaded_by`, `created_at`) สำหรับ HTTP `multipart/form-data` และ MCP `upload_file` |
 
 ### Related Pages
 - [Security & Production Guardrails](../concepts/security-and-guardrails.md)

@@ -11,6 +11,7 @@ import {
   Code2,
   Copy,
   CopyPlus,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -18,6 +19,7 @@ import {
   GripVertical,
   Maximize2,
   Minimize2,
+  Paperclip,
   Pin,
   PinOff,
   Play,
@@ -46,11 +48,13 @@ import {
   type LoopConfig,
   type ManualFormConfig,
   type MergeConfig,
+  type MultipartField,
   type NodeType,
   type SetFieldsConfig,
   type StickyNoteColor,
   type StickyNoteConfig,
   type SwitchConfig,
+  type UploadedFileMeta,
   type UpstreamAnalysisResult,
   type VariableNodeGroup,
   type WaitConfig,
@@ -190,8 +194,22 @@ export function NodeInspector({
   const [editingPin, setEditingPin] = useState(false);
   const [pinDraftJson, setPinDraftJson] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFileMeta[]>([]);
+  const [uploadingFieldIdx, setUploadingFieldIdx] = useState<number | null>(null);
   const lastUploadedFileRef = useRef<File | null>(null);
   const jsonEditorRef = useRef<SyntaxEditorHandle | null>(null);
+
+  const isMultipartHttp =
+    nodeType === 'http_request' &&
+    (config as Partial<HttpRequestConfig>).bodyMode === 'multipart';
+
+  useEffect(() => {
+    if (!isMultipartHttp) return;
+    void api
+      .listUploadedFiles(100)
+      .then(setUploadedFiles)
+      .catch(() => {});
+  }, [isMultipartHttp, nodeId]);
 
   const meta = NODE_META[nodeType];
   const Icon = meta.icon;
@@ -2089,17 +2107,41 @@ export function NodeInspector({
               <div className="space-y-2">
                 <label className="block text-[11px] text-slate-400">Request Body Mode</label>
                 <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
-                  {(['mapped', 'json', 'none'] as const).map((bm) => (
+                  {(['mapped', 'json', 'multipart', 'none'] as const).map((bm) => (
                     <button
                       key={bm}
                       type="button"
                       disabled={configReadOnly}
-                      onClick={() => onChangeConfig({ ...cfg, bodyMode: bm })}
-                      className={`flex-1 rounded-md py-1 text-[11px] capitalize ${
+                      onClick={() => {
+                        if (bm === 'multipart' && (!cfg.multipartFields || cfg.multipartFields.length === 0)) {
+                          const defaultField: MultipartField = {
+                            key: 'file',
+                            type: 'file',
+                            enabled: true,
+                            value: '',
+                            fileSource: 'uploaded',
+                            fileId: '',
+                            fileName: '',
+                            mimeType: '',
+                            base64Data: '',
+                            fileUrl: '',
+                          };
+                          onChangeConfig({ ...cfg, bodyMode: bm, multipartFields: [defaultField] });
+                        } else {
+                          onChangeConfig({ ...cfg, bodyMode: bm });
+                        }
+                      }}
+                      className={`flex-1 rounded-md py-1 text-[11px] ${
                         cfg.bodyMode === bm ? 'bg-sky-600 font-semibold text-white' : 'text-slate-400'
                       }`}
                     >
-                      {bm === 'mapped' ? 'Object Expr' : bm === 'json' ? 'JSON Template' : 'None'}
+                      {bm === 'mapped'
+                        ? 'Object Expr'
+                        : bm === 'json'
+                          ? 'JSON'
+                          : bm === 'multipart'
+                            ? 'Form / File'
+                            : 'None'}
                     </button>
                   ))}
                 </div>
@@ -2289,6 +2331,358 @@ export function NodeInspector({
                     )}
                   </div>
                 )}
+
+                {cfg.bodyMode === 'multipart' && (() => {
+                  const mpFields: MultipartField[] = cfg.multipartFields ?? [];
+                  const updateMpField = (idx: number, patch: Partial<MultipartField>) => {
+                    onChangeConfig({
+                      ...cfg,
+                      multipartFields: mpFields.map((f, i) => (i === idx ? { ...f, ...patch } : f)),
+                    });
+                  };
+                  const formatBytes = (b: number) =>
+                    b < 1024
+                      ? `${b} B`
+                      : b < 1024 * 1024
+                        ? `${(b / 1024).toFixed(1)} KB`
+                        : `${(b / (1024 * 1024)).toFixed(2)} MB`;
+
+                  return (
+                    <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+                      <div className="flex items-center justify-between text-[10px] text-slate-400">
+                        <span className="inline-flex items-center gap-1 font-medium text-sky-300">
+                          <Paperclip className="h-3 w-3" /> multipart/form-data (auto boundary)
+                        </span>
+                        <span>รองรับไฟล์อัปโหลด, Base64, URL และ {'{{expr}}'}</span>
+                      </div>
+
+                      {mpFields.length === 0 && (
+                        <div className="rounded-lg border border-dashed border-slate-800 py-3 text-center text-[11px] text-slate-500">
+                          ยังไม่มีฟิลด์ — กดเพิ่ม File หรือ Text ด้านล่าง
+                        </div>
+                      )}
+
+                      {mpFields.map((mf, idx) => {
+                        const matchedFile =
+                          mf.type === 'file' && mf.fileSource === 'uploaded' && mf.fileId
+                            ? uploadedFiles.find((u) => u.id === mf.fileId)
+                            : undefined;
+
+                        return (
+                          <div
+                            key={idx}
+                            className={`space-y-2 rounded-lg border p-2 ${
+                              mf.enabled !== false
+                                ? 'border-slate-800 bg-slate-900/80'
+                                : 'border-slate-800/50 bg-slate-950/40 opacity-60'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                disabled={configReadOnly}
+                                checked={mf.enabled !== false}
+                                onChange={(e) => updateMpField(idx, { enabled: e.target.checked })}
+                                className="h-3.5 w-3.5 rounded accent-sky-500"
+                              />
+                              <input
+                                type="text"
+                                disabled={configReadOnly}
+                                value={mf.key}
+                                onChange={(e) => updateMpField(idx, { key: e.target.value })}
+                                placeholder="Field key (e.g. file, document)"
+                                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                              />
+                              <select
+                                disabled={configReadOnly}
+                                value={mf.type}
+                                onChange={(e) =>
+                                  updateMpField(idx, {
+                                    type: e.target.value as 'text' | 'file',
+                                    fileSource: mf.fileSource || 'uploaded',
+                                  })
+                                }
+                                className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] font-medium text-sky-300"
+                              >
+                                <option value="file">File</option>
+                                <option value="text">Text</option>
+                              </select>
+                              {!configReadOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeConfig({
+                                      ...cfg,
+                                      multipartFields: mpFields.filter((_, i) => i !== idx),
+                                    })
+                                  }
+                                  className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+
+                            {mf.type === 'text' ? (
+                              <ExpressionInput
+                                value={mf.value ?? ''}
+                                disabled={configReadOnly}
+                                onChange={(next) => updateMpField(idx, { value: next })}
+                                analysis={upstreamAnalysis}
+                                onRunUpstreamNode={onRunUpstreamNode}
+                                onHoverNode={onHoverNode}
+                                placeholder="Text value or {{input.field}}"
+                                buttonLabel="{x}"
+                                inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+                              />
+                            ) : (
+                              <div className="space-y-1.5">
+                                {/* File Source selector */}
+                                <div className="flex rounded-md border border-slate-800 bg-slate-950 p-0.5 text-[10px]">
+                                  {(
+                                    [
+                                      { id: 'uploaded', label: 'Uploaded File' },
+                                      { id: 'base64', label: 'Base64 / Expr' },
+                                      { id: 'url', label: 'From URL' },
+                                    ] as const
+                                  ).map((src) => (
+                                    <button
+                                      key={src.id}
+                                      type="button"
+                                      disabled={configReadOnly}
+                                      onClick={() => updateMpField(idx, { fileSource: src.id })}
+                                      className={`flex-1 rounded py-0.5 font-medium transition ${
+                                        (mf.fileSource ?? 'uploaded') === src.id
+                                          ? 'bg-indigo-600 text-white'
+                                          : 'text-slate-400 hover:text-slate-200'
+                                      }`}
+                                    >
+                                      {src.label}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                {(mf.fileSource ?? 'uploaded') === 'uploaded' && (
+                                  <div className="space-y-1.5">
+                                    {!configReadOnly && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25">
+                                          <FileUp className="h-3.5 w-3.5" />
+                                          {uploadingFieldIdx === idx ? 'Uploading...' : 'Upload File'}
+                                          <input
+                                            type="file"
+                                            className="hidden"
+                                            disabled={uploadingFieldIdx === idx}
+                                            onChange={async (e) => {
+                                              const f = e.target.files?.[0];
+                                              e.target.value = '';
+                                              if (!f) return;
+                                              setUploadingFieldIdx(idx);
+                                              try {
+                                                const saved = await api.uploadFile(f);
+                                                setUploadedFiles((prev) => [
+                                                  saved,
+                                                  ...prev.filter((u) => u.id !== saved.id),
+                                                ]);
+                                                updateMpField(idx, {
+                                                  fileSource: 'uploaded',
+                                                  fileId: saved.id,
+                                                  fileName: saved.originalName,
+                                                  mimeType: saved.mimeType,
+                                                });
+                                                onNotify?.(`Uploaded "${saved.originalName}" (${formatBytes(saved.sizeBytes)})`);
+                                              } catch (err) {
+                                                onNotify?.(
+                                                  err instanceof Error ? err.message : 'File upload failed'
+                                                );
+                                              } finally {
+                                                setUploadingFieldIdx(null);
+                                              }
+                                            }}
+                                          />
+                                        </label>
+
+                                        {uploadedFiles.length > 0 && (
+                                          <select
+                                            value={matchedFile ? matchedFile.id : ''}
+                                            onChange={(e) => {
+                                              const chosen = uploadedFiles.find((u) => u.id === e.target.value);
+                                              if (!chosen) return;
+                                              updateMpField(idx, {
+                                                fileId: chosen.id,
+                                                fileName: chosen.originalName,
+                                                mimeType: chosen.mimeType,
+                                              });
+                                            }}
+                                            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
+                                          >
+                                            <option value="">-- หรือเลือกไฟล์ที่อัปโหลดไว้ ({uploadedFiles.length}) --</option>
+                                            {uploadedFiles.map((u) => (
+                                              <option key={u.id} value={u.id}>
+                                                {u.originalName} ({formatBytes(u.sizeBytes)} · {u.uploadedBy})
+                                              </option>
+                                            ))}
+                                          </select>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    <ExpressionInput
+                                      value={mf.fileId ?? ''}
+                                      disabled={configReadOnly}
+                                      onChange={(next) => updateMpField(idx, { fileId: next })}
+                                      analysis={upstreamAnalysis}
+                                      onRunUpstreamNode={onRunUpstreamNode}
+                                      onHoverNode={onHoverNode}
+                                      placeholder="file_... or {{loop.item.fileId}}"
+                                      buttonLabel="{x}"
+                                      inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-indigo-200 outline-none focus:border-sky-500"
+                                    />
+
+                                    {matchedFile && (
+                                      <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-950/30 px-2 py-1 text-[10px] text-emerald-200">
+                                        <span className="truncate">
+                                          📎 <strong>{matchedFile.originalName}</strong> ·{' '}
+                                          {formatBytes(matchedFile.sizeBytes)} · {matchedFile.mimeType}
+                                        </span>
+                                        <a
+                                          href={api.getUploadedFileDownloadUrl(matchedFile.id)}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="inline-flex shrink-0 items-center gap-0.5 text-sky-300 hover:underline"
+                                        >
+                                          <Download className="h-3 w-3" /> Get
+                                        </a>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                {mf.fileSource === 'base64' && (
+                                  <ExpressionInput
+                                    value={mf.base64Data ?? ''}
+                                    disabled={configReadOnly}
+                                    onChange={(next) => updateMpField(idx, { base64Data: next })}
+                                    analysis={upstreamAnalysis}
+                                    onRunUpstreamNode={onRunUpstreamNode}
+                                    onHoverNode={onHoverNode}
+                                    placeholder="{{input.fileBase64}} or data:image/png;base64,..."
+                                    buttonLabel="{x}"
+                                    inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+                                  />
+                                )}
+
+                                {mf.fileSource === 'url' && (
+                                  <ExpressionInput
+                                    value={mf.fileUrl ?? ''}
+                                    disabled={configReadOnly}
+                                    onChange={(next) => updateMpField(idx, { fileUrl: next })}
+                                    analysis={upstreamAnalysis}
+                                    onRunUpstreamNode={onRunUpstreamNode}
+                                    onHoverNode={onHoverNode}
+                                    placeholder="{{loop.item.attachmentUrl}} or https://..."
+                                    buttonLabel="{x}"
+                                    inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+                                  />
+                                )}
+
+                                {/* Optional Filename & MIME override */}
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <div>
+                                    <label className="mb-0.5 block text-[10px] text-slate-500">
+                                      Filename (optional)
+                                    </label>
+                                    <ExpressionInput
+                                      value={mf.fileName ?? ''}
+                                      disabled={configReadOnly}
+                                      onChange={(next) => updateMpField(idx, { fileName: next })}
+                                      analysis={upstreamAnalysis}
+                                      onRunUpstreamNode={onRunUpstreamNode}
+                                      onHoverNode={onHoverNode}
+                                      placeholder="Auto or {{input.name}}.pdf"
+                                      buttonLabel="{x}"
+                                      inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-sky-500"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="mb-0.5 block text-[10px] text-slate-500">
+                                      MIME Type (optional)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      disabled={configReadOnly}
+                                      value={mf.mimeType ?? ''}
+                                      onChange={(e) => updateMpField(idx, { mimeType: e.target.value })}
+                                      placeholder="Auto (e.g. application/pdf)"
+                                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-sky-500"
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {!configReadOnly && (
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig({
+                                ...cfg,
+                                multipartFields: [
+                                  ...mpFields,
+                                  {
+                                    key: 'file',
+                                    type: 'file',
+                                    enabled: true,
+                                    value: '',
+                                    fileSource: 'uploaded',
+                                    fileId: '',
+                                    fileName: '',
+                                    mimeType: '',
+                                    base64Data: '',
+                                    fileUrl: '',
+                                  } satisfies MultipartField,
+                                ],
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                          >
+                            <Plus className="h-3 w-3" /> Add File Field
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig({
+                                ...cfg,
+                                multipartFields: [
+                                  ...mpFields,
+                                  {
+                                    key: '',
+                                    type: 'text',
+                                    enabled: true,
+                                    value: '',
+                                    fileSource: 'uploaded',
+                                    fileId: '',
+                                    fileName: '',
+                                    mimeType: '',
+                                    base64Data: '',
+                                    fileUrl: '',
+                                  } satisfies MultipartField,
+                                ],
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800"
+                          >
+                            <Plus className="h-3 w-3" /> Add Text Field
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
