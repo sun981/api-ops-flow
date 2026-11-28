@@ -3,12 +3,18 @@ import type {
   ActiveTasksStreamEvent,
   CodeExecutionMode,
   CodeLanguage,
+  ComponentPort,
   Connection,
+  ConnectionKind,
   CustomNodeDefinition,
+  CustomNodeKind,
   CustomNodeParam,
+  DbConnectionEnvConfig,
+  DbDialect,
   EnvType,
   ExecutionDetail,
   ExecutionMode,
+  ExecutionStepLog,
   ExecutionStreamEvent,
   ExecutionSummary,
   FieldMappingRule,
@@ -29,11 +35,14 @@ import type {
 } from '@api-ops/shared';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const hasBody = init?.body !== undefined && init?.body !== null;
   const res = await fetch(url, {
     credentials: 'include',
     ...init,
     headers: {
-      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(hasBody && !(init?.body instanceof FormData)
+        ? { 'Content-Type': 'application/json' }
+        : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -46,7 +55,11 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       // ignore
     }
     const err = new Error(
-      typeof payload.error === 'string' ? payload.error : `Request failed (${res.status})`
+      typeof payload.error === 'string'
+        ? payload.error
+        : typeof payload.message === 'string'
+          ? payload.message
+          : `Request failed (${res.status})`
     ) as Error & { status?: number; payload?: Record<string, unknown> };
     err.status = res.status;
     err.payload = payload;
@@ -66,7 +79,11 @@ export const api = {
     id?: string;
     name: string;
     description?: string;
-    envs: Record<EnvType, { baseUrl: string; headers: HeaderEntry[] }>;
+    kind?: ConnectionKind;
+    envs: Record<
+      EnvType,
+      { baseUrl?: string; headers?: HeaderEntry[]; dbConfig?: DbConnectionEnvConfig }
+    >;
   }): Promise<Connection> {
     const method = input.id ? 'PUT' : 'POST';
     const url = input.id ? `/api/connections/${input.id}` : '/api/connections';
@@ -75,6 +92,34 @@ export const api = {
       body: JSON.stringify(input),
     });
     return res.item;
+  },
+
+  async testDbConnection(
+    connectionId: string,
+    env: EnvType
+  ): Promise<{ ok: true; dialect: DbDialect; version: string; durationMs: number }> {
+    return apiFetch(`/api/connections/${connectionId}/test-db`, {
+      method: 'POST',
+      body: JSON.stringify({ env }),
+    });
+  },
+
+  async inspectDbSchema(
+    connectionId: string,
+    env: EnvType,
+    table?: string
+  ): Promise<{
+    dialect: DbDialect;
+    tables: Array<{
+      name: string;
+      columns: Array<{ name: string; type: string; nullable: boolean; isPrimaryKey: boolean }>;
+    }>;
+    durationMs: number;
+  }> {
+    return apiFetch(`/api/connections/${connectionId}/db-schema`, {
+      method: 'POST',
+      body: JSON.stringify({ env, table }),
+    });
   },
 
   async deleteConnection(id: string): Promise<void> {
@@ -416,13 +461,17 @@ export const api = {
   async createCustomNode(input: {
     name: string;
     description?: string;
+    kind?: CustomNodeKind;
     category?: CustomNodeDefinition['category'];
     color?: string;
     language?: CodeLanguage;
     mode?: CodeExecutionMode;
     timeoutMs?: number;
     paramsSchema?: CustomNodeParam[];
-    code: string;
+    code?: string;
+    inputPorts?: ComponentPort[];
+    outputPorts?: ComponentPort[];
+    subGraph?: WorkflowGraph;
     sampleInput?: unknown[];
     reviewStatus?: ReviewStatus;
   }): Promise<CustomNodeDefinition> {
@@ -438,6 +487,7 @@ export const api = {
     patch: Partial<{
       name: string;
       description: string;
+      kind: CustomNodeKind;
       category: CustomNodeDefinition['category'];
       color: string;
       language: CodeLanguage;
@@ -445,6 +495,9 @@ export const api = {
       timeoutMs: number;
       paramsSchema: CustomNodeParam[];
       code: string;
+      inputPorts: ComponentPort[];
+      outputPorts: ComponentPort[];
+      subGraph: WorkflowGraph;
       sampleInput: unknown[];
       reviewStatus: ReviewStatus;
       reviewNote: string;
@@ -475,12 +528,18 @@ export const api = {
       sampleInput?: unknown[];
       params?: Record<string, unknown>;
       nodes?: Record<string, unknown>;
+      env?: EnvType;
+      dryRun?: boolean;
     }
   ): Promise<{
     result: unknown;
     logs: string[];
     durationMs: number;
     language: CodeLanguage;
+    activePorts?: string[];
+    portOutputs?: Record<string, unknown>;
+    steps?: ExecutionStepLog[];
+    innerNodeOutputs?: Record<string, unknown>;
     customNode: CustomNodeDefinition;
   }> {
     return apiFetch(`/api/custom-nodes/${id}/test`, {

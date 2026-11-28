@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-11-27
+updated: 2026-11-28
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,22 @@ updated: 2026-11-27
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-11-28] ux | ComfyUI Canvas Ergonomics (Quick-Add, Wire Drop Auto-Connect, Drag-Drop, Context Menu, Port-Colored Wires) & Delete Fix
+- **Problem:** Canvas lacked fast ComfyUI/n8n authoring ergonomics (click-only sidebar, no Quick-Add search, no wire-drop auto-connect, no right-click context menu, mostly uniform gray wires), and deleting custom components/connections failed in Fastify 5 + embedded webviews due to bodyless `Content-Type: application/json` and blocked `window.confirm()`.
+- **Change:**
+  - **Delete & Fastify Fix:** Fixed `apiFetch()` in `apps/frontend/src/api/client.ts` to omit `Content-Type: application/json` on bodyless requests, added empty-JSON-body tolerance in `apps/backend/src/server.ts`, gated demo component seeding once via `app_settings` (`starter_db_components_seeded`) in `apps/backend/src/db/index.ts`, and replaced `window.confirm()` with inline 2-step confirmation buttons in `CustomNodesAndMcpPage.tsx`, `ConnectionsPage.tsx`, and `App.tsx`.
+  - **ComfyUI Canvas Ergonomics (`Pack A`):** Created `CanvasQuickAddMenu.tsx` (triggered via Double-click pane, `Space`, `+ Add` button, wire-drop auto-connect, or edge `Insert Node Between...`) and `CanvasContextMenu.tsx` (Pane, Node, Multi-Selection, and Edge context menus); enabled Drag & Drop from Left Sidebar onto Canvas in `App.tsx`; upgraded edges to memoized `renderedEdges` with semantic port-colored strokes & matching arrowheads plus hover/handle polish in `index.css`.
+  - **Layout & Workspace Declutter (`Pack B`):** Split cluttered Top Navbar into clean Global Navbar + Tier-2 Workflow Header Bar (inline-editable workflow title + `Versions`/`Triggers`/`Builder`/`Import`/`Export`), isolated Subgraph Edit Mode by hiding parent workflow Save/Run buttons in the navbar, rebuilt Left Sidebar as collapsible with inline `+ New` workflow input, Palette Search, Components pinned at top (with hover `Edit Subgraph` / `Settings` icons), and collapsible category groups; upgraded Toasts to semantic color/icon variants (`success`/`error`/`warning`/`info`) and replaced all remaining native `window.confirm()`/`window.prompt()` dialogs across `App.tsx`, `UsersAndRbacPage.tsx`, `WorkflowHistoryModal.tsx`, and `WorkflowAutomationModal.tsx`.
+- **Wiki pages updated:** `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
+## [2026-11-28] feature | ComfyUI-Style Composite Component Nodes & Multi-Dialect Database Operations (`PostgreSQL` / `MySQL` / `SQLite` / `MSSQL`)
+- **Problem:** Previously `custom_node` only supported pure JS/Python sandbox transforms with a single input/output and could not compose multiple workflow nodes into a reusable ComfyUI-style Component with named ports, nor execute direct SQL Database operations (`INSERT`/`UPDATE`/`DELETE`/`SELECT`) with encrypted `DEV`/`UAT`/`PROD` DB connections.
+- **Change:**
+  - **Shared (`@api-ops/shared`):** Extended `Connection` with `kind: 'http' | 'database'` & `DbConnectionEnvConfigSchema` (`postgres`/`mysql`/`sqlite`/`mssql`); added 3 built-in node types (`db_operation`, `component_input`, `component_output` — 17 total); extended `CustomNodeDefinition` with `kind: 'code' | 'composite'`, `inputPorts`, `outputPorts`, `subGraph`; added `isMutatingDbSql`/`isMutatingDbOperation`, component `params.*`/`ports.*` upstream context & validation, and port-aware `deriveFlowOutput()`.
+  - **Backend (`@api-ops/backend`):** Added pure-JS drivers (`pg`, `mysql2`, `mssql`) + built-in `node:sqlite` in `services/dbDriverService.ts` (parameterized CRUD & `:param` raw SQL, identifier quoting, WHERE safety guard, connection tester, 4-dialect schema introspection, starter `demo-ops.db`); added idempotent DB columns (`connections.kind`, `connection_envs.db_config_encrypted`, `custom_nodes.kind/input_ports_json/output_ports_json/sub_graph_json`); seeded `conn_demo_sqlite` + 2 starter DB Composite Components (`DB: Add Customer (Safe)`, `DB: Delete Customer by Email`); added `POST /api/connections/:id/test-db` & `/db-schema`; upgraded `executor.ts` with `executeDbOperationNode()`, recursive `executeCompositeComponentNode()` (multi-port input/output routing, depth ≤ 6 & cycle guard, inner step logs, `dry_run`), `testCompositeCustomNode()`, `inspectProdRiskDeep()`, and `assertCustomNodesApprovedRecursive()`; upgraded Export/Import to bundle composite components & DB connection refs secret-safely; added 17th MCP tool `inspect_db_schema` (DEV/UAT only) and composite support in MCP `create_custom_node_draft`/`update_custom_node_draft`/`test_custom_node`.
+  - **Frontend (`@api-ops/frontend`):** Added `@codemirror/lang-sql` to `SyntaxEditor.tsx`; upgraded `ConnectionsPage.tsx` for HTTP & Database connections with Test DB & Table Inspector; built `DbOperationInspectorSection.tsx` with 1-click Table/Column discovery; upgraded `WorkflowNodeCard.tsx` with DB operation badges and ComfyUI multi-port named Input/Output handles; built `GroupToComponentModal.tsx` (multi-select "Group into Component") and Canvas Subgraph Drill-Down Breadcrumb Editor (`App.tsx`) with live component Dry-Run/DEV test; upgraded `CustomNodesAndMcpPage.tsx` for authoring, reviewing (with mutating-inner-node warnings), and testing Composite Components.
+- **Wiki pages updated:** `llms.txt`, `AGENTS.md`, `index.md`, `architecture/node-catalog.md`, `architecture/database-and-storage.md`, `architecture/api-and-mcp-reference.md`, `concepts/execution-and-nested-loops.md`, `concepts/security-and-guardrails.md`, `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md`, `log.md`.
 
 ## [2026-11-27] feature | HTTP `multipart/form-data` File Uploads, File Vault (`/api/files`), & MCP Agent Upload Tools
 - **Problem:** Workflows could only send JSON HTTP bodies (`mapped`/`json`/`none`) and could not upload files via `multipart/form-data`, and MCP agents had no tool to upload `.xlsx`/`.csv` spreadsheets into `excel_input` nodes or store binary attachments on the server.

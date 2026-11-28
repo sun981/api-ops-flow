@@ -28,6 +28,8 @@ export function UsersAndRbacPage({
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('operator');
   const [creating, setCreating] = useState(false);
+  const [confirmEnableAuth, setConfirmEnableAuth] = useState(false);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -48,14 +50,11 @@ export function UsersAndRbacPage({
 
   const handleToggleAuth = async () => {
     const next = !authEnabled;
-    if (
-      next &&
-      !confirm(
-        'Enable Multi-User Login & RBAC?\n\nMake sure you know the admin password (default: admin / admin1234) before enabling.'
-      )
-    ) {
+    if (next && !confirmEnableAuth) {
+      setConfirmEnableAuth(true);
       return;
     }
+    setConfirmEnableAuth(false);
     setError(null);
     try {
       await api.setAuthEnabled(next);
@@ -109,7 +108,7 @@ export function UsersAndRbacPage({
   };
 
   const handleDelete = async (u: UserAccount) => {
-    if (!confirm(`Delete user "${u.username}"?`)) return;
+    setConfirmDeleteUserId(null);
     setError(null);
     try {
       await api.deleteUser(u.id);
@@ -136,18 +135,37 @@ export function UsersAndRbacPage({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleToggleAuth()}
-            className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-bold transition ${
-              authEnabled
-                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                : 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-            }`}
-          >
-            {authEnabled ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
-            {authEnabled ? 'Authentication: ENFORCED' : 'Authentication: OFF (Local Single-User Mode)'}
-          </button>
+          {confirmEnableAuth ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleToggleAuth()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+              >
+                <Lock className="h-3.5 w-3.5" /> Confirm Enforce Login
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmEnableAuth(false)}
+                className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleToggleAuth()}
+              className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                authEnabled
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+              }`}
+            >
+              {authEnabled ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
+              {authEnabled ? 'Authentication: ENFORCED' : 'Authentication: OFF (Local Single-User Mode)'}
+            </button>
+          )}
         </div>
 
         {!authEnabled && (
@@ -302,14 +320,33 @@ export function UsersAndRbacPage({
                       </button>
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <button
-                        type="button"
-                        disabled={currentUser?.id === u.id}
-                        onClick={() => void handleDelete(u)}
-                        className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-30"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {confirmDeleteUserId === u.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(u)}
+                            className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+                          >
+                            Delete?
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUserId(null)}
+                            className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={currentUser?.id === u.id}
+                          onClick={() => setConfirmDeleteUserId(u.id)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-30"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))

@@ -1,12 +1,16 @@
 ---
 title: Frontend Canvas & UX
 type: architecture
-updated: 2026-11-27
+updated: 2026-11-28
 source_files:
   - apps/frontend/src/App.tsx
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/LoopBoundaryLayer.tsx
   - apps/frontend/src/components/NodeInspector.tsx
+  - apps/frontend/src/components/DbOperationInspectorSection.tsx
+  - apps/frontend/src/components/GroupToComponentModal.tsx
+  - apps/frontend/src/components/CanvasQuickAddMenu.tsx
+  - apps/frontend/src/components/CanvasContextMenu.tsx
   - apps/frontend/src/components/VariablePickerPopover.tsx
   - apps/frontend/src/components/ExpressionInput.tsx
   - apps/frontend/src/components/SyntaxEditor.tsx
@@ -25,7 +29,7 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 1. Top-Level Pages (`App.tsx`)
 
-- **Workflows (`canvas`):** Left Sidebar (Workflow list + Import/Export JSON + 13 Built-in Node Palette + Custom Nodes Palette), Center React Flow Canvas (Undo/Redo, Copy/Paste/Duplicate, Pre-Flight Validation Warning Pill, Auto Layout, Sticky Notes) + Floating Live HUD Pill + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`
+- **Workflows (`canvas`):** Two-tier decluttered chrome — Top Global Navbar (Navigation + Tasks + ENV + Primary `Save`/`Dry-Run`/`Run`, auto-hidden in Subgraph Mode) + Tier-2 Context Bar (Inline-editable Workflow Title + `Versions`/`Triggers`/`Builder`/`Import`/`Export`, seamlessly swapped for the emerald Subgraph Breadcrumb Bar when editing a Component); Collapsible Left Sidebar (`localStorage`-persisted) with inline `+ New` workflow creation, Palette Search, **Components pinned at top** (with hover `Edit Subgraph` & `Settings` buttons), and collapsible Node category groups; Center React Flow Canvas + Floating Live HUD + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`, and semantic color-coded Toasts (`success`/`error`/`warning`/`info`) with zero native `confirm()`/`prompt()` dialogs anywhere in the app
 - **Connections & Auth (`ConnectionsPage.tsx`):** จัดการ `DEV`/`UAT`/`PROD` Base URL + Multi-header secrets (Lazy-loaded)
 - **Custom Nodes & MCP (`CustomNodesAndMcpPage.tsx`):** Author/Test/Approve Custom Nodes, Approve AI Draft Workflows, จัดการ MCP Bearer Token (Lazy-loaded)
 - **Audit Logs (`AuditLogsPage.tsx`):** ดูประวัติ Execution ถาวรทุกครั้ง (พร้อม `triggeredBy`/`triggerType`, Multi-Step Timeline, Virtualized Table, Retry Failed & Resume Remaining) (Lazy-loaded)
@@ -35,13 +39,22 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 2. Canvas Visual Systems & Productivity
 
-- **`WorkflowNodeCard.tsx` & `StickyNoteNode.tsx`:** แสดงป้ายเลขลำดับ **`#1..#N`** (ข้าม `sticky_note`), ป้าย `🔇 Muted`, `📌 Pinned`, `⚠ Pre-Flight Error/Warn`, Dynamic output handles ของ `switch`, `✦ Referenced` cyan spotlight ring, และ Sticky Notes 5 สีที่พิมพ์แก้ inline บน Canvas ได้ทันที
+- **`WorkflowNodeCard.tsx` & `StickyNoteNode.tsx`:** แสดงป้ายเลขลำดับ **`#1..#N`** (ข้าม `sticky_note`), ป้าย `🔇 Muted`, `📌 Pinned`, `⚠ Pre-Flight Error/Warn`, Dynamic output handles ของ `switch`, การ์ด **`db_operation`** พร้อมป้ายสี `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`RAW SQL`, และการ์ด **ComfyUI-style Composite Component** ที่มีป้าย `Component`, Dynamic Named Input/Output Port Handles สีแยกตามขา และปุ่มลัด **Edit Subgraph Inside**
+- **ComfyUI Component Grouping & Subgraph Drill-Down (`App.tsx` + `GroupToComponentModal.tsx`):**
+  - เลือกหลายโหนดบน Canvas (`Shift+Click` / Box Select) → ปุ่ม **Group into Component (N)** แปลงกลุ่มโหนดเป็น 1 กล่อง Component พร้อมสร้าง `component_input` / `component_output` และ rewire สายเข้า-ออกอัตโนมัติ
+  - ดับเบิลคลิกที่การ์ด Component (หรือกด **Edit Subgraph Inside**) → เจาะเข้าไปแก้ไส้ในบน React Flow Canvas เดียวกันพร้อม **Breadcrumb Bar** (`Workflow › Component A › Component B`), ปุ่ม **Dry-Run / Test (DEV)** ที่แสดงสีผลรันสดบนทุกโหนดย่อย, และ Variable Picker แสดงกลุ่ม `Component Params & Ports` (`{{params.*}}` / `{{ports.*}}`)
+- **Database Connections & DB Inspector (`ConnectionsPage.tsx` + `DbOperationInspectorSection.tsx`):** แยกประเภท HTTP API กับ Database (`PostgreSQL`, `MySQL/MariaDB`, `SQLite`, `MSSQL`) พร้อมปุ่ม **Test DB Connection**, **Discover Tables & Columns** แบบคลิกเพิ่มคอลัมน์/WHERE ได้ทันที และ SQL Editor ด้วย CodeMirror 6 (`@codemirror/lang-sql`)
 - **Undo / Redo & Node Cloning:** รองรับ `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` (เก็บประวัติ 40 snapshot), `Ctrl+D` (Duplicate), `Ctrl+C` / `Ctrl+V` (Copy/Paste) และปุ่มลัดบน Canvas Panel
 - **Persistent Last Output Hydration & 📌 Pin Sample Data:** เมื่อเปิด Workflow จะดึง `nodeRuns` ล่าสุดจาก SQLite มาเติม `nodeOutputs` อัตโนมัติ และในแท็บ Output ของ Inspector สามารถ Pin/Edit JSON ข้อมูลตัวอย่างไว้ใช้พัฒนาต่อบน DEV/UAT ได้ทันที
 - **Performance & Bundle Splitting:** `VirtualTable.tsx` ทำ windowed rendering สำหรับ Excel Grid (>50 แถว) และ Execution/Audit Tables (>100 แถว) รองรับ 10,000+ แถวลื่น 60 FPS; `vite.config.ts` แยก `manualChunks` (`codemirror`, `xyflow`, `lucide`, `react-vendor`) + `React.lazy` ลดขนาด main chunk ลงเหลือ ~300 kB (~74 kB gzip)
 - **Workflow Modals:** `DryRunPreviewModal.tsx` (จำลอง request จริงก่อนยิง), `WorkflowHistoryModal.tsx` (Version Diff & Rollback), `WorkflowAutomationModal.tsx` (Cron / Webhook / Notifications)
 - **`LoopBoundaryLayer.tsx`:** วาดกรอบเส้นประรอบ Loop ทุกชั้นด้วย 4 ชุดสี (`amber` → `fuchsia` → `cyan` → `violet`) คำนวณจาก shared `analyzeLoopScopes()` และขยาย padding อัตโนมัติเมื่อซ้อนกัน
 - **`graphLayout.ts` (`Auto Layout` / `Shift+L`):** จัดวางโหนดอัตโนมัติแบบ Waterfall + Nested-Loop-Aware (แยกขา `Done` ไว้นอกกรอบ และกัก Inner `Done` ให้อยู่ในกรอบชั้นนอก)
+- **ComfyUI Canvas Ergonomics (`CanvasQuickAddMenu.tsx`, `CanvasContextMenu.tsx`, `App.tsx`, `index.css`):**
+  - **Quick-Add Search Popup:** เปิดด้วย **Double-click พื้นว่าง**, ปุ่ม **`Space`**, ปุ่ม **`+ Add (Space)`** หรือ **ลากปลายสายปล่อยบนพื้นว่าง (Drop-Wire Auto-Connect)** ค้นหาได้ทั้ง Components, Built-in Nodes และ Code Nodes พร้อมปุ่มลูกศร `↑↓` + `Enter` และเชื่อมต่อสายให้อัตโนมัติ (รองรับทั้งลากจาก Output ไปสร้างปลายทาง และลากย้อนจาก Input ไปสร้างต้นทาง)
+  - **Drag & Drop จาก Sidebar:** ลาก Built-in Node, Composite Component หรือ Code Node จากแถบซ้ายมาวางตรงตำแหน่งเมาส์บน Canvas ได้ทันทีพร้อมเส้นไฮไลต์ Drop Zone
+  - **Right-Click Context Menu:** คลิกขวาบนพื้นว่าง (`Add Node`, `Add Sticky Note`, `Paste Here`, `Auto Layout`, `Fit View`), บนโหนด (`Edit Subgraph`, `Group into Component`, `Run to Here`, `Duplicate`, `Copy`, `Mute`, `Delete`), บน Multi-Selection และบนสายไฟ (**`Insert Node Between...`** แทรกโหนดกลางสายพร้อมแตกสายเป็น 2 เส้นอัตโนมัติ / `Delete Wire`)
+  - **Semantic Port-Colored Edges (`renderedEdges`):** ย้อมสีสายไฟ + หัวลูกศรอัตโนมัติตามสี Output Port ของ Composite Component (`emerald`/`amber`/`rose`/`sky`/`cyan`/`violet`), `If` (`true`/`false`), `Loop` (`item`/`done`), `Switch` cases และประเภทโหนดต้นทาง โดยยังคง animated glow สีฟ้า/เขียว/แดงขณะรันจริง
 - **Live Edge Animation:** Edge ที่กำลังส่งข้อมูลเข้าโหนด `running` จะเป็นเส้นฟ้า animated และเปลี่ยนเป็นเขียว/แดงตามผลรันจริง
 
 ---

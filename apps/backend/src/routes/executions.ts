@@ -17,7 +17,7 @@ import type { DbContext } from '../db/index.js';
 import { executionItemLogs, executions } from '../db/schema.js';
 import {
   getExecutionDetail,
-  inspectProdRisk,
+  inspectProdRiskDeep,
   runRegistry,
   startWorkflowExecution,
 } from '../engine/executor.js';
@@ -80,7 +80,7 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       })
       .safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
-    return inspectProdRisk(parsed.data.graph, parsed.data.mode, parsed.data.targetNodeId);
+    return await inspectProdRiskDeep(ctx, parsed.data.graph, parsed.data.mode, parsed.data.targetNodeId);
   });
 
   app.post('/api/executions/run', async (req, reply) => {

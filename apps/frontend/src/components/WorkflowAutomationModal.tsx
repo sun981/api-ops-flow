@@ -39,6 +39,7 @@ export function WorkflowAutomationModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [rotating, setRotating] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -86,13 +87,14 @@ export function WorkflowAutomationModal({
   };
 
   const handleRotateToken = async () => {
-    if (!confirm('Rotate webhook token? Existing callers using the old token will fail with 401.')) {
-      return;
-    }
+    setConfirmRotate(false);
     setRotating(true);
+    setError(null);
     try {
       const res = await api.rotateWorkflowWebhookToken(workflowId);
       setSettings((prev) => ({ ...prev, webhookToken: res.webhookToken }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRotating(false);
     }
@@ -245,18 +247,37 @@ export function WorkflowAutomationModal({
                       )}
                       Copy
                     </button>
-                    {!isLocked && (
-                      <button
-                        type="button"
-                        disabled={rotating}
-                        onClick={() => void handleRotateToken()}
-                        title="Rotate Webhook Token"
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-200 hover:bg-amber-500/25"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${rotating ? 'animate-spin' : ''}`} />
-                        Rotate
-                      </button>
-                    )}
+                    {!isLocked &&
+                      (confirmRotate ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={rotating}
+                            onClick={() => void handleRotateToken()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-500 disabled:opacity-50"
+                          >
+                            Confirm Rotate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRotate(false)}
+                            className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={rotating}
+                          onClick={() => setConfirmRotate(true)}
+                          title="Rotate Webhook Token"
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-200 hover:bg-amber-500/25"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${rotating ? 'animate-spin' : ''}`} />
+                          Rotate
+                        </button>
+                      ))}
                   </div>
                 </div>
 

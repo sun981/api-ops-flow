@@ -11,10 +11,29 @@ export const HeaderEntrySchema = z.object({
 });
 export type HeaderEntry = z.infer<typeof HeaderEntrySchema>;
 
+export const ConnectionKindSchema = z.enum(['http', 'database']);
+export type ConnectionKind = z.infer<typeof ConnectionKindSchema>;
+
+export const DbDialectSchema = z.enum(['postgres', 'mysql', 'sqlite', 'mssql']);
+export type DbDialect = z.infer<typeof DbDialectSchema>;
+
+export const DbConnectionEnvConfigSchema = z.object({
+  dialect: DbDialectSchema.default('postgres'),
+  host: z.string().default('localhost'),
+  port: z.number().int().min(0).max(65535).optional(),
+  database: z.string().default(''),
+  username: z.string().default(''),
+  password: z.string().default(''),
+  ssl: z.boolean().default(false),
+  connectionString: z.string().default(''),
+});
+export type DbConnectionEnvConfig = z.infer<typeof DbConnectionEnvConfigSchema>;
+
 export const ConnectionEnvConfigSchema = z.object({
   env: EnvTypeSchema,
   baseUrl: z.string().default(''),
   headers: z.array(HeaderEntrySchema).default([]),
+  dbConfig: DbConnectionEnvConfigSchema.optional(),
 });
 export type ConnectionEnvConfig = z.infer<typeof ConnectionEnvConfigSchema>;
 
@@ -22,6 +41,7 @@ export const ConnectionSchema = z.object({
   id: z.string(),
   name: z.string().min(1),
   description: z.string().default(''),
+  kind: ConnectionKindSchema.default('http'),
   envs: z.object({
     DEV: ConnectionEnvConfigSchema,
     UAT: ConnectionEnvConfigSchema,
@@ -45,8 +65,11 @@ export const NodeTypeSchema = z.enum([
   'wait',
   'merge',
   'http_request',
+  'db_operation',
   'export_excel',
   'sticky_note',
+  'component_input',
+  'component_output',
 ]);
 export type NodeType = z.infer<typeof NodeTypeSchema>;
 
@@ -198,9 +221,20 @@ export const CodeNodeConfigSchema = z.object({
 });
 export type CodeNodeConfig = z.infer<typeof CodeNodeConfigSchema>;
 
-// 3c. Custom Reusable Node (Human or AI Agent via MCP)
+// 3c. Custom Reusable Node & ComfyUI-Style Composite Component (Human or AI Agent via MCP)
 export const ReviewStatusSchema = z.enum(['pending_review', 'approved', 'rejected']);
 export type ReviewStatus = z.infer<typeof ReviewStatusSchema>;
+
+export const CustomNodeKindSchema = z.enum(['code', 'composite']);
+export type CustomNodeKind = z.infer<typeof CustomNodeKindSchema>;
+
+export const ComponentPortSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().default(''),
+  description: z.string().default(''),
+  color: z.string().default('indigo'),
+});
+export type ComponentPort = z.infer<typeof ComponentPortSchema>;
 
 export const CustomNodeParamSchema = z.object({
   name: z.string().min(1),
@@ -213,33 +247,30 @@ export const CustomNodeParamSchema = z.object({
 });
 export type CustomNodeParam = z.infer<typeof CustomNodeParamSchema>;
 
-export const CustomNodeDefinitionSchema = z.object({
-  id: z.string(),
-  name: z.string().min(1),
-  description: z.string().default(''),
-  category: z.enum(['Input', 'Transform', 'Control', 'Action', 'Output']).default('Transform'),
-  color: z.string().default('fuchsia'),
-  language: CodeLanguageSchema.default('javascript'),
-  mode: CodeExecutionModeSchema.default('all_items'),
-  timeoutMs: z.number().int().min(500).max(60000).default(10000),
-  paramsSchema: z.array(CustomNodeParamSchema).default([]),
-  code: z.string(),
-  sampleInput: z.array(z.unknown()).default([]),
-  lastTestOutput: z.unknown().optional(),
-  reviewStatus: ReviewStatusSchema.default('pending_review'),
-  createdBy: z.string().default('human'),
-  reviewNote: z.string().default(''),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-export type CustomNodeDefinition = z.infer<typeof CustomNodeDefinitionSchema>;
-
 export const CustomNodeInstanceConfigSchema = z.object({
   customNodeId: z.string().default(''),
   customNodeName: z.string().default(''),
+  kind: CustomNodeKindSchema.optional(),
   params: z.record(z.unknown()).default({}),
 });
 export type CustomNodeInstanceConfig = z.infer<typeof CustomNodeInstanceConfigSchema>;
+
+// 3d. Component Boundary Nodes (used inside Composite Component subgraphs)
+export const ComponentInputConfigSchema = z.object({
+  ports: z
+    .array(ComponentPortSchema)
+    .default([{ id: 'in', label: 'In', description: '', color: 'indigo' }]),
+  sampleInput: z.record(z.unknown()).default({}),
+});
+export type ComponentInputConfig = z.infer<typeof ComponentInputConfigSchema>;
+
+export const ComponentOutputConfigSchema = z.object({
+  portId: z.string().default('out'),
+  portLabel: z.string().default('Out'),
+  color: z.string().default('emerald'),
+  outputExpression: z.string().default('{{input}}'),
+});
+export type ComponentOutputConfig = z.infer<typeof ComponentOutputConfigSchema>;
 
 // 4. Loop Node
 export const LoopConfigSchema = z.object({
@@ -398,6 +429,88 @@ export const HttpRequestConfigSchema = z.object({
 });
 export type HttpRequestConfig = z.infer<typeof HttpRequestConfigSchema>;
 
+// 7b. Database Operation Node (PostgreSQL / MySQL / SQLite / MS SQL Server)
+export const DbOperationTypeSchema = z.enum(['select', 'insert', 'update', 'delete', 'raw_sql']);
+export type DbOperationType = z.infer<typeof DbOperationTypeSchema>;
+
+export const DbValueTypeSchema = z.enum(['auto', 'string', 'number', 'boolean', 'null', 'json']);
+export type DbValueType = z.infer<typeof DbValueTypeSchema>;
+
+export const DbColumnValueSchema = z.object({
+  column: z.string().default(''),
+  value: z.string().default(''),
+  valueType: DbValueTypeSchema.default('auto'),
+});
+export type DbColumnValue = z.infer<typeof DbColumnValueSchema>;
+
+export const DbWhereOperatorSchema = z.enum([
+  '=',
+  '!=',
+  '>',
+  '>=',
+  '<',
+  '<=',
+  'LIKE',
+  'IN',
+  'IS NULL',
+  'IS NOT NULL',
+]);
+export type DbWhereOperator = z.infer<typeof DbWhereOperatorSchema>;
+
+export const DbWhereClauseSchema = z.object({
+  column: z.string().default(''),
+  operator: DbWhereOperatorSchema.default('='),
+  value: z.string().default(''),
+  valueType: DbValueTypeSchema.default('auto'),
+});
+export type DbWhereClause = z.infer<typeof DbWhereClauseSchema>;
+
+export const DbRawParamSchema = z.object({
+  name: z.string().default(''),
+  value: z.string().default(''),
+  valueType: DbValueTypeSchema.default('auto'),
+});
+export type DbRawParam = z.infer<typeof DbRawParamSchema>;
+
+export const DbOperationConfigSchema = z.object({
+  connectionId: z.string().optional(),
+  operation: DbOperationTypeSchema.default('select'),
+  table: z.string().default(''),
+  selectColumns: z.string().default('*'),
+  columns: z.array(DbColumnValueSchema).default([]),
+  where: z.array(DbWhereClauseSchema).default([]),
+  orderBy: z.string().default(''),
+  limit: z.number().int().min(0).max(10000).default(100),
+  returning: z.boolean().default(true),
+  allowBulkWithoutWhere: z.boolean().default(false),
+  rawSql: z.string().default('SELECT * FROM demo_customers LIMIT 20'),
+  rawParams: z.array(DbRawParamSchema).default([]),
+  timeoutMs: z.number().int().min(500).max(120000).default(15000),
+});
+export type DbOperationConfig = z.infer<typeof DbOperationConfigSchema>;
+
+export function isMutatingDbSql(sql: string): boolean {
+  const cleaned = sql
+    .replace(/--[^\r\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .trim();
+  if (!cleaned) return false;
+  // Multi-statement SQL or any DDL/DML keyword is conservatively treated as mutating
+  const strippedTrailingSemi = cleaned.replace(/;\s*$/, '');
+  if (strippedTrailingSemi.includes(';')) return true;
+  if (/\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|EXEC|EXECUTE|GRANT|REVOKE|CALL)\b/i.test(strippedTrailingSemi)) {
+    return true;
+  }
+  return !/^(SELECT|WITH|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i.test(strippedTrailingSemi);
+}
+
+export function isMutatingDbOperation(cfg: Partial<DbOperationConfig>): boolean {
+  const op = cfg.operation ?? 'select';
+  if (op === 'insert' || op === 'update' || op === 'delete') return true;
+  if (op === 'raw_sql') return isMutatingDbSql(String(cfg.rawSql ?? ''));
+  return false;
+}
+
 // 8. Export Excel / CSV Node
 export const ExportExtractFieldSchema = z.object({
   columnName: z.string(),
@@ -427,8 +540,11 @@ export type NodeConfigMap = {
   wait: WaitConfig;
   merge: MergeConfig;
   http_request: HttpRequestConfig;
+  db_operation: DbOperationConfig;
   export_excel: ExportExcelConfig;
   sticky_note: StickyNoteConfig;
+  component_input: ComponentInputConfig;
+  component_output: ComponentOutputConfig;
 };
 
 // Graph structures (compatible with React Flow)
@@ -464,6 +580,35 @@ export const WorkflowGraphSchema = z.object({
   edges: z.array(WorkflowEdgeSchema),
 });
 export type WorkflowGraph = z.infer<typeof WorkflowGraphSchema>;
+
+export const CustomNodeDefinitionSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  kind: CustomNodeKindSchema.default('code'),
+  category: z.enum(['Input', 'Transform', 'Control', 'Action', 'Output']).default('Transform'),
+  color: z.string().default('fuchsia'),
+  language: CodeLanguageSchema.default('javascript'),
+  mode: CodeExecutionModeSchema.default('all_items'),
+  timeoutMs: z.number().int().min(500).max(60000).default(10000),
+  paramsSchema: z.array(CustomNodeParamSchema).default([]),
+  code: z.string().default(''),
+  inputPorts: z
+    .array(ComponentPortSchema)
+    .default([{ id: 'in', label: 'In', description: '', color: 'indigo' }]),
+  outputPorts: z
+    .array(ComponentPortSchema)
+    .default([{ id: 'out', label: 'Out', description: '', color: 'indigo' }]),
+  subGraph: WorkflowGraphSchema.optional(),
+  sampleInput: z.array(z.unknown()).default([]),
+  lastTestOutput: z.unknown().optional(),
+  reviewStatus: ReviewStatusSchema.default('pending_review'),
+  createdBy: z.string().default('human'),
+  reviewNote: z.string().default(''),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CustomNodeDefinition = z.infer<typeof CustomNodeDefinitionSchema>;
 
 export const NotifyOnSchema = z.enum(['never', 'errors_only', 'always']);
 export type NotifyOn = z.infer<typeof NotifyOnSchema>;
@@ -534,6 +679,8 @@ export const ConnectionRefSchema = z.object({
   id: z.string(),
   name: z.string(),
   description: z.string().default(''),
+  kind: ConnectionKindSchema.default('http'),
+  dialect: DbDialectSchema.optional(),
   headerKeys: z.array(z.string()).default([]),
 });
 export type ConnectionRef = z.infer<typeof ConnectionRefSchema>;
@@ -623,6 +770,12 @@ export interface ExecutionStepLog {
   responseBody: unknown;
   errorMessage: string | null;
   durationMs: number;
+  dbDialect?: DbDialect | null;
+  dbOperation?: DbOperationType | null;
+  dbTable?: string | null;
+  sql?: string | null;
+  affectedRows?: number | null;
+  componentPath?: string | null;
 }
 
 export interface ExecutionItemLog {
@@ -740,9 +893,15 @@ export function createDefaultNodeConfig(type: NodeType): Record<string, unknown>
       return MergeConfigSchema.parse({});
     case 'http_request':
       return HttpRequestConfigSchema.parse({});
+    case 'db_operation':
+      return DbOperationConfigSchema.parse({});
     case 'export_excel':
       return ExportExcelConfigSchema.parse({});
     case 'sticky_note':
       return StickyNoteConfigSchema.parse({});
+    case 'component_input':
+      return ComponentInputConfigSchema.parse({});
+    case 'component_output':
+      return ComponentOutputConfigSchema.parse({});
   }
 }

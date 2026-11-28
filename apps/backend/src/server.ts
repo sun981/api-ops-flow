@@ -31,6 +31,23 @@ export async function buildApp(options?: {
 }) {
   const app = Fastify({ logger: false, bodyLimit: 35 * 1024 * 1024 });
 
+  // Gracefully accept empty JSON bodies (e.g., DELETE or bodyless POST with Content-Type: application/json)
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    const raw = typeof body === 'string' ? body.trim() : '';
+    if (!raw) {
+      done(null, undefined);
+      return;
+    }
+    try {
+      done(null, JSON.parse(raw));
+    } catch (err) {
+      const parseErr = err instanceof Error ? err : new Error('Invalid JSON payload');
+      (parseErr as Error & { statusCode?: number }).statusCode = 400;
+      done(parseErr, undefined);
+    }
+  });
+
   await app.register(cors, { origin: true, credentials: true });
   await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
 

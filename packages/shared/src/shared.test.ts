@@ -5,6 +5,7 @@ import {
   applyFieldMappings,
   autoMatchColumns,
   deduplicateColumnNames,
+  deriveFlowOutput,
   describeExpressionReferences,
   detectCandidateDataPaths,
   evaluateIfCondition,
@@ -12,6 +13,8 @@ import {
   extractFieldsFromSample,
   getByPath,
   getNextNodeNumber,
+  isMutatingDbOperation,
+  isMutatingDbSql,
   parseDelimitedText,
   resolveExpressionValue,
   resolveJsonTemplate,
@@ -658,5 +661,99 @@ describe('@api-ops/shared', () => {
       { a: '1', b: '2', Column_3: 'extra_val' },
       { a: '3', b: '4', Column_3: '' },
     ]);
+  });
+
+  it('classifies mutating DB operations, validates DB safety rules, and resolves component params/ports', () => {
+    expect(isMutatingDbSql('SELECT * FROM users WHERE id = :id')).toBe(false);
+    expect(isMutatingDbSql('WITH cte AS (SELECT 1) SELECT * FROM cte')).toBe(false);
+    expect(isMutatingDbSql('INSERT INTO users (email) VALUES (:email)')).toBe(true);
+    expect(isMutatingDbSql('DELETE FROM users WHERE id = 1')).toBe(true);
+    expect(isMutatingDbSql('SELECT 1; DROP TABLE users')).toBe(true);
+    expect(isMutatingDbSql('-- sneaky comment\nUPDATE users SET role = :r')).toBe(true);
+
+    expect(isMutatingDbOperation({ operation: 'select' })).toBe(false);
+    expect(isMutatingDbOperation({ operation: 'insert' })).toBe(true);
+    expect(isMutatingDbOperation({ operation: 'delete' })).toBe(true);
+
+    // Pre-flight graph validator catches unsafe bulk DELETE and accepts Component params/ports
+    const compNodes = [
+      {
+        id: 'cin_1',
+        type: 'component_input' as const,
+        label: 'Component Input',
+        config: {
+          ports: [{ id: 'in', label: 'Customer', description: '', color: 'indigo' }],
+          sampleInput: { email: 'alice@corp.th' },
+        },
+      },
+      {
+        id: 'db_del_unsafe',
+        type: 'db_operation' as const,
+        label: 'Unsafe Delete',
+        config: {
+          connectionId: 'conn_db',
+          operation: 'delete',
+          table: '{{params.tableName}}',
+          where: [],
+          allowBulkWithoutWhere: false,
+        },
+      },
+      {
+        id: 'db_del_safe',
+        type: 'db_operation' as const,
+        label: 'Safe Delete',
+        config: {
+          connectionId: 'conn_db',
+          operation: 'delete',
+          table: '{{params.tableName}}',
+          where: [{ column: 'email', operator: '=', value: '{{ports.in.email}}', valueType: 'string' }],
+          allowBulkWithoutWhere: false,
+        },
+      },
+    ];
+    const compEdges = [
+      { id: 'e1', source: 'cin_1', sourceHandle: 'in', target: 'db_del_unsafe' },
+      { id: 'e2', source: 'cin_1', sourceHandle: 'in', target: 'db_del_safe' },
+    ];
+    const paramsSchema = [
+      {
+        name: 'tableName',
+        label: 'Table',
+        type: 'string' as const,
+        required: true,
+        defaultValue: 'demo_customers',
+        description: '',
+        options: [],
+      },
+    ];
+
+    const issues = validateWorkflowGraph(compNodes, compEdges, {
+      connectionIds: new Set(['conn_db']),
+      componentParamsSchema: paramsSchema,
+    });
+    expect(issues.some((i) => i.nodeId === 'db_del_unsafe' && i.code === 'unsafe_bulk_db')).toBe(true);
+    expect(issues.some((i) => i.nodeId === 'db_del_safe')).toBe(false);
+
+    const analysis = analyzeUpstreamContext(compNodes, compEdges, 'db_del_safe', {}, {
+      componentParamsSchema: paramsSchema,
+    });
+    const refs = describeExpressionReferences('{{params.tableName}} / {{ports.in.email}}', analysis);
+    expect(refs).toHaveLength(2);
+    expect(refs[0].isUnknownNode).toBe(false);
+    expect(refs[0].resolvedValue).toBe('demo_customers');
+    expect(refs[1].isUnknownNode).toBe(false);
+    expect(refs[1].resolvedValue).toBe('alice@corp.th');
+
+    // Port-aware flow output on composite custom_node
+    const portFlow = deriveFlowOutput(
+      'custom_node',
+      {
+        activePorts: ['duplicate'],
+        portOutputs: { duplicate: { existingId: 7 }, success: { insertedId: 99 } },
+        item: { existingId: 7 },
+      },
+      { viaHandle: 'duplicate', insideLoop: true }
+    );
+    expect(portFlow).toEqual({ existingId: 7 });
   });
 });

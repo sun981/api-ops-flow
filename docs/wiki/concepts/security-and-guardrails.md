@@ -1,10 +1,11 @@
 ---
 title: Security & Production Guardrails
 type: concept
-updated: 2026-11-25
+updated: 2026-11-28
 source_files:
   - apps/backend/src/security/crypto.ts
   - apps/backend/src/services/codeRunner.ts
+  - apps/backend/src/services/dbDriverService.ts
   - apps/backend/src/engine/executor.ts
   - apps/backend/src/routes/mcp.ts
   - apps/backend/src/routes/workflows.ts
@@ -21,8 +22,11 @@ source_files:
 ไฟล์หลัก: `apps/backend/src/security/crypto.ts`
 
 - **Encryption at Rest (`AES-256-GCM`):**
-  - Header ของทุก Connection (`connection_envs.headers_encrypted`), MCP Bearer Token (`app_settings['mcp_token_encrypted']`), และ Incoming Webhook Token (`workflows.webhook_token_encrypted`) ถูกเข้ารหัสด้วย `encryptText()` ในรูปแบบ `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`
+  - Header ของทุก HTTP Connection (`connection_envs.headers_encrypted`), Database credentials (`connection_envs.db_config_encrypted` รวม `password` และ `connectionString`), MCP Bearer Token (`app_settings['mcp_token_encrypted']`), และ Incoming Webhook Token (`workflows.webhook_token_encrypted`) ถูกเข้ารหัสด้วย `encryptText()` ในรูปแบบ `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`
   - Key derivation: ใช้ `SHA-256(process.env.APP_SECRET_KEY)` หากกำหนดใน env; มิฉะนั้นสร้างไฟล์สุ่ม 32-byte ที่ `<DATA_DIR>/.secret.key` (mode `0600`)
+- **Database SQL Injection & Accidental Wipe Guards (`dbDriverService.ts`):**
+  - ทุก Table/Column identifier ใน CRUD mode (`select`/`insert`/`update`/`delete`) ผ่าน strict allowlist regex (`^[a-zA-Z_][a-zA-Z0-9_$]*$`) และ dialect quoting (`"col"`, `` `col` ``, `[col]`); ทุกค่าข้อมูลและ `:paramName` ใน `raw_sql` ถูกส่งแบบ parameterized bind parameters เท่านั้น
+  - `UPDATE` และ `DELETE` บังคับต้องมีเงื่อนไข `WHERE` อย่างน้อย 1 ข้อเสมอ เว้นแต่ผู้ใช้เปิด `allowBulkWithoutWhere: true` โดยเจตนา
 - **Audit Masking (`maskHeadersForAudit`):**
   - Header ที่ถูกทำเครื่องหมาย `isSecret: true` **หรือ** ชื่อคีย์ตรงกับ regex `/(key|token|auth|secret|password|cookie|signature)/i` จะถูก mask เป็น `abc****wxyz` (หรือ `******` ถ้าสั้น ≤ 6 ตัวอักษร) ก่อนเขียนลง `execution_item_logs` (รวมถึงทุก step ใน `steps_json`) หรือส่งกลับจาก `/api/schema/fetch-sample`
 - **Opt-In Multi-User Auth & RBAC (`apps/backend/src/services/authService.ts`):**
@@ -51,10 +55,10 @@ source_files:
 
 บังคับใช้ใน Backend `startWorkflowExecution()` (`apps/backend/src/engine/executor.ts`) — ไม่ใช่แค่ฝั่ง UI:
 
-1. **Human-in-the-Loop Approval Gate:**
-   - เมื่อ `env === 'PROD'`, หาก `workflow.reviewStatus !== 'approved'` หรือมี `custom_node` ใดในกราฟที่ `reviewStatus !== 'approved'` → **Reject ทันที (`HTTP 400`)**
-2. **Explicit Confirmation Gate (`HTTP 409`):**
-   - `inspectProdRisk()` ตรวจหาโหนด `http_request` ที่จะถูกรันและใช้ method `POST`/`PUT`/`PATCH`/`DELETE`
+1. **Human-in-the-Loop Approval Gate (Recursive):**
+   - เมื่อ `env === 'PROD'`, หาก `workflow.reviewStatus !== 'approved'` หรือมี `custom_node` ใดในกราฟ (รวมถึง Composite Components ที่ซ้อนอยู่ข้างใน) ที่มี `reviewStatus !== 'approved'` → **Reject ทันที (`HTTP 400`)**
+2. **Explicit Confirmation Gate (`HTTP 409`, Deep Scan):**
+   - `inspectProdRiskDeep()` ตรวจหาทั้งโหนด `http_request` ที่ใช้ method `POST`/`PUT`/`PATCH`/`DELETE`, โหนด `db_operation` ที่เป็น mutating (`insert`/`update`/`delete`/mutating `raw_sql`), และสแกนลึกเข้าไปใน `subGraph` ของทุก Composite Component
    - หากพบและไม่ได้ส่ง `confirmProd: true` → คืน **`HTTP 409`** พร้อม `requiresProdConfirmation: true` และรายการ `mutatingActions` ให้ UI แสดง `ProdConfirmModal`
 3. **Run-Only Lock Mode (`workflows.isLocked`):**
    - เมื่อล็อก Canvas ผู้ปฏิบัติงานอัปโหลดไฟล์ Excel / กรอก Manual Form และสั่งรันได้ แต่ไม่สามารถแก้โครงสร้างกราฟ URL หรือโค้ดได้

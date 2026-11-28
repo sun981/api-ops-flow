@@ -26,6 +26,7 @@ export function WorkflowHistoryModal({
   const [toId, setToId] = useState<string>('');
   const [diff, setDiff] = useState<WorkflowVersionDiff | null>(null);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -63,13 +64,7 @@ export function WorkflowHistoryModal({
   if (!open || !workflowId) return null;
 
   const handleRollback = async (ver: WorkflowVersion) => {
-    if (
-      !confirm(
-        `Rollback "${workflowName}" to Version v${ver.versionNumber}? A new version snapshot will be saved automatically.`
-      )
-    ) {
-      return;
-    }
+    setConfirmRollbackId(null);
     setRollingBackId(ver.id);
     setError(null);
     try {
@@ -145,17 +140,37 @@ export function WorkflowHistoryModal({
                           </span>
                         )}
                       </div>
-                      {!isLocked && idx > 0 && (
-                        <button
-                          type="button"
-                          disabled={rollingBackId === ver.id}
-                          onClick={() => void handleRollback(ver)}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          {rollingBackId === ver.id ? 'Restoring...' : 'Rollback'}
-                        </button>
-                      )}
+                      {!isLocked &&
+                        idx > 0 &&
+                        (confirmRollbackId === ver.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={rollingBackId === ver.id}
+                              onClick={() => void handleRollback(ver)}
+                              className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-amber-500 disabled:opacity-50"
+                            >
+                              Restore v{ver.versionNumber}?
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRollbackId(null)}
+                              className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={rollingBackId === ver.id}
+                            onClick={() => setConfirmRollbackId(ver.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            {rollingBackId === ver.id ? 'Restoring...' : 'Rollback'}
+                          </button>
+                        ))}
                     </div>
                     <div className="mt-1 text-[11px] font-medium text-slate-200">
                       {ver.changeSummary || 'Saved workflow update'}

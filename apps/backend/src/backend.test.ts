@@ -6,7 +6,13 @@ import multipart from '@fastify/multipart';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { buildApp } from './server.js';
-import { DEMO_CONNECTION_ID, DEMO_WORKFLOW_ID } from './db/seed.js';
+import {
+  DEMO_COMP_ADD_CUSTOMER_ID,
+  DEMO_COMP_DELETE_CUSTOMER_ID,
+  DEMO_CONNECTION_ID,
+  DEMO_DB_CONNECTION_ID,
+  DEMO_WORKFLOW_ID,
+} from './db/seed.js';
 import { matchesCronExpression } from './services/schedulerService.js';
 import { parseSpreadsheetBuffer } from './services/excelService.js';
 import { runRegistry } from './engine/executor.js';
@@ -1766,5 +1772,412 @@ describe('@api-ops/backend E2E integration', () => {
       url: `/api/files/${uploadedMeta.id}`,
     });
     expect(delRes.statusCode).toBe(200);
+  });
+
+  it('supports Database Connections, SQLite CRUD/Raw SQL, ComfyUI Composite Components, deep PROD guards, export/import, and MCP DB tools', async () => {
+    // 1. Seeded Demo SQLite DB Connection works for test-db & db-schema introspection
+    const testDbRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/connections/${DEMO_DB_CONNECTION_ID}/test-db`,
+      payload: { env: 'DEV' },
+    });
+    expect(testDbRes.statusCode).toBe(200);
+    expect(testDbRes.json()).toMatchObject({ ok: true, dialect: 'sqlite' });
+
+    const schemaRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/connections/${DEMO_DB_CONNECTION_ID}/db-schema`,
+      payload: { env: 'DEV', table: 'demo_customers' },
+    });
+    expect(schemaRes.statusCode).toBe(200);
+    const schemaBody = schemaRes.json() as {
+      dialect: string;
+      tables: Array<{ name: string; columns: Array<{ name: string }> }>;
+    };
+    expect(schemaBody.tables).toHaveLength(1);
+    expect(schemaBody.tables[0].name).toBe('demo_customers');
+    expect(schemaBody.tables[0].columns.some((c) => c.name === 'email')).toBe(true);
+
+    // 2. Create a custom Database Connection with secret password & confirm zero secret leakage via MCP/export
+    const saveDbConn = await backend.app.inject({
+      method: 'POST',
+      url: '/api/connections',
+      payload: {
+        name: 'Secret Test DB',
+        description: 'Testing AES-256-GCM DB secret encryption',
+        kind: 'database',
+        envs: {
+          DEV: {
+            baseUrl: '',
+            headers: [],
+            dbConfig: {
+              dialect: 'sqlite',
+              database: 'custom-test.db',
+              username: 'admin_user',
+              password: 'super-secret-db-password-999',
+              connectionString: 'postgres://admin:super-secret-cs@db.local/prod',
+            },
+          },
+          UAT: { baseUrl: '', headers: [] },
+          PROD: { baseUrl: '', headers: [] },
+        },
+      },
+    });
+    expect(saveDbConn.statusCode).toBe(201);
+    const createdDbConnId = saveDbConn.json().item.id as string;
+
+    // 3. Test MCP list_connections & inspect_db_schema (DEV allowed, PROD blocked!)
+    const mcpSettingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = mcpSettingsRes.json().token as string;
+    const callMcp = (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { Authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: 1, method, params },
+      });
+
+    const mcpConns = await callMcp('tools/call', { name: 'list_connections', arguments: {} });
+    const mcpConnsText = mcpConns.json().result.content[0].text as string;
+    expect(mcpConnsText).not.toContain('super-secret-db-password-999');
+    expect(mcpConnsText).not.toContain('super-secret-cs');
+    expect(mcpConnsText).toContain(DEMO_DB_CONNECTION_ID);
+
+    const mcpDbSchemaDev = await callMcp('tools/call', {
+      name: 'inspect_db_schema',
+      arguments: { connectionId: DEMO_DB_CONNECTION_ID, env: 'DEV' },
+    });
+    expect(mcpDbSchemaDev.json().result.isError).toBe(false);
+    expect(mcpDbSchemaDev.json().result.content[0].text).toContain('demo_customers');
+
+    const mcpDbSchemaProd = await callMcp('tools/call', {
+      name: 'inspect_db_schema',
+      arguments: { connectionId: DEMO_DB_CONNECTION_ID, env: 'PROD' },
+    });
+    expect(mcpDbSchemaProd.json().result.isError).toBe(true);
+
+    // 4. Build a Workflow wiring Excel Input -> Loop -> ComfyUI Composite Component ("DB: Add Customer (Safe)")
+    //    with multi-port branching: `success` -> Set Fields (INSERTED), `duplicate` -> Set Fields (DUPLICATE)
+    const compWfRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'ComfyUI DB Component Pipeline Test',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'excel_in',
+              type: 'excel_input',
+              position: { x: 40, y: 120 },
+              data: {
+                label: 'Customer Batch',
+                config: {
+                  columns: ['email', 'full_name', 'department'],
+                  rows: [
+                    {
+                      email: 'brand.new@company.co.th',
+                      full_name: 'ประวิทย์ ใหม่เอี่ยม',
+                      department: 'DEPT_ENG',
+                    },
+                    {
+                      email: 'somchai.demo@company.co.th', // already seeded -> Duplicate port!
+                      full_name: 'สมชาย ซ้ำ',
+                      department: 'DEPT_IT',
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'loop_cust',
+              type: 'loop',
+              position: { x: 320, y: 120 },
+              data: {
+                label: 'Loop Customers',
+                config: { concurrency: 1, delayMs: 0, stopOnConsecutiveErrors: 5, continueOnError: true },
+              },
+            },
+            {
+              id: 'comp_add',
+              type: 'custom_node',
+              position: { x: 640, y: 80 },
+              data: {
+                label: 'Add Customer (Safe)',
+                config: {
+                  customNodeId: DEMO_COMP_ADD_CUSTOMER_ID,
+                  customNodeName: 'DB: Add Customer (Safe)',
+                  kind: 'composite',
+                  params: { tableName: 'demo_customers', defaultRole: 'MANAGER' },
+                },
+              },
+            },
+            {
+              id: 'set_ok',
+              type: 'set_fields',
+              position: { x: 960, y: 20 },
+              data: {
+                label: 'Mark Inserted',
+                config: {
+                  keepExisting: false,
+                  fields: [
+                    { key: 'outcome', value: 'INSERTED', valueType: 'string' },
+                    { key: 'insertedEmail', value: '{{input.item.email}}', valueType: 'string' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'set_dup',
+              type: 'set_fields',
+              position: { x: 960, y: 180 },
+              data: {
+                label: 'Mark Duplicate',
+                config: {
+                  keepExisting: false,
+                  fields: [
+                    { key: 'outcome', value: 'DUPLICATE', valueType: 'string' },
+                    { key: 'existingEmail', value: '{{input.email}}', valueType: 'string' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'db_verify',
+              type: 'db_operation',
+              position: { x: 640, y: 340 },
+              data: {
+                label: 'Verify Inserted Row (RAW SQL)',
+                config: {
+                  connectionId: DEMO_DB_CONNECTION_ID,
+                  operation: 'raw_sql',
+                  rawSql: 'SELECT email, full_name, role FROM demo_customers WHERE email = :targetEmail',
+                  rawParams: [
+                    { name: 'targetEmail', value: 'brand.new@company.co.th', valueType: 'string' },
+                  ],
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e1', source: 'excel_in', target: 'loop_cust' },
+            { id: 'e2', source: 'loop_cust', sourceHandle: 'item', target: 'comp_add' },
+            { id: 'e3', source: 'comp_add', sourceHandle: 'success', target: 'set_ok' },
+            { id: 'e4', source: 'comp_add', sourceHandle: 'duplicate', target: 'set_dup' },
+            { id: 'e5', source: 'loop_cust', sourceHandle: 'done', target: 'db_verify' },
+          ],
+        },
+      },
+    });
+    expect(compWfRes.statusCode).toBe(201);
+    const compWfId = compWfRes.json().item.id as string;
+
+    // 5. Deep PROD Safety Guard MUST catch the hidden DB INSERT inside the Composite Component!
+    const prodGuardRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: compWfId, env: 'PROD', mode: 'full', confirmProd: false },
+    });
+    expect(prodGuardRes.statusCode).toBe(409);
+    const prodGuardBody = prodGuardRes.json() as {
+      requiresProdConfirmation: boolean;
+      prodRisk: { mutatingActions: Array<{ method: string; label: string }> };
+    };
+    expect(prodGuardBody.requiresProdConfirmation).toBe(true);
+    expect(
+      prodGuardBody.prodRisk.mutatingActions.some(
+        (a) => a.method === 'DB INSERT' && a.label.includes('Add Customer (Safe)')
+      )
+    ).toBe(true);
+
+    // 6. Dry-Run executes with ZERO DB writes and logs planned parameterized SQL steps
+    const dryRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: compWfId, env: 'DEV', mode: 'dry_run' },
+    });
+    expect(dryRes.statusCode).toBe(202);
+    const dryDetail = (await waitForExecutionDone(dryRes.json().execution.id)) as {
+      status: string;
+      itemLogs: Array<{ steps?: Array<{ sql?: string }> }>;
+    };
+    expect(dryDetail.status).toBe('completed');
+    expect(dryDetail.itemLogs.some((it) => (it.steps ?? []).some((s) => s.sql?.includes('SELECT')))).toBe(
+      true
+    );
+
+    // 7. Live DEV Execution runs both rows, inserts Row 1 via `success` port, routes Row 2 to `duplicate` port!
+    const liveRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: compWfId, env: 'DEV', mode: 'full' },
+    });
+    expect(liveRes.statusCode).toBe(202);
+    const liveDetail = (await waitForExecutionDone(liveRes.json().execution.id)) as {
+      status: string;
+      successCount: number;
+      failedCount: number;
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+      itemLogs: Array<{ itemIndex: number; steps?: Array<{ dbOperation?: string; dbTable?: string }> }>;
+    };
+    expect(liveDetail.status).toBe('completed');
+    expect(liveDetail.failedCount).toBe(0);
+
+    const setOkRun = liveDetail.nodeRuns.find((nr) => nr.nodeId === 'set_ok');
+    const setDupRun = liveDetail.nodeRuns.find((nr) => nr.nodeId === 'set_dup');
+    const dbVerifyRun = liveDetail.nodeRuns.find((nr) => nr.nodeId === 'db_verify');
+    expect(setOkRun?.output).toMatchObject({ outcome: 'INSERTED', insertedEmail: 'brand.new@company.co.th' });
+    expect(setDupRun?.output).toMatchObject({ outcome: 'DUPLICATE', existingEmail: 'somchai.demo@company.co.th' });
+    expect(dbVerifyRun?.output).toMatchObject({
+      ok: true,
+      rowCount: 1,
+      item: { email: 'brand.new@company.co.th', full_name: 'ประวิทย์ ใหม่เอี่ยม', role: 'MANAGER' },
+    });
+
+    // 8. Standalone test of "DB: Delete Customer by Email" Component deletes our inserted customer cleanly!
+    const delTestRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/custom-nodes/${DEMO_COMP_DELETE_CUSTOMER_ID}/test`,
+      payload: {
+        env: 'DEV',
+        dryRun: false,
+        sampleInput: [{ email: 'brand.new@company.co.th' }],
+      },
+    });
+    expect(delTestRes.statusCode).toBe(200);
+    expect(delTestRes.json().activePorts).toEqual(['deleted']);
+
+    // Second delete hits `not_found` port!
+    const delAgainRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/custom-nodes/${DEMO_COMP_DELETE_CUSTOMER_ID}/test`,
+      payload: {
+        env: 'DEV',
+        dryRun: false,
+        sampleInput: [{ email: 'brand.new@company.co.th' }],
+      },
+    });
+    expect(delAgainRes.statusCode).toBe(200);
+    expect(delAgainRes.json().activePorts).toEqual(['not_found']);
+
+    // 9. Portable JSON Export bundles the Composite Component & DB ConnectionRef cleanly without secrets
+    const exportRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${compWfId}/export?stripRows=true`,
+    });
+    expect(exportRes.statusCode).toBe(200);
+    const bundle = exportRes.json() as {
+      customNodes: Array<{ id: string; kind: string; subGraph?: unknown }>;
+      connectionRefs: Array<{ id: string; kind: string; dialect?: string }>;
+    };
+    expect(bundle.customNodes.some((c) => c.id === DEMO_COMP_ADD_CUSTOMER_ID && c.kind === 'composite')).toBe(true);
+    expect(
+      bundle.connectionRefs.some(
+        (c) => c.id === DEMO_DB_CONNECTION_ID && c.kind === 'database' && c.dialect === 'sqlite'
+      )
+    ).toBe(true);
+
+    // 10. MCP creates a Composite Component draft (forced pending_review) -> blocked on PROD until approved!
+    const mcpCompRes = await callMcp('tools/call', {
+      name: 'create_custom_node_draft',
+      arguments: {
+        name: 'AI Draft DB Lookup Component',
+        kind: 'composite',
+        category: 'Action',
+        inputPorts: [{ id: 'in', label: 'In', color: 'indigo' }],
+        outputPorts: [{ id: 'out', label: 'Out', color: 'emerald' }],
+        subGraph: {
+          nodes: [
+            { id: 'cin', type: 'component_input', position: { x: 0, y: 0 }, data: { label: 'In', config: {} } },
+            {
+              id: 'db_sel',
+              type: 'db_operation',
+              position: { x: 250, y: 0 },
+              data: {
+                label: 'Select Customers',
+                config: { connectionId: DEMO_DB_CONNECTION_ID, operation: 'select', table: 'demo_customers', limit: 5 },
+              },
+            },
+            {
+              id: 'cout',
+              type: 'component_output',
+              position: { x: 500, y: 0 },
+              data: { label: 'Out', config: { portId: 'out', portLabel: 'Out', outputExpression: '{{db_sel}}' } },
+            },
+          ],
+          edges: [
+            { id: 'e_a', source: 'cin', target: 'db_sel' },
+            { id: 'e_b', source: 'db_sel', target: 'cout' },
+          ],
+        },
+      },
+    });
+    expect(mcpCompRes.json().result.isError).toBe(false);
+    const aiComp = JSON.parse(mcpCompRes.json().result.content[0].text).created as {
+      id: string;
+      reviewStatus: string;
+    };
+    expect(aiComp.reviewStatus).toBe('pending_review');
+
+    // MCP self-tests composite component on DEV (allowed), blocked on PROD!
+    const mcpTestDev = await callMcp('tools/call', {
+      name: 'test_custom_node',
+      arguments: { id: aiComp.id, env: 'DEV' },
+    });
+    expect(mcpTestDev.json().result.isError).toBe(false);
+    const mcpTestProd = await callMcp('tools/call', {
+      name: 'test_custom_node',
+      arguments: { id: aiComp.id, env: 'PROD' },
+    });
+    expect(mcpTestProd.json().result.isError).toBe(true);
+
+    // Workflow referencing pending_review Composite Component is blocked on PROD with HTTP 400!
+    const wfWithPendingComp = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'WF Using Pending Composite',
+        graph: {
+          nodes: [
+            {
+              id: 'c1',
+              type: 'custom_node',
+              position: { x: 0, y: 0 },
+              data: { label: 'AI Comp', config: { customNodeId: aiComp.id, kind: 'composite', params: {} } },
+            },
+          ],
+          edges: [],
+        },
+      },
+    });
+    const blockedProd = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfWithPendingComp.json().item.id, env: 'PROD', mode: 'full', confirmProd: true },
+    });
+    expect(blockedProd.statusCode).toBe(400);
+    expect(blockedProd.json().error).toContain('pending_review');
+
+    // Delete composite custom node (including with Content-Type: application/json and empty body)
+    const delCompRes = await backend.app.inject({
+      method: 'DELETE',
+      url: `/api/custom-nodes/${aiComp.id}`,
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(delCompRes.statusCode).toBe(200);
+    expect(delCompRes.json().ok).toBe(true);
+    const getDeletedComp = await backend.app.inject({
+      method: 'GET',
+      url: `/api/custom-nodes/${aiComp.id}`,
+    });
+    expect(getDeletedComp.statusCode).toBe(404);
+
+    // Cleanup extra DB connection
+    const delDbConn = await backend.app.inject({
+      method: 'DELETE',
+      url: `/api/connections/${createdDbConnId}`,
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(delDbConn.statusCode).toBe(200);
   });
 });

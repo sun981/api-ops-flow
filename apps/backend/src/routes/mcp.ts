@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   CodeExecutionModeSchema,
   CodeLanguageSchema,
+  ComponentPortSchema,
+  CustomNodeKindSchema,
   CustomNodeParamSchema,
   ExcelInputConfigSchema,
   WorkflowGraphSchema,
@@ -13,7 +15,12 @@ import {
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflows } from '../db/schema.js';
-import { fetchSchemaSampleViaGet, listConnections } from '../services/connectionService.js';
+import {
+  fetchSchemaSampleViaGet,
+  listConnections,
+  resolveDbConnectionForExecution,
+} from '../services/connectionService.js';
+import { introspectDatabaseSchema } from '../services/dbDriverService.js';
 import { parseSpreadsheetBuffer } from '../services/excelService.js';
 import {
   decodeBase64Payload,
@@ -22,6 +29,7 @@ import {
 } from '../services/fileStorageService.js';
 import {
   createCustomNode,
+  getCustomNodeById,
   listCustomNodes,
   testCustomNode,
   updateCustomNode,
@@ -31,7 +39,12 @@ import {
   rotateMcpToken,
   setMcpEnabled,
 } from '../services/mcpSettingsService.js';
-import { getExecutionDetail, runRegistry, startWorkflowExecution } from '../engine/executor.js';
+import {
+  getExecutionDetail,
+  runRegistry,
+  startWorkflowExecution,
+  testCompositeCustomNode,
+} from '../engine/executor.js';
 import { executionItemLogs } from '../db/schema.js';
 
 interface JsonRpcRequest {
@@ -45,8 +58,22 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'list_connections',
     description:
-      'List available platform connections with their Base URLs and header key names. Secret header values are NEVER exposed.',
+      'List available HTTP API and Database connections with non-secret metadata (Base URLs, header key names, DB dialect/host/database). Secret values and DB passwords are NEVER exposed.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'inspect_db_schema',
+    description:
+      'Introspect database tables and columns on DEV or UAT ONLY (PROD is blocked for MCP) using a Database connection ID from list_connections.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connectionId: { type: 'string', description: 'Database Connection ID from list_connections' },
+        env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
+        table: { type: 'string', description: 'Optional specific table name to inspect' },
+      },
+      required: ['connectionId'],
+    },
   },
   {
     name: 'fetch_schema_sample',
@@ -76,17 +103,18 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_custom_node_draft',
     description:
-      'Create a new reusable Custom Node (JavaScript or Python 3) with dynamic Form parameters (paramsSchema) and sample input. Always created as pending_review for human approval.',
+      'Create a new reusable Custom Node — either kind="code" (JS/Python sandbox script) OR kind="composite" (ComfyUI-style multi-node Component with inputPorts, outputPorts, paramsSchema, and internal subGraph containing DB/HTTP/If/Code nodes). Always created as pending_review for human approval.',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string' },
         description: { type: 'string' },
+        kind: { type: 'string', enum: ['code', 'composite'], default: 'code' },
         category: { type: 'string', enum: ['Input', 'Transform', 'Control', 'Action', 'Output'] },
         color: { type: 'string' },
         language: { type: 'string', enum: ['javascript', 'python'], default: 'javascript' },
         mode: { type: 'string', enum: ['all_items', 'per_item'], default: 'all_items' },
-        timeoutMs: { type: 'number', default: 10000 },
+        timeoutMs: { type: 'number', default: 15000 },
         paramsSchema: {
           type: 'array',
           items: {
@@ -106,27 +134,46 @@ export const MCP_TOOLS_CATALOG = [
         code: {
           type: 'string',
           description:
-            'Handler body with `return ...`. Available variables: (all_items) items, rows, nodes, context, params; (per_item) item, index, originalRow/original_row, nodes, context, params.',
+            'Required for kind="code". Handler body with `return ...`. Available variables: items/item, params, nodes, context.',
+        },
+        inputPorts: {
+          type: 'array',
+          description: 'Named input ports for kind="composite" (default: [{ id: "in", label: "In" }])',
+          items: { type: 'object' },
+        },
+        outputPorts: {
+          type: 'array',
+          description:
+            'Named output ports for kind="composite" (e.g. [{ id: "success", label: "Inserted" }, { id: "error", label: "Error" }])',
+          items: { type: 'object' },
+        },
+        subGraph: {
+          type: 'object',
+          description: 'Internal WorkflowGraph (nodes & edges) for kind="composite"',
         },
         sampleInput: { type: 'array', items: {} },
       },
-      required: ['name', 'code'],
+      required: ['name'],
     },
   },
   {
     name: 'update_custom_node_draft',
     description:
-      'Update an existing Custom Node code, description, or paramsSchema. Automatically resets reviewStatus to pending_review for human verification.',
+      'Update an existing Custom Node or Composite Component (code, subGraph, ports, description, or paramsSchema). Automatically resets reviewStatus to pending_review for human verification.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string' },
         name: { type: 'string' },
         description: { type: 'string' },
+        kind: { type: 'string', enum: ['code', 'composite'] },
         language: { type: 'string', enum: ['javascript', 'python'] },
         mode: { type: 'string', enum: ['all_items', 'per_item'] },
         paramsSchema: { type: 'array', items: { type: 'object' } },
         code: { type: 'string' },
+        inputPorts: { type: 'array', items: { type: 'object' } },
+        outputPorts: { type: 'array', items: { type: 'object' } },
+        subGraph: { type: 'object' },
         sampleInput: { type: 'array', items: {} },
       },
       required: ['id'],
@@ -135,7 +182,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'test_custom_node',
     description:
-      'Run a Custom Node in the isolated JS/Python sandbox against sample items and params to self-verify output and console logs before human review.',
+      'Run a Custom Node (JS/Python sandbox) or Composite Component (on DEV/UAT only, or dryRun=true) against sample items and params to self-verify before human review.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,6 +190,8 @@ export const MCP_TOOLS_CATALOG = [
         sampleInput: { type: 'array', items: {} },
         params: { type: 'object' },
         nodes: { type: 'object' },
+        env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
+        dryRun: { type: 'boolean', default: false },
       },
       required: ['id'],
     },
@@ -308,28 +357,48 @@ async function executeMcpTool(
   switch (toolName) {
     case 'list_connections': {
       const conns = await listConnections(ctx, true);
-      // Strip all header values — expose ONLY header key names!
+      const summarizeEnv = (envCfg: (typeof conns)[number]['envs']['DEV'], kind: string) =>
+        kind === 'database'
+          ? {
+              dialect: envCfg.dbConfig?.dialect ?? null,
+              host: envCfg.dbConfig?.host ?? '',
+              port: envCfg.dbConfig?.port ?? null,
+              database: envCfg.dbConfig?.database ?? '',
+              ssl: Boolean(envCfg.dbConfig?.ssl),
+            }
+          : {
+              baseUrl: envCfg.baseUrl,
+              headerKeys: envCfg.headers.filter((h) => h.enabled).map((h) => h.key),
+            };
+      // Strip all secret values, DB passwords, and connectionStrings!
       return {
         connections: conns.map((c) => ({
           id: c.id,
           name: c.name,
           description: c.description,
+          kind: c.kind ?? 'http',
           envs: {
-            DEV: {
-              baseUrl: c.envs.DEV.baseUrl,
-              headerKeys: c.envs.DEV.headers.filter((h) => h.enabled).map((h) => h.key),
-            },
-            UAT: {
-              baseUrl: c.envs.UAT.baseUrl,
-              headerKeys: c.envs.UAT.headers.filter((h) => h.enabled).map((h) => h.key),
-            },
-            PROD: {
-              baseUrl: c.envs.PROD.baseUrl,
-              headerKeys: c.envs.PROD.headers.filter((h) => h.enabled).map((h) => h.key),
-            },
+            DEV: summarizeEnv(c.envs.DEV, c.kind ?? 'http'),
+            UAT: summarizeEnv(c.envs.UAT, c.kind ?? 'http'),
+            PROD: summarizeEnv(c.envs.PROD, c.kind ?? 'http'),
           },
         })),
       };
+    }
+
+    case 'inspect_db_schema': {
+      const env = String(args.env ?? 'DEV').toUpperCase() as EnvType;
+      if (env === 'PROD') {
+        throw new Error('MCP security guardrail: inspect_db_schema is restricted to DEV and UAT only.');
+      }
+      const connectionId = String(args.connectionId ?? '').trim();
+      if (!connectionId) throw new Error('connectionId is required');
+      const { dbConfig } = await resolveDbConnectionForExecution(ctx, connectionId, env);
+      return await introspectDatabaseSchema(
+        dbConfig,
+        ctx.dataDir,
+        typeof args.table === 'string' && args.table.trim() ? args.table.trim() : undefined
+      );
     }
 
     case 'fetch_schema_sample': {
@@ -368,16 +437,24 @@ async function executeMcpTool(
         .object({
           name: z.string().min(1),
           description: z.string().optional().default(''),
+          kind: CustomNodeKindSchema.optional().default('code'),
           category: z.enum(['Input', 'Transform', 'Control', 'Action', 'Output']).optional().default('Transform'),
           color: z.string().optional().default('fuchsia'),
           language: CodeLanguageSchema.optional().default('javascript'),
           mode: CodeExecutionModeSchema.optional().default('all_items'),
-          timeoutMs: z.number().int().min(500).max(60000).optional().default(10000),
+          timeoutMs: z.number().int().min(500).max(60000).optional().default(15000),
           paramsSchema: z.array(CustomNodeParamSchema).optional().default([]),
-          code: z.string().min(1),
+          code: z.string().optional().default(''),
+          inputPorts: z.array(ComponentPortSchema).optional(),
+          outputPorts: z.array(ComponentPortSchema).optional(),
+          subGraph: WorkflowGraphSchema.optional(),
           sampleInput: z.array(z.unknown()).optional().default([]),
         })
         .parse(args);
+
+      if (parsed.kind === 'code' && !parsed.code.trim()) {
+        throw new Error('code is required when kind="code"');
+      }
 
       const created = await createCustomNode(ctx, {
         ...parsed,
@@ -397,10 +474,14 @@ async function executeMcpTool(
         .object({
           name: z.string().min(1).optional(),
           description: z.string().optional(),
+          kind: CustomNodeKindSchema.optional(),
           language: CodeLanguageSchema.optional(),
           mode: CodeExecutionModeSchema.optional(),
           paramsSchema: z.array(CustomNodeParamSchema).optional(),
-          code: z.string().min(1).optional(),
+          code: z.string().optional(),
+          inputPorts: z.array(ComponentPortSchema).optional(),
+          outputPorts: z.array(ComponentPortSchema).optional(),
+          subGraph: WorkflowGraphSchema.optional(),
           sampleInput: z.array(z.unknown()).optional(),
         })
         .parse(args);
@@ -415,6 +496,23 @@ async function executeMcpTool(
 
     case 'test_custom_node': {
       const id = String(args.id ?? '');
+      const def = await getCustomNodeById(ctx, id);
+      if (!def) throw new Error(`Custom node "${id}" not found`);
+      if (def.kind === 'composite') {
+        const env = String(args.env ?? 'DEV').toUpperCase() as EnvType;
+        if (env === 'PROD') {
+          throw new Error('MCP security guardrail: test_custom_node on composite components is restricted to DEV and UAT only.');
+        }
+        return await testCompositeCustomNode(ctx, def, {
+          sampleInput: Array.isArray(args.sampleInput) ? args.sampleInput : undefined,
+          params:
+            args.params && typeof args.params === 'object'
+              ? (args.params as Record<string, unknown>)
+              : undefined,
+          env,
+          dryRun: args.dryRun === true,
+        });
+      }
       const res = await testCustomNode(ctx, id, {
         sampleInput: Array.isArray(args.sampleInput) ? args.sampleInput : undefined,
         params:

@@ -1,7 +1,7 @@
 ---
 title: Architecture Decision Records (ADR)
 type: decision
-updated: 2026-11-25
+updated: 2026-11-28
 ---
 
 # Architecture Decision Records (ADR)
@@ -69,3 +69,14 @@ updated: 2026-11-25
   1. เก็บ `auth_enabled` ใน `app_settings` โดย default เป็น `'false'` (seed บัญชี `admin` อัตโนมัติด้วย scrypt+salt hash) เมื่อ Admin กดเปิดจึงบังคับ cookie/Bearer session + RBAC middleware บน `/api/*` (ยกเว้น `/api/health`, `/api/auth/*`, `/api/hooks/*`, `/mcp`)
   2. บังคับใน `executor.ts` ให้ `data.pinnedOutput` ทำงานเฉพาะ `env !== 'PROD'` เท่านั้น และให้ `mode: 'dry_run'` ไม่ยิง HTTP ออกภายนอกเลย (คืน `httpStatus: 0` + masked headers + resolved payload)
 - **Consequences:** ใช้งาน local Docker ได้ทันทีโดยไม่ติดหน้า login, เปิด RBAC ได้ในคลิกเดียวสำหรับทีม, และ Production ปลอดภัยจากทั้ง accidental pinned data และการยิงจริงก่อนตรวจ Dry-Run.
+
+---
+
+## ADR-008: ComfyUI-Style Composite Component Nodes & Pure-JS Multi-Dialect Database Operations
+- **Status:** Accepted (2026-11-28)
+- **Context:** ผู้ใช้ต้องการสร้าง Custom Node ที่ทำหน้าที่เฉพาะทางระดับ Business/Database (เช่น เพิ่มข้อมูลเข้า DB อย่างปลอดภัย, ลบข้อมูลตามเงื่อนไข, หรือรวมชุดโหนดหลายตัวเป็น Component เดียวแบบ ComfyUI Subgraph) แล้วนำมาต่อสาย reuse ข้ามหลาย Workflow โดยยังต้องรักษา PROD guardrails, zero native C++ addon builds ใน Docker (`node:24-slim`), และการแยก credential ตาม `DEV`/`UAT`/`PROD`.
+- **Decision:**
+  1. ขยาย `connections` (`kind: 'http' | 'database'`) + `connection_envs.db_config_encrypted` (AES-256-GCM) เพื่อให้ Database Connection ใช้ระบบสลับ `DEV`/`UAT`/`PROD`, RBAC, Export/Import remapping และ Zero-Secret MCP เดียวกับ HTTP Connection; เลือกใช้ pure-JS drivers (`pg`, `mysql2`, `mssql`) + built-in `node:sqlite` (`DatabaseSync`) เพื่อไม่พึ่ง C++ native compilation
+  2. เพิ่มโหนด `db_operation` (Parameterized CRUD + `:param` Raw SQL + identifier allowlist + WHERE guard) และขยาย `custom_nodes` ด้วย `kind: 'code' | 'composite'` + `inputPorts` + `outputPorts` + `subGraph` พร้อมโหนดขอบเขต `component_input` / `component_output` ที่รัน recursive ได้ (depth ≤ 6, cycle guard) และรองรับ multi-port branch pruning
+  3. อัปเกรด `inspectProdRiskDeep()` และ `assertCustomNodesApprovedRecursive()` ให้สแกนลึกเข้าไปใน `subGraph` ของทุก Composite Component เพื่อไม่ให้ mutating DB/HTTP actions หรือ AI drafts หลุดรอดจาก PROD gate
+- **Consequences:** ผู้ใช้สามารถสร้าง/จัดกลุ่ม Component เฉพาะทาง (เช่น `DB: Add Customer (Safe)`, `DB: Delete Customer by Email`) ดับเบิลคลิกเจาะแก้ไส้ในบน Canvas และต่อสายแบบ ComfyUI multi-port ได้ทันที พร้อม Demo SQLite (`demo-ops.db`) ที่ทดสอบได้ทันทีตั้งแต่เปิดแอป.

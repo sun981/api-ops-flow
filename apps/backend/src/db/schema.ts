@@ -4,6 +4,7 @@ export const connections = sqliteTable('connections', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   description: text('description').notNull().default(''),
+  kind: text('kind').notNull().default('http'), // 'http' | 'database'
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
@@ -16,6 +17,7 @@ export const connectionEnvs = sqliteTable('connection_envs', {
   env: text('env').notNull(), // 'DEV' | 'UAT' | 'PROD'
   baseUrl: text('base_url').notNull().default(''),
   headersEncrypted: text('headers_encrypted').notNull(),
+  dbConfigEncrypted: text('db_config_encrypted'),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -56,13 +58,17 @@ export const customNodes = sqliteTable('custom_nodes', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   description: text('description').notNull().default(''),
+  kind: text('kind').notNull().default('code'), // 'code' | 'composite'
   category: text('category').notNull().default('Transform'),
   color: text('color').notNull().default('fuchsia'),
   language: text('language').notNull().default('javascript'),
   mode: text('mode').notNull().default('all_items'),
   timeoutMs: integer('timeout_ms').notNull().default(10000),
   paramsSchemaJson: text('params_schema_json').notNull().default('[]'),
-  code: text('code').notNull(),
+  code: text('code').notNull().default(''),
+  inputPortsJson: text('input_ports_json').notNull().default('[]'),
+  outputPortsJson: text('output_ports_json').notNull().default('[]'),
+  subGraphJson: text('sub_graph_json'),
   sampleInputJson: text('sample_input_json').notNull().default('[]'),
   lastTestOutputJson: text('last_test_output_json'),
   reviewStatus: text('review_status').notNull().default('pending_review'),

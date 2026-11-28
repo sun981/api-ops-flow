@@ -12,6 +12,9 @@ import {
 } from './expression.js';
 import { analyzeLoopScopes, type LoopScopeInfo } from './loopScope.js';
 import type {
+  ComponentInputConfig,
+  ComponentPort,
+  CustomNodeParam,
   ExcelInputConfig,
   FieldMapperConfig,
   ManualFormConfig,
@@ -266,12 +269,31 @@ export function deriveFlowOutput(
     return nodeOutput;
   }
 
-  if (nodeType === 'http_request' || nodeType === 'merge' || nodeType === 'export_excel') {
+  if (
+    nodeType === 'http_request' ||
+    nodeType === 'db_operation' ||
+    nodeType === 'merge' ||
+    nodeType === 'export_excel'
+  ) {
     return nodeOutput;
   }
 
   if (typeof nodeOutput === 'object' && !Array.isArray(nodeOutput)) {
     const obj = nodeOutput as Record<string, unknown>;
+    if (nodeType === 'component_input') {
+      if (
+        opts?.viaHandle &&
+        obj.ports &&
+        typeof obj.ports === 'object' &&
+        opts.viaHandle in (obj.ports as Record<string, unknown>)
+      ) {
+        return (obj.ports as Record<string, unknown>)[opts.viaHandle];
+      }
+      return obj.input !== undefined ? obj.input : obj.item !== undefined ? obj.item : nodeOutput;
+    }
+    if (nodeType === 'component_output') {
+      return obj.output !== undefined ? obj.output : nodeOutput;
+    }
     if (nodeType === 'manual_form') {
       return obj.item ?? (Array.isArray(obj.rows) ? obj.rows[0] : undefined) ?? nodeOutput;
     }
@@ -287,6 +309,15 @@ export function deriveFlowOutput(
       return obj.item ?? (Array.isArray(obj.items) ? obj.items[0] : undefined) ?? nodeOutput;
     }
     if (nodeType === 'code' || nodeType === 'custom_node') {
+      if (
+        nodeType === 'custom_node' &&
+        opts?.viaHandle &&
+        obj.portOutputs &&
+        typeof obj.portOutputs === 'object' &&
+        opts.viaHandle in (obj.portOutputs as Record<string, unknown>)
+      ) {
+        return (obj.portOutputs as Record<string, unknown>)[opts.viaHandle];
+      }
       if (opts?.insideLoop) {
         return obj.item !== undefined ? obj.item : obj.result !== undefined ? obj.result : nodeOutput;
       }
@@ -422,6 +453,24 @@ export function inferStaticNodeOutput(node: UpstreamGraphNode): unknown {
         }
       }
       return out;
+    }
+
+    case 'component_input': {
+      const cfg = node.config as Partial<ComponentInputConfig>;
+      const sample =
+        cfg.sampleInput && typeof cfg.sampleInput === 'object' && !Array.isArray(cfg.sampleInput)
+          ? cfg.sampleInput
+          : {};
+      const ports: Record<string, unknown> = {};
+      for (const p of cfg.ports ?? [{ id: 'in', label: 'In' }]) {
+        ports[p.id] = p.id === 'in' ? sample : {};
+      }
+      return {
+        ...sample,
+        input: sample,
+        item: sample,
+        ports,
+      };
     }
 
     default:
@@ -602,6 +651,85 @@ function buildFallbackSuggestionsForNode(node: UpstreamGraphNode): VariableSugge
         label
       );
 
+    case 'db_operation':
+      return tagSuggestions(
+        [
+          {
+            path: `${id}.ok`,
+            fieldPath: 'ok',
+            expression: `{{${id}.ok}}`,
+            samplePreview: 'true when DB query succeeded',
+            valueType: 'boolean',
+          },
+          {
+            path: `${id}.rowCount`,
+            fieldPath: 'rowCount',
+            expression: `{{${id}.rowCount}}`,
+            samplePreview: 'Number of rows returned',
+            valueType: 'number',
+          },
+          {
+            path: `${id}.affectedRows`,
+            fieldPath: 'affectedRows',
+            expression: `{{${id}.affectedRows}}`,
+            samplePreview: 'Number of rows inserted/updated/deleted',
+            valueType: 'number',
+          },
+          {
+            path: `${id}.lastInsertId`,
+            fieldPath: 'lastInsertId',
+            expression: `{{${id}.lastInsertId}}`,
+            samplePreview: 'Auto-generated primary key ID (if applicable)',
+            valueType: 'any',
+          },
+          {
+            path: `${id}.item`,
+            fieldPath: 'item',
+            expression: `{{${id}.item}}`,
+            samplePreview: 'First returned DB row object',
+            valueType: 'object',
+          },
+          {
+            path: `${id}.rows`,
+            fieldPath: 'rows',
+            expression: `{{${id}.rows}}`,
+            samplePreview: 'All returned DB rows (array)',
+            valueType: 'array',
+          },
+          {
+            path: `${id}.error`,
+            fieldPath: 'error',
+            expression: `{{${id}.error}}`,
+            samplePreview: 'Database error message (if failed)',
+            valueType: 'string',
+          },
+        ],
+        id,
+        label
+      );
+
+    case 'component_input':
+      return tagSuggestions(
+        [
+          {
+            path: `${id}.input`,
+            fieldPath: 'input',
+            expression: `{{${id}.input}}`,
+            samplePreview: 'Primary incoming payload to this Component',
+            valueType: 'object',
+          },
+          {
+            path: `${id}.ports.in`,
+            fieldPath: 'ports.in',
+            expression: `{{${id}.ports.in}}`,
+            samplePreview: 'Data wired into port "in"',
+            valueType: 'object',
+          },
+        ],
+        id,
+        label
+      );
+
     case 'code':
     case 'custom_node':
       return tagSuggestions(
@@ -703,7 +831,11 @@ export function analyzeUpstreamContext(
   nodes: readonly UpstreamGraphNode[],
   edges: readonly UpstreamGraphEdge[],
   selectedNodeId: string | null,
-  liveNodeOutputs: Record<string, unknown>
+  liveNodeOutputs: Record<string, unknown>,
+  options?: {
+    componentParamsSchema?: CustomNodeParam[];
+    componentInputPorts?: ComponentPort[];
+  }
 ): UpstreamAnalysisResult {
   const nodesById = new Map<string, UpstreamGraphNode>();
   const nodeLabelById: Record<string, string> = {};
@@ -901,8 +1033,76 @@ export function analyzeUpstreamContext(
     previewContext.$input = inputPreviewVal;
   }
 
-  // 6. Assemble grouped Variable Suggestions (n8n style: Input -> Enclosing Loop(s) -> Upstream Nodes nearest-first)
+  // Populate component params & ports scope when editing a Composite Component subgraph
+  const componentInputNode = nodes.find((n) => n.type === 'component_input');
+  const hasComponentContext =
+    Boolean(componentInputNode) ||
+    Boolean(options?.componentParamsSchema && options.componentParamsSchema.length > 0) ||
+    Boolean(options?.componentInputPorts && options.componentInputPorts.length > 0);
+  if (hasComponentContext) {
+    const paramsPreview: Record<string, unknown> = {};
+    for (const p of options?.componentParamsSchema ?? []) {
+      paramsPreview[p.name] = p.defaultValue || `(${p.label || p.name})`;
+    }
+    const compCfg = (componentInputNode?.config ?? {}) as Partial<ComponentInputConfig>;
+    const sampleIn =
+      compCfg.sampleInput && typeof compCfg.sampleInput === 'object' ? compCfg.sampleInput : {};
+    const portsPreview: Record<string, unknown> = {};
+    const effectivePorts =
+      options?.componentInputPorts && options.componentInputPorts.length > 0
+        ? options.componentInputPorts
+        : compCfg.ports ?? [{ id: 'in', label: 'In' }];
+    for (const pt of effectivePorts) {
+      portsPreview[pt.id] = pt.id === 'in' ? sampleIn : {};
+    }
+    previewContext.params = paramsPreview;
+    previewContext.ports = portsPreview;
+  }
+
+  // 6. Assemble grouped Variable Suggestions (n8n style: Input -> Component Params -> Enclosing Loop(s) -> Upstream Nodes nearest-first)
   const groups: VariableNodeGroup[] = [];
+
+  if (hasComponentContext) {
+    const compSugs: VariableSuggestion[] = [];
+    for (const p of options?.componentParamsSchema ?? []) {
+      compSugs.push({
+        path: `params.${p.name}`,
+        fieldPath: p.name,
+        expression: `{{params.${p.name}}}`,
+        samplePreview: p.defaultValue ? String(p.defaultValue) : `Param: ${p.label || p.name}`,
+        valueType: p.type,
+      });
+    }
+    const compCfg = (componentInputNode?.config ?? {}) as Partial<ComponentInputConfig>;
+    const effectivePorts =
+      options?.componentInputPorts && options.componentInputPorts.length > 0
+        ? options.componentInputPorts
+        : compCfg.ports ?? [];
+    for (const pt of effectivePorts) {
+      compSugs.push({
+        path: `ports.${pt.id}`,
+        fieldPath: `ports.${pt.id}`,
+        expression: `{{ports.${pt.id}}}`,
+        samplePreview: `Input Port "${pt.label || pt.id}"`,
+        valueType: 'object',
+      });
+    }
+    if (compSugs.length > 0) {
+      groups.push({
+        id: 'component_params',
+        kind: 'input',
+        title: 'Component Params & Ports',
+        subtitle: 'params.* · ports.*',
+        nodeId: componentInputNode?.id,
+        nodeNumber: componentInputNode ? nodeNumberById[componentInputNode.id] : undefined,
+        nodeType: 'component_input',
+        badge: 'PARAMS',
+        hasLiveData: true,
+        distance: 1,
+        suggestions: tagSuggestions(compSugs, componentInputNode?.id, 'Component Params'),
+      });
+    }
+  }
 
   // Group A: Previous Node (`{{input}}`)
   if (effectiveInputSourceNode) {
@@ -1156,6 +1356,21 @@ export function describeExpressionReferences(
         resolvedValue,
         isResolved: true,
         isUnknownNode: false,
+      };
+    }
+
+    if (rootKey === 'params' || rootKey === 'ports') {
+      const hasScope = analysis.previewContext[rootKey] !== undefined;
+      return {
+        raw,
+        rootKey,
+        sourceLabel: rootKey === 'params' ? 'Component Params' : 'Component Ports',
+        sourceType: 'component_input',
+        fieldPath:
+          (segments.length > 1 ? segments.slice(1).join('.') : `(${rootKey})`) + pipeSuffix,
+        resolvedValue,
+        isResolved,
+        isUnknownNode: !hasScope,
       };
     }
 

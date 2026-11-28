@@ -1,7 +1,7 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-11-27
+updated: 2026-11-28
 source_files:
   - apps/backend/src/server.ts
   - apps/backend/src/routes/connections.ts
@@ -34,8 +34,10 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 ### Connections & Mapping Presets
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET / POST` | `/api/connections` | แสดงรายการ / สร้าง Connection (encrypt headers ด้วย AES-256-GCM) |
+| `GET / POST` | `/api/connections` | แสดงรายการ / สร้าง HTTP API หรือ Database Connection (`kind: 'http' \| 'database'`, encrypt headers & `dbConfig` ด้วย AES-256-GCM) |
 | `GET / PUT / DELETE` | `/api/connections/:id` | อ่าน / แก้ไข / ลบ Connection |
+| `POST` | `/api/connections/:id/test-db` | ทดสอบเชื่อมต่อ Database (`postgres`/`mysql`/`sqlite`/`mssql`) ตาม `env` พร้อมคืน version & latency |
+| `POST` | `/api/connections/:id/db-schema` | Introspect รายชื่อ Tables และ Columns ของ Database Connection สำหรับตัวช่วยเลือกใน `db_operation` |
 | `GET / POST` | `/api/presets` | แสดงรายการ / บันทึก Field Mapping Preset |
 | `DELETE` | `/api/presets/:id` | ลบ Mapping Preset |
 
@@ -98,18 +100,19 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (16 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (17 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
-| `list_connections` | ดู Connection, Base URL และชื่อ `headerKeys` | **ไม่คืนค่า Secret** |
+| `list_connections` | ดู HTTP & Database Connections (`kind`, Base URL, `headerKeys`, DB dialect/host/database) | **ไม่คืนค่า Secret / DB Password / ConnectionString** |
+| `inspect_db_schema` | ดูรายชื่อ Tables และ Columns ของ Database Connection | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `fetch_schema_sample` | ยิง `GET` สกัด Target Fields และ Data Path | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
-| `list_custom_nodes` | ดูรายการ Custom Nodes (กรองตาม `status` ได้) | Read-only |
-| `create_custom_node_draft` | สร้าง Custom Node พร้อม `paramsSchema` | บังคับ `reviewStatus = 'pending_review'` |
-| `update_custom_node_draft` | แก้ไขโค้ด/สคีมาของ Custom Node | รีเซ็ตเป็น `pending_review` เสมอ |
-| `test_custom_node` | รันทดสอบ Custom Node ใน Sandbox | Stripped env + Timeout |
+| `list_custom_nodes` | ดูรายการ Code Custom Nodes และ Composite Components (กรองตาม `status` ได้) | Read-only |
+| `create_custom_node_draft` | สร้าง Code Node (`JS`/`Python`) หรือ Composite Component (`kind: 'composite'`, `inputPorts`, `outputPorts`, `subGraph`, `paramsSchema`) | บังคับ `reviewStatus = 'pending_review'` |
+| `update_custom_node_draft` | แก้ไขโค้ด/สคีมา/Subgraph/Ports ของ Custom Node หรือ Component | รีเซ็ตเป็น `pending_review` เสมอ |
+| `test_custom_node` | รันทดสอบ Code Node (Sandbox) หรือ Composite Component (`DEV`/`UAT` หรือ `dryRun: true`) | Stripped env + **บล็อก `PROD`** |
 | `list_workflows` | ดูรายการ Workflow | Read-only |
 | `get_workflow` | อ่าน Workflow Graph JSON เต็ม | Read-only |
 | `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph | บังคับ `reviewStatus = 'pending_review'` |

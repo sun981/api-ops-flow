@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowRightLeft,
+  Blocks,
   Check,
   ChevronDown,
   ChevronRight,
@@ -35,9 +36,13 @@ import {
   parseDelimitedText,
   resolveJsonTemplate,
   type CodeNodeConfig,
+  type ComponentInputConfig,
+  type ComponentOutputConfig,
+  type ComponentPort,
   type Connection,
   type CustomNodeDefinition,
   type CustomNodeInstanceConfig,
+  type DbOperationConfig,
   type EnvType,
   type ExcelInputConfig,
   type ExportExcelConfig,
@@ -65,6 +70,7 @@ import { DRAG_EXPR_MIME, VariablePickerPopover } from './VariablePickerPopover';
 import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
 import { VirtualTable } from './VirtualTable';
+import { DbOperationInspectorSection } from './DbOperationInspectorSection';
 
 interface NodeInspectorProps {
   nodeId: string;
@@ -80,6 +86,7 @@ interface NodeInspectorProps {
   connections: Connection[];
   customNodes: CustomNodeDefinition[];
   upstreamAnalysis: UpstreamAnalysisResult;
+  editingComponentPorts?: { inputPorts: ComponentPort[]; outputPorts: ComponentPort[] } | null;
   isLocked: boolean;
   onChangeLabel: (label: string) => void;
   onChangeConfig: (config: Record<string, unknown>) => void;
@@ -92,6 +99,7 @@ interface NodeInspectorProps {
   onHoverNode?: (nodeId: string | null) => void;
   onOpenMapper: () => void;
   onOpenCodeEditor: () => void;
+  onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInspectCustomNodeDef: (customNodeId: string) => void;
   onTestFirstRow: () => void;
   onNotify?: (message: string) => void;
@@ -117,6 +125,7 @@ export function NodeInspector({
   connections,
   customNodes,
   upstreamAnalysis,
+  editingComponentPorts,
   isLocked,
   onChangeLabel,
   onChangeConfig,
@@ -129,6 +138,7 @@ export function NodeInspector({
   onHoverNode,
   onOpenMapper,
   onOpenCodeEditor,
+  onOpenComponentSubgraph,
   onInspectCustomNodeDef,
   onTestFirstRow,
   onNotify,
@@ -1187,7 +1197,10 @@ export function NodeInspector({
                 <option value="">-- Select Custom Node --</option>
                 {customNodes.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} [{c.language === 'python' ? 'PY' : 'JS'}]
+                    {c.name}{' '}
+                    {c.kind === 'composite'
+                      ? `[COMPONENT · ${c.subGraph?.nodes.length ?? 0} nodes]`
+                      : `[${c.language === 'python' ? 'PY' : 'JS'}]`}
                     {c.reviewStatus !== 'approved' ? ` (${c.reviewStatus})` : ''}
                   </option>
                 ))}
@@ -1196,18 +1209,77 @@ export function NodeInspector({
 
             {def && (
               <>
-                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-[11px]">
-                  <div>
-                    <div className="font-semibold text-fuchsia-300">{def.name}</div>
-                    <div className="text-slate-400">{def.description || def.mode}</div>
+                <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`font-semibold ${
+                            def.kind === 'composite' ? 'text-emerald-300' : 'text-fuchsia-300'
+                          }`}
+                        >
+                          {def.name}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.2 font-mono text-[9px] font-bold uppercase ${
+                            def.kind === 'composite'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-fuchsia-500/20 text-fuchsia-300'
+                          }`}
+                        >
+                          {def.kind === 'composite'
+                            ? `Component (${def.subGraph?.nodes.length ?? 0} nodes)`
+                            : def.language === 'python'
+                              ? 'PY'
+                              : 'JS'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-slate-400">{def.description || def.mode}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onInspectCustomNodeDef(def.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-semibold text-slate-200 hover:bg-slate-700"
+                    >
+                      <ExternalLink className="h-3 w-3" /> {def.kind === 'composite' ? 'Settings' : 'Inspect'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onInspectCustomNodeDef(def.id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-1 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25"
-                  >
-                    <ExternalLink className="h-3 w-3" /> Inspect Code
-                  </button>
+
+                  {def.kind === 'composite' && (
+                    <>
+                      <div className="flex flex-wrap gap-1.5 border-t border-slate-800/80 pt-2 text-[10px]">
+                        <span className="text-slate-500">In:</span>
+                        {(def.inputPorts ?? []).map((p) => (
+                          <span
+                            key={p.id}
+                            className="rounded bg-cyan-500/15 px-1.5 py-0.2 font-mono text-cyan-300 ring-1 ring-cyan-500/30"
+                          >
+                            {p.label || p.id}
+                          </span>
+                        ))}
+                        <span className="ml-1 text-slate-500">Out:</span>
+                        {(def.outputPorts ?? []).map((p) => (
+                          <span
+                            key={p.id}
+                            className="rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-emerald-300 ring-1 ring-emerald-500/30"
+                          >
+                            {p.label || p.id}
+                          </span>
+                        ))}
+                      </div>
+
+                      {onOpenComponentSubgraph && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenComponentSubgraph(def.id)}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-500"
+                        >
+                          <Blocks className="h-3.5 w-3.5" />
+                          Open & Edit Subgraph Inside
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
 
                 {def.reviewStatus !== 'approved' && (
@@ -2051,11 +2123,13 @@ export function NodeInspector({
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
               >
                 <option value="">(None / Use Full URL)</option>
-                {connections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
+                {connections
+                  .filter((c) => (c.kind ?? 'http') !== 'database')
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
               </select>
             </div>
 
@@ -2859,6 +2933,159 @@ export function NodeInspector({
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                 />
               </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 7b. DATABASE OPERATION */}
+      {nodeType === 'db_operation' && (
+        <DbOperationInspectorSection
+          config={config as unknown as DbOperationConfig}
+          connections={connections}
+          activeEnv={activeEnv}
+          upstreamAnalysis={upstreamAnalysis}
+          configReadOnly={configReadOnly}
+          onChangeConfig={onChangeConfig}
+          onRunUpstreamNode={onRunUpstreamNode}
+          onHoverNode={onHoverNode}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 7c. COMPONENT INPUT (Inside Composite Component Subgraph) */}
+      {nodeType === 'component_input' && (() => {
+        const cfg = config as unknown as ComponentInputConfig;
+        const ports =
+          editingComponentPorts?.inputPorts?.length
+            ? editingComponentPorts.inputPorts
+            : cfg.ports ?? [{ id: 'in', label: 'In', description: '', color: 'indigo' }];
+        const sampleText = JSON.stringify(cfg.sampleInput ?? {}, null, 2);
+        return (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/25 p-3 text-[11px] text-cyan-200">
+              โหนดจุดรับข้อมูลขาเข้าของ Component — ข้อมูลจากสายด้านนอกจะไหลออกทางพอร์ตเหล่านี้ และเข้าถึงได้ผ่าน{' '}
+              <code className="text-cyan-100">{'{{input}}'}</code>,{' '}
+              <code className="text-cyan-100">{'{{ports.<id>}}'}</code> และ{' '}
+              <code className="text-cyan-100">{'{{params.<name>}}'}</code>
+            </div>
+
+            <div>
+              <div className="mb-1 text-[11px] font-semibold text-slate-300">
+                Exposed Input Ports ({ports.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {ports.map((p) => (
+                  <span
+                    key={p.id}
+                    className="rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] text-cyan-200"
+                  >
+                    {p.label || p.id} ({p.id})
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Sample Input JSON (for live variable suggestions & testing)
+              </label>
+              <SyntaxEditor
+                value={sampleText}
+                onChange={(txt) => {
+                  try {
+                    const parsed = JSON.parse(txt || '{}');
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                      onChangeConfig({ ...cfg, ports, sampleInput: parsed });
+                    }
+                  } catch {
+                    // wait until valid JSON
+                  }
+                }}
+                language="json"
+                readOnly={configReadOnly}
+                height="160px"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 7d. COMPONENT OUTPUT (Inside Composite Component Subgraph) */}
+      {nodeType === 'component_output' && (() => {
+        const cfg = config as unknown as ComponentOutputConfig;
+        const availableOutPorts = editingComponentPorts?.outputPorts ?? [];
+        return (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/25 p-3 text-[11px] text-emerald-200">
+              โหนดจุดส่งข้อมูลออกไปยังขา Output Port ของกล่อง Component — หากมีหลายขา (เช่น{' '}
+              <code>success</code> / <code>duplicate</code> / <code>error</code>) เฉพาะขาที่รันมาถึงโหนดนี้เท่านั้นที่จะเปิดไหลต่อด้านนอก!
+            </div>
+
+            {availableOutPorts.length > 0 && (
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">
+                  Target Output Port
+                </label>
+                <select
+                  value={cfg.portId ?? 'out'}
+                  disabled={configReadOnly}
+                  onChange={(e) => {
+                    const matched = availableOutPorts.find((p) => p.id === e.target.value);
+                    onChangeConfig({
+                      ...cfg,
+                      portId: e.target.value,
+                      portLabel: matched?.label || e.target.value,
+                      color: matched?.color || cfg.color || 'emerald',
+                    });
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                >
+                  {availableOutPorts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label || p.id} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Port ID</label>
+                <input
+                  value={cfg.portId ?? 'out'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, portId: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-emerald-300"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Port Label</label>
+                <input
+                  value={cfg.portLabel ?? 'Out'}
+                  disabled={configReadOnly}
+                  onChange={(e) => onChangeConfig({ ...cfg, portLabel: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                Output Value Expression (default <code className="text-emerald-300">{'{{input}}'}</code>)
+              </label>
+              <ExpressionInput
+                value={cfg.outputExpression ?? '{{input}}'}
+                disabled={configReadOnly}
+                onChange={(next) => onChangeConfig({ ...cfg, outputExpression: next })}
+                analysis={upstreamAnalysis}
+                onRunUpstreamNode={onRunUpstreamNode}
+                onHoverNode={onHoverNode}
+                insertMode="cursor"
+                placeholder="{{input}}"
+                buttonLabel="Vars"
+              />
             </div>
           </div>
         );

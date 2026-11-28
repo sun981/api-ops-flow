@@ -1,9 +1,10 @@
 ---
 title: Execution Engine & Nested Loops
 type: concept
-updated: 2026-11-25
+updated: 2026-11-28
 source_files:
   - apps/backend/src/engine/executor.ts
+  - apps/backend/src/services/dbDriverService.ts
   - packages/shared/src/loopScope.ts
   - packages/shared/src/conditionEvaluator.ts
   - apps/backend/src/routes/executions.ts
@@ -63,7 +64,10 @@ flowchart TD
 - **Transitive Branch Pruning (`if_condition` / `switch`):** เมื่อ `If` หรือ `Switch` เลือกขาที่ตรงเงื่อนไข จะปิด edge ขาอื่นๆ ทั้งหมดและข้ามทุกโหนดปลายน้ำที่ทุก incoming edge ถูกปิด/ข้ามไปแล้ว พร้อม pass-through `{{input}}`
 - **Mute (`data.disabled`) & Pin Sample Data (`data.pinnedOutput`):** โหนดที่ถูก Mute จะข้ามการทำงานและส่ง `input` ผ่านไปโหนดถัดไปโดยไม่ตัดเส้น; โหนดที่มี `pinnedOutput` จะใช้ข้อมูลที่ Pin ไว้แทนการยิงจริงบน `DEV`/`UAT` (และถูกเพิกเฉยอัตโนมัติบน `PROD` เพื่อความปลอดภัย)
 - **Smart HTTP Retry (`executeHttpRequestNode`):** Retry เฉพาะความผิดพลาดชั่วคราว (`status === null`, `429`, หรือ `5xx`) พร้อม exponential backoff + jitter และเคารพ header `Retry-After` (ไม่ retry `400`/`401`/`403`/`404`/`422`)
-- **Multi-Step Audit Timeline (`steps_json`):** ภายใน Loop ที่ยิงหลาย HTTP ต่อเนื่อง (`A → B → C`) เอนจินจะบันทึกทุก HTTP step ลงใน `itemLog.steps[]` (พร้อม `maskedHeaders`, `requestBody`, `responseBody`, `durationMs` แยกแต่ละ step) เพื่อดูเป็น Step Timeline ใน `ExecutionDrawer` และ `AuditLogsPage`
+- **Multi-Step Audit Timeline (`steps_json`):** ภายใน Loop หรือ Composite Component ที่ยิงหลาย HTTP/DB ต่อเนื่อง (`A → B → C`) เอนจินจะบันทึกทุก step ลงใน `itemLog.steps[]` (พร้อม `maskedHeaders`, `requestBody`, `responseBody`, `sql`, `dbDialect`, `dbOperation`, `dbTable`, `affectedRows`, `componentPath`, `durationMs` แยกแต่ละ step) เพื่อดูเป็น Step Timeline ใน `ExecutionDrawer` และ `AuditLogsPage`
+- **Database Operation (`executeDbOperationNode`):** รัน Parameterized SQL ผ่าน `dbDriverService.ts` รองรับ 4 dialects (`postgres`/`mysql`/`sqlite`/`mssql`) ทั้ง top-level, ใน Loop และใน Composite Component; ในโหมด `dry_run` จะคืน SQL และ bound params ที่สร้างไว้จริงโดยไม่เชื่อมหรือแก้ไขฐานข้อมูล
+- **ComfyUI-Style Composite Components (`executeCompositeComponentNode`):** รัน `subGraph` ของ `custom_node` (`kind === 'composite'`) แบบ recursive (จำกัดความลึกสูงสุด `MAX_COMPONENT_DEPTH = 6` + cycle guard), แยกข้อมูลขาเข้าตาม `targetHandle` (`ports.*`) และ `params.*`, เปิดเฉพาะ Output Port (`activePorts`) ที่รันไปถึง `component_output` พร้อมปิด edge ขาออกอื่นอัตโนมัติ (multi-port branch pruning) และส่งต่อ flow output เฉพาะของแต่ละขา (`nodeId::portId`)
+- **Deep PROD Safety Guard (`inspectProdRiskDeep` & `assertCustomNodesApprovedRecursive`):** สแกนลึกเข้าไปใน `subGraph` ของ Composite Component ทุกชั้น เพื่อบังคับทั้ง Human Approval (`HTTP 400`) และ PROD Confirmation (`HTTP 409`) สำหรับทุก mutating HTTP (`POST`/`PUT`/`PATCH`/`DELETE`) และ mutating DB (`INSERT`/`UPDATE`/`DELETE`/mutating `RAW SQL`)
 - **Per-Node Output Persistence inside Loops:** `nestedNodeStats` เก็บ `{ count, failed, lastOutput }` แยกอิสระต่อทุก `bNode.id` เมื่อจบลูประดับ `depth === 0` จะบันทึกและส่ง `node:completed` ด้วย `lastOutput` จริงของแต่ละโหนด
 - **Cancellation (`AbortController`), Circuit Breaker & Notifications:** `POST /api/executions/:id/stop` สั่ง abort ทันที; `stopOnConsecutiveErrors` หยุดลูปเมื่อ fail ต่อเนื่องครบกำหนด; เมื่อจบการรัน `sendExecutionNotification()` ส่งแจ้งเตือนไปยัง Slack/MS Teams/LINE/Generic Webhook ตาม `notify_on` (`errors_only` / `always`)
 

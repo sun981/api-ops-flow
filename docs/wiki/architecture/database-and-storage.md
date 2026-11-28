@@ -1,11 +1,12 @@
 ---
 title: Database & Storage
 type: architecture
-updated: 2026-11-27
+updated: 2026-11-28
 source_files:
   - apps/backend/src/db/schema.ts
   - apps/backend/src/db/index.ts
   - apps/backend/src/db/seed.ts
+  - apps/backend/src/services/dbDriverService.ts
 ---
 
 # Database & Storage
@@ -19,6 +20,7 @@ source_files:
 ```text
 data/ (Docker: /app/data — volume api_ops_data)
 ├── api-ops.db        # Main SQLite database (WAL mode)
+├── demo-ops.db       # Starter SQLite sample DB (table: demo_customers) for testing DB Nodes & DB Components
 ├── .secret.key       # Auto-generated 32-byte AES-256-GCM key (fallback if APP_SECRET_KEY unset)
 ├── exports/          # Generated .xlsx / .csv execution reports
 └── uploads/          # Uploaded File Vault (files for HTTP multipart/form-data & MCP upload_file)
@@ -39,11 +41,11 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
-| `connections` | `id` | Platform connection profile (`name`, `description`, timestamps) |
-| `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), FK `connection_id` cascade |
+| `connections` | `id` | Platform/Database connection profile (`name`, `description`, `kind`: `'http'` \| `'database'`, timestamps) |
+| `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), `db_config_encrypted` (AES-256-GCM สำหรับ PostgreSQL/MySQL/SQLite/MSSQL), FK `connection_id` cascade |
 | `workflows` | `id` | `name`, `description`, `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
 | `workflow_versions` | `id` | Immutable workflow snapshots (`workflow_id` FK cascade, `version_number`, `name`, `graph_json`, `change_summary`, `created_by`, `created_at`) สำหรับ Diff & Rollback |
-| `custom_nodes` | `id` | Reusable JS/Python nodes (`language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
+| `custom_nodes` | `id` | Reusable Code (`JS`/`Python`) และ ComfyUI-style Composite Components (`kind`: `'code'` \| `'composite'`, `language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `input_ports_json`, `output_ports_json`, `sub_graph_json`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
 | `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`) |
 | `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`, `auth_enabled`) |
 | `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `triggered_by`, `trigger_type`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |

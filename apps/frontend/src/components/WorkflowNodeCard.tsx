@@ -2,9 +2,13 @@ import React from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import {
   AlertTriangle,
+  ArrowDownToLine,
   ArrowRightLeft,
+  ArrowUpFromLine,
+  Blocks,
   CheckCircle2,
   Code2,
+  Database,
   EyeOff,
   FileSpreadsheet,
   FileText,
@@ -23,7 +27,15 @@ import {
   Timer,
   XCircle,
 } from 'lucide-react';
-import type { GraphValidationIssue, NodeType, SwitchConfig } from '@api-ops/shared';
+import type {
+  ComponentInputConfig,
+  ComponentOutputConfig,
+  ComponentPort,
+  CustomNodeDefinition,
+  GraphValidationIssue,
+  NodeType,
+  SwitchConfig,
+} from '@api-ops/shared';
 import { getLoopTheme } from './LoopBoundaryLayer';
 
 export interface NodeRuntimeBadge {
@@ -42,6 +54,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   disabled?: boolean;
   pinnedOutput?: unknown;
   config: Record<string, unknown>;
+  customNodeDef?: CustomNodeDefinition | null;
   runtime?: NodeRuntimeBadge;
   validationIssues?: GraphValidationIssue[];
   loopBadge?: 'start' | 'end' | 'start_end';
@@ -51,6 +64,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onRunToNode?: (nodeId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
   onOpenCodeEditor?: (nodeId: string) => void;
+  onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInlineUpdateConfig?: (nodeId: string, config: Record<string, unknown>) => void;
   onDeleteSelf?: (nodeId: string) => void;
 }
@@ -107,7 +121,7 @@ export const NODE_META: Record<
     icon: Code2,
   },
   custom_node: {
-    title: 'Custom Node',
+    title: 'Custom / Component',
     category: 'Transform',
     accent: 'text-fuchsia-400',
     badgeBg: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30',
@@ -162,6 +176,14 @@ export const NODE_META: Record<
     border: 'border-sky-500/40',
     icon: Globe,
   },
+  db_operation: {
+    title: 'Database Operation',
+    category: 'Action',
+    accent: 'text-emerald-400',
+    badgeBg: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+    border: 'border-emerald-500/45',
+    icon: Database,
+  },
   export_excel: {
     title: 'Export Excel / CSV',
     category: 'Output',
@@ -178,9 +200,51 @@ export const NODE_META: Record<
     border: 'border-amber-400/50',
     icon: StickyNote,
   },
+  component_input: {
+    title: 'Component Input',
+    category: 'Input',
+    accent: 'text-cyan-300',
+    badgeBg: 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40',
+    border: 'border-cyan-400/50',
+    icon: ArrowDownToLine,
+  },
+  component_output: {
+    title: 'Component Output',
+    category: 'Output',
+    accent: 'text-emerald-300',
+    badgeBg: 'bg-emerald-500/15 text-emerald-200 border-emerald-400/40',
+    border: 'border-emerald-400/50',
+    icon: ArrowUpFromLine,
+  },
 };
 
-function getNodeSummary(type: NodeType, config: Record<string, unknown>): string {
+const PORT_DOT_COLOR: Record<string, string> = {
+  emerald: '!bg-emerald-400',
+  rose: '!bg-rose-400',
+  amber: '!bg-amber-400',
+  sky: '!bg-sky-400',
+  violet: '!bg-violet-400',
+  cyan: '!bg-cyan-400',
+  fuchsia: '!bg-fuchsia-400',
+  indigo: '!bg-indigo-400',
+};
+
+const PORT_TEXT_COLOR: Record<string, string> = {
+  emerald: 'text-emerald-300',
+  rose: 'text-rose-300',
+  amber: 'text-amber-300',
+  sky: 'text-sky-300',
+  violet: 'text-violet-300',
+  cyan: 'text-cyan-300',
+  fuchsia: 'text-fuchsia-300',
+  indigo: 'text-indigo-300',
+};
+
+function getNodeSummary(
+  type: NodeType,
+  config: Record<string, unknown>,
+  customNodeDef?: CustomNodeDefinition | null
+): string {
   switch (type) {
     case 'excel_input': {
       const rows = Array.isArray(config.rows) ? config.rows.length : 0;
@@ -215,9 +279,16 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
       return `${lang} · ${mode}`;
     }
     case 'custom_node': {
-      const name = typeof config.customNodeName === 'string' && config.customNodeName
-        ? config.customNodeName
-        : String(config.customNodeId || 'Unbound');
+      const name =
+        customNodeDef?.name ||
+        (typeof config.customNodeName === 'string' && config.customNodeName
+          ? config.customNodeName
+          : String(config.customNodeId || 'Unbound'));
+      if (customNodeDef?.kind === 'composite') {
+        const innerCount = customNodeDef.subGraph?.nodes.length ?? 0;
+        const pCount = customNodeDef.paramsSchema.length;
+        return `${innerCount} inner nodes${pCount > 0 ? ` · ${pCount} param(s)` : ''}`;
+      }
       const paramsCount =
         config.params && typeof config.params === 'object'
           ? Object.keys(config.params as Record<string, unknown>).length
@@ -260,6 +331,15 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
       }
       return `${method} ${p}`;
     }
+    case 'db_operation': {
+      const op = String(config.operation ?? 'select').toUpperCase();
+      if (op === 'RAW_SQL') {
+        const raw = String(config.rawSql ?? '').replace(/\s+/g, ' ').trim();
+        return raw ? raw.slice(0, 34) : 'Custom SQL query';
+      }
+      const tbl = String(config.table ?? '').trim() || '(no table)';
+      return tbl;
+    }
     case 'export_excel': {
       const fmt = String(config.format ?? 'xlsx').toUpperCase();
       const fn = String(config.fileName ?? 'report');
@@ -267,6 +347,14 @@ function getNodeSummary(type: NodeType, config: Record<string, unknown>): string
     }
     case 'sticky_note': {
       return String(config.title ?? 'Annotation');
+    }
+    case 'component_input': {
+      const ports = (config as Partial<ComponentInputConfig>).ports ?? [{ id: 'in', label: 'In' }];
+      return `${ports.length} input port(s)`;
+    }
+    case 'component_output': {
+      const cfg = config as Partial<ComponentOutputConfig>;
+      return `Port: ${cfg.portLabel || cfg.portId || 'out'}`;
     }
   }
 }
@@ -279,25 +367,59 @@ const METHOD_COLORS: Record<string, string> = {
   DELETE: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
 };
 
+const DB_OP_COLORS: Record<string, string> = {
+  select: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+  insert: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+  update: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+  delete: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+  raw_sql: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
+};
+
 export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const nodeData = data as CanvasNodeData;
   const meta = NODE_META[nodeData.nodeType];
-  const Icon = meta.icon;
-  const summary = getNodeSummary(nodeData.nodeType, nodeData.config ?? {});
+  const def = nodeData.customNodeDef ?? null;
+  const isComposite = nodeData.nodeType === 'custom_node' && def?.kind === 'composite';
+  const Icon = isComposite ? Blocks : meta.icon;
+  const summary = getNodeSummary(nodeData.nodeType, nodeData.config ?? {}, def);
   const runtime = nodeData.runtime;
   const isDisabled = Boolean(nodeData.disabled);
   const hasPinned = nodeData.pinnedOutput !== undefined;
   const issues = nodeData.validationIssues ?? [];
   const hasErrorIssue = issues.some((i) => i.severity === 'error');
 
-  const isInputOnly = nodeData.nodeType === 'excel_input' || nodeData.nodeType === 'manual_form';
-  const isOutputOnly = nodeData.nodeType === 'export_excel';
+  const isInputOnly =
+    nodeData.nodeType === 'excel_input' ||
+    nodeData.nodeType === 'manual_form' ||
+    nodeData.nodeType === 'component_input';
+  const isOutputOnly =
+    nodeData.nodeType === 'export_excel' || nodeData.nodeType === 'component_output';
   const isLoop = nodeData.nodeType === 'loop';
   const isIf = nodeData.nodeType === 'if_condition';
   const isSwitch = nodeData.nodeType === 'switch';
+  const isCompInput = nodeData.nodeType === 'component_input';
   const switchCases = isSwitch
     ? ((nodeData.config as Partial<SwitchConfig>)?.cases ?? [])
     : [];
+
+  const compInputPorts: ComponentPort[] = isComposite
+    ? def?.inputPorts?.length
+      ? def.inputPorts
+      : [{ id: 'in', label: 'In', description: '', color: 'indigo' }]
+    : [];
+  const compOutputPorts: ComponentPort[] = isComposite
+    ? def?.outputPorts?.length
+      ? def.outputPorts
+      : [{ id: 'out', label: 'Out', description: '', color: 'indigo' }]
+    : [];
+  const cinPorts: ComponentPort[] = isCompInput
+    ? ((nodeData.config as Partial<ComponentInputConfig>)?.ports ?? [
+        { id: 'in', label: 'In', description: '', color: 'indigo' },
+      ])
+    : [];
+
+  const multiTargetPorts = isComposite && compInputPorts.length > 1;
+  const multiSourcePorts = isComposite && compOutputPorts.length > 1;
 
   const statusRing = nodeData.isHighlighted
     ? 'ring-2 ring-cyan-400 shadow-2xl shadow-cyan-500/45 border-cyan-300 scale-[1.02]'
@@ -313,16 +435,36 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               ? 'ring-1 ring-rose-500/70'
               : '';
 
-  const minCardHeight = isSwitch ? Math.max(108, (switchCases.length + 1) * 28 + 38) : undefined;
+  const maxPortsCount = isSwitch
+    ? switchCases.length + 1
+    : isComposite
+      ? Math.max(compInputPorts.length, compOutputPorts.length)
+      : isCompInput
+        ? cinPorts.length
+        : 0;
+  const minCardHeight =
+    maxPortsCount >= 2 ? Math.max(118, maxPortsCount * 30 + 44) : undefined;
+
+  const cardBorder = isComposite ? 'border-emerald-400/55' : meta.border;
+  const headerBadgeBg = isComposite
+    ? 'bg-gradient-to-br from-emerald-500/25 to-cyan-500/20 text-emerald-300 border-emerald-400/45'
+    : meta.badgeBg;
 
   return (
     <div
       style={minCardHeight ? { minHeight: minCardHeight } : undefined}
-      className={`group relative w-64 rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${meta.border} ${statusRing} ${
+      className={`group relative rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${
+        isComposite && (multiTargetPorts || multiSourcePorts) ? 'w-72' : 'w-64'
+      } ${cardBorder} ${statusRing} ${
         isDisabled ? 'border-dashed opacity-55 grayscale-[45%]' : ''
       }`}
     >
       {/* Top Floating Badges */}
+      {isComposite && !nodeData.isHighlighted && !isDisabled && runtime?.status !== 'running' && (
+        <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full border border-emerald-400/50 bg-emerald-950/95 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-300 shadow">
+          <Blocks className="h-2.5 w-2.5" /> Component
+        </span>
+      )}
       {nodeData.isHighlighted && (
         <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full bg-cyan-400 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow-lg shadow-cyan-500/40">
           ✦ Referenced
@@ -382,19 +524,44 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
         </span>
       )}
 
-      {/* Target Handle */}
-      {!isInputOnly && (
-        <Handle
-          type="target"
-          position={Position.Left}
-          className="!h-3 !w-3 !border-2 !border-slate-900 !bg-slate-400 hover:!bg-indigo-400"
-        />
-      )}
+      {/* Target Handles (Multi-Port for Composite Components, single default otherwise) */}
+      {!isInputOnly &&
+        (multiTargetPorts ? (
+          compInputPorts.map((port, idx, arr) => {
+            const pct = Math.round(((idx + 1) / (arr.length + 1)) * 100);
+            const dotCls = PORT_DOT_COLOR[port.color] ?? '!bg-indigo-400';
+            const txtCls = PORT_TEXT_COLOR[port.color] ?? 'text-indigo-300';
+            return (
+              <React.Fragment key={port.id}>
+                <Handle
+                  id={port.id}
+                  type="target"
+                  position={Position.Left}
+                  style={{ top: `${pct}%` }}
+                  className={`!h-3 !w-3 !border-2 !border-slate-900 ${dotCls}`}
+                />
+                <span
+                  style={{ top: `calc(${pct}% - 7px)` }}
+                  className={`pointer-events-none absolute left-2.5 max-w-[60px] truncate text-[9px] font-semibold uppercase ${txtCls}`}
+                >
+                  {port.label || port.id}
+                </span>
+              </React.Fragment>
+            );
+          })
+        ) : (
+          <Handle
+            id={isComposite ? compInputPorts[0]?.id : undefined}
+            type="target"
+            position={Position.Left}
+            className="!h-3 !w-3 !border-2 !border-slate-900 !bg-slate-400 hover:!bg-indigo-400"
+          />
+        ))}
 
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <div className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}>
+          <div className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${headerBadgeBg}`}>
             <Icon className="h-4 w-4" />
           </div>
           <div className="min-w-0">
@@ -412,7 +579,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               </span>
             </div>
             <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
-              {meta.title}
+              {isComposite ? `Component · ${def?.category ?? 'Action'}` : meta.title}
             </div>
           </div>
         </div>
@@ -423,7 +590,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           {runtime?.status === 'success' && <CheckCircle2 className="h-4 w-4 text-emerald-400" />}
           {runtime?.status === 'failed' && <XCircle className="h-4 w-4 text-rose-400" />}
 
-          {nodeData.onRunToNode && !isDisabled && (
+          {nodeData.onRunToNode && !isDisabled && !isCompInput && nodeData.nodeType !== 'component_output' && (
             <button
               type="button"
               title="Run up to this node (Debug)"
@@ -440,7 +607,11 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
       </div>
 
       {/* Body */}
-      <div className={`space-y-2 px-3 py-2.5 ${isSwitch ? 'pr-16' : ''}`}>
+      <div
+        className={`space-y-2 px-3 py-2.5 ${
+          isSwitch || multiSourcePorts || (isCompInput && cinPorts.length > 1) ? 'pr-16' : ''
+        } ${multiTargetPorts ? 'pl-14' : ''}`}
+      >
         <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
           {nodeData.nodeType === 'http_request' && (
             <span
@@ -449,6 +620,15 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               }`}
             >
               {String(nodeData.config?.method ?? 'POST')}
+            </span>
+          )}
+          {nodeData.nodeType === 'db_operation' && (
+            <span
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                DB_OP_COLORS[String(nodeData.config?.operation ?? 'select')] ?? DB_OP_COLORS.select
+              }`}
+            >
+              {String(nodeData.config?.operation ?? 'select').replace('_', ' ')}
             </span>
           )}
           <span className="truncate font-mono text-[11px] text-slate-300">
@@ -481,6 +661,20 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           >
             <Code2 className="h-3 w-3" />
             Open Code Editor ({nodeData.config?.language === 'python' ? 'PY' : 'JS'})
+          </button>
+        )}
+
+        {isComposite && def && nodeData.onOpenComponentSubgraph && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              nodeData.onOpenComponentSubgraph?.(def.id);
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+          >
+            <Blocks className="h-3 w-3" />
+            Edit Subgraph Inside
           </button>
         )}
 
@@ -596,11 +790,66 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
             }
           )}
         </>
+      ) : isComposite && multiSourcePorts ? (
+        <>
+          {compOutputPorts.map((port, idx, arr) => {
+            const pct = Math.round(((idx + 1) / (arr.length + 1)) * 100);
+            const dotCls = PORT_DOT_COLOR[port.color] ?? '!bg-indigo-400';
+            const txtCls = PORT_TEXT_COLOR[port.color] ?? 'text-indigo-300';
+            return (
+              <React.Fragment key={port.id}>
+                <Handle
+                  id={port.id}
+                  type="source"
+                  position={Position.Right}
+                  style={{ top: `${pct}%` }}
+                  className={`!h-3 !w-3 !border-2 !border-slate-900 ${dotCls}`}
+                />
+                <span
+                  style={{ top: `calc(${pct}% - 7px)` }}
+                  className={`pointer-events-none absolute right-2.5 max-w-[64px] truncate text-[9px] font-semibold uppercase ${txtCls}`}
+                >
+                  {port.label || port.id}
+                </span>
+              </React.Fragment>
+            );
+          })}
+        </>
+      ) : isCompInput && cinPorts.length > 1 ? (
+        <>
+          {cinPorts.map((port, idx, arr) => {
+            const pct = Math.round(((idx + 1) / (arr.length + 1)) * 100);
+            const dotCls = PORT_DOT_COLOR[port.color] ?? '!bg-cyan-400';
+            const txtCls = PORT_TEXT_COLOR[port.color] ?? 'text-cyan-300';
+            return (
+              <React.Fragment key={port.id}>
+                <Handle
+                  id={port.id}
+                  type="source"
+                  position={Position.Right}
+                  style={{ top: `${pct}%` }}
+                  className={`!h-3 !w-3 !border-2 !border-slate-900 ${dotCls}`}
+                />
+                <span
+                  style={{ top: `calc(${pct}% - 7px)` }}
+                  className={`pointer-events-none absolute right-2.5 max-w-[60px] truncate text-[9px] font-semibold uppercase ${txtCls}`}
+                >
+                  {port.label || port.id}
+                </span>
+              </React.Fragment>
+            );
+          })}
+        </>
       ) : !isOutputOnly ? (
         <Handle
+          id={isComposite ? compOutputPorts[0]?.id : isCompInput ? cinPorts[0]?.id : undefined}
           type="source"
           position={Position.Right}
-          className="!h-3 !w-3 !border-2 !border-slate-900 !bg-indigo-400"
+          className={`!h-3 !w-3 !border-2 !border-slate-900 ${
+            isComposite
+              ? PORT_DOT_COLOR[compOutputPorts[0]?.color ?? 'emerald'] ?? '!bg-emerald-400'
+              : '!bg-indigo-400'
+          }`}
         />
       ) : null}
     </div>

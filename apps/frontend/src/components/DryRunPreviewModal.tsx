@@ -17,6 +17,11 @@ const METHOD_BADGE: Record<string, string> = {
   PUT: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
   PATCH: 'bg-purple-500/20 text-purple-300 border-purple-500/40',
   DELETE: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+  'DB SELECT': 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+  'DB INSERT': 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+  'DB UPDATE': 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+  'DB DELETE': 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+  'DB RAW_SQL': 'bg-violet-500/20 text-violet-300 border-violet-500/40',
 };
 
 export function DryRunPreviewModal({
@@ -60,7 +65,7 @@ export function DryRunPreviewModal({
                 </span>
               </div>
               <div className="text-[11px] text-slate-400">
-                {workflowName} — Zero HTTP requests were sent. Inspect exact resolved URLs, headers, and JSON payloads below.
+                {workflowName} — Zero HTTP/DB mutations were executed. Inspect exact resolved URLs, parameterized SQL, headers, and payloads below.
               </div>
             </div>
           </div>

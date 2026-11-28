@@ -1,10 +1,13 @@
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
+  DbConnectionEnvConfigSchema,
   detectCandidateDataPaths,
   extractFieldsFromSample,
   type Connection,
   type ConnectionEnvConfig,
+  type ConnectionKind,
+  type DbConnectionEnvConfig,
   type EnvType,
   type HeaderEntry,
 } from '@api-ops/shared';
@@ -24,6 +27,28 @@ function parseDecryptedHeaders(encrypted: string, dataDir: string): HeaderEntry[
   }
 }
 
+function parseDecryptedDbConfig(
+  encrypted: string | null | undefined,
+  dataDir: string
+): DbConnectionEnvConfig | undefined {
+  if (!encrypted) return undefined;
+  try {
+    const raw = decryptText(encrypted, dataDir);
+    const parsed = JSON.parse(raw);
+    return DbConnectionEnvConfigSchema.parse(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
+function maskDbConfig(cfg: DbConnectionEnvConfig): DbConnectionEnvConfig {
+  return {
+    ...cfg,
+    password: cfg.password ? maskSecretValue(cfg.password) : '',
+    connectionString: cfg.connectionString ? maskSecretValue(cfg.connectionString) : '',
+  };
+}
+
 export async function listConnections(ctx: DbContext, maskSecrets = false): Promise<Connection[]> {
   const conns = await ctx.db.select().from(connections).all();
   const envRows = await ctx.db.select().from(connectionEnvs).all();
@@ -35,10 +60,13 @@ export async function listConnections(ctx: DbContext, maskSecrets = false): Prom
       ...h,
       value: maskSecrets && h.isSecret ? maskSecretValue(h.value) : h.value,
     }));
+    const rawDbCfg = parseDecryptedDbConfig(row.dbConfigEncrypted, ctx.dataDir);
+    const dbConfig = rawDbCfg ? (maskSecrets ? maskDbConfig(rawDbCfg) : rawDbCfg) : undefined;
     envMap.get(row.connectionId)!.set(row.env as EnvType, {
       env: row.env as EnvType,
       baseUrl: row.baseUrl,
       headers,
+      ...(dbConfig ? { dbConfig } : {}),
     });
   }
 
@@ -48,6 +76,7 @@ export async function listConnections(ctx: DbContext, maskSecrets = false): Prom
       id: c.id,
       name: c.name,
       description: c.description,
+      kind: (c.kind === 'database' ? 'database' : 'http') as ConnectionKind,
       envs: {
         DEV: byEnv?.get('DEV') ?? { env: 'DEV', baseUrl: '', headers: [] },
         UAT: byEnv?.get('UAT') ?? { env: 'UAT', baseUrl: '', headers: [] },
@@ -74,11 +103,16 @@ export async function saveConnection(
     id?: string;
     name: string;
     description?: string;
-    envs: Record<EnvType, { baseUrl: string; headers: HeaderEntry[] }>;
+    kind?: ConnectionKind;
+    envs: Record<
+      EnvType,
+      { baseUrl?: string; headers?: HeaderEntry[]; dbConfig?: DbConnectionEnvConfig }
+    >;
   }
 ): Promise<Connection> {
   const now = new Date().toISOString();
   const id = input.id ?? `conn_${nanoid(10)}`;
+  const kind: ConnectionKind = input.kind === 'database' ? 'database' : 'http';
 
   const existing = await ctx.db
     .select()
@@ -92,6 +126,7 @@ export async function saveConnection(
       .set({
         name: input.name,
         description: input.description ?? '',
+        kind,
         updatedAt: now,
       })
       .where(eq(connections.id, id))
@@ -103,6 +138,7 @@ export async function saveConnection(
         id,
         name: input.name,
         description: input.description ?? '',
+        kind,
         createdAt: now,
         updatedAt: now,
       })
@@ -113,6 +149,9 @@ export async function saveConnection(
     const envCfg = input.envs[env] ?? { baseUrl: '', headers: [] };
     const envId = `${id}_${env.toLowerCase()}`;
     const encryptedHeaders = encryptText(JSON.stringify(envCfg.headers ?? []), ctx.dataDir);
+    const encryptedDbConfig = envCfg.dbConfig
+      ? encryptText(JSON.stringify(DbConnectionEnvConfigSchema.parse(envCfg.dbConfig)), ctx.dataDir)
+      : null;
 
     const existingEnv = await ctx.db
       .select()
@@ -126,6 +165,7 @@ export async function saveConnection(
         .set({
           baseUrl: envCfg.baseUrl ?? '',
           headersEncrypted: encryptedHeaders,
+          dbConfigEncrypted: encryptedDbConfig,
           updatedAt: now,
         })
         .where(eq(connectionEnvs.id, envId))
@@ -139,6 +179,7 @@ export async function saveConnection(
           env,
           baseUrl: envCfg.baseUrl ?? '',
           headersEncrypted: encryptedHeaders,
+          dbConfigEncrypted: encryptedDbConfig,
           updatedAt: now,
         })
         .run();
@@ -146,6 +187,28 @@ export async function saveConnection(
   }
 
   return (await getConnectionById(ctx, id, false))!;
+}
+
+export async function resolveDbConnectionForExecution(
+  ctx: DbContext,
+  connectionId: string | undefined,
+  env: EnvType
+): Promise<{ connectionName: string; dbConfig: DbConnectionEnvConfig }> {
+  if (!connectionId) {
+    throw new Error('Database Operation node requires a Database Connection');
+  }
+  const conn = await getConnectionById(ctx, connectionId, false);
+  if (!conn) {
+    throw new Error(`Database Connection "${connectionId}" not found`);
+  }
+  if (conn.kind !== 'database') {
+    throw new Error(`Connection "${conn.name}" is an HTTP connection, not a Database connection`);
+  }
+  const dbConfig = conn.envs[env]?.dbConfig;
+  if (!dbConfig) {
+    throw new Error(`Database Connection "${conn.name}" has no configuration for environment ${env}`);
+  }
+  return { connectionName: conn.name, dbConfig };
 }
 
 export async function deleteConnection(ctx: DbContext, id: string): Promise<boolean> {

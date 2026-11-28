@@ -6,7 +6,10 @@ import {
   analyzeLoopScopes,
   applyFieldMappings,
   CodeNodeConfigSchema,
+  ComponentInputConfigSchema,
+  ComponentOutputConfigSchema,
   CustomNodeInstanceConfigSchema,
+  DbOperationConfigSchema,
   deriveFlowOutput,
   evaluateIfCondition,
   evaluateSwitchNode,
@@ -15,6 +18,7 @@ import {
   FieldMapperConfigSchema,
   HttpRequestConfigSchema,
   IfConditionConfigSchema,
+  isMutatingDbOperation,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
@@ -28,6 +32,10 @@ import {
   WaitConfigSchema,
   type ActiveExecutionSnapshot,
   type ActiveTasksStreamEvent,
+  type CustomNodeDefinition,
+  type DbDialect,
+  type DbOperationConfig,
+  type DbOperationType,
   type EnvType,
   type ExecutionDetail,
   type ExecutionItemLog,
@@ -44,12 +52,18 @@ import {
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import {
+  customNodes as customNodesTable,
   executionItemLogs,
   executionNodeRuns,
   executions,
   workflows,
 } from '../db/schema.js';
-import { buildFullUrl, resolveConnectionForExecution } from '../services/connectionService.js';
+import {
+  buildFullUrl,
+  resolveConnectionForExecution,
+  resolveDbConnectionForExecution,
+} from '../services/connectionService.js';
+import { buildParameterizedSql, executeSqlAgainstDatabase } from '../services/dbDriverService.js';
 import { runUserCode } from '../services/codeRunner.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateExportReport } from '../services/excelService.js';
@@ -395,6 +409,18 @@ function summarizeDataPreview(val: unknown): string {
     if (typeof o.method === 'string' && o.status !== undefined) {
       return `${o.method} → HTTP ${o.status ?? 'ERR'}`;
     }
+    if (typeof o.operation === 'string' && typeof o.dialect === 'string') {
+      const opTag = `DB ${o.operation.toUpperCase()}`;
+      const tbl = typeof o.table === 'string' && o.table ? ` ${o.table}` : '';
+      const cnt =
+        typeof o.affectedRows === 'number' && o.operation !== 'select'
+          ? `${o.affectedRows} affected`
+          : `${Number(o.rowCount ?? 0)} row(s)`;
+      return `${opTag}${tbl} · ${cnt}`;
+    }
+    if (Array.isArray(o.activePorts) && typeof o.componentName === 'string') {
+      return `${o.componentName} → [${(o.activePorts as string[]).join(', ')}]`;
+    }
     if (Array.isArray(o.items)) {
       const first = o.items[0];
       const firstHint = first ? summarizeDataPreview(first) : '';
@@ -500,11 +526,18 @@ function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']):
   return ordered;
 }
 
+export interface ProdRiskAction {
+  nodeId: string;
+  label: string;
+  method: string;
+  path: string;
+}
+
 export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targetNodeId?: string) {
   if (mode === 'dry_run') {
     return {
       hasMutatingRequests: false,
-      mutatingActions: [],
+      mutatingActions: [] as ProdRiskAction[],
       estimatedRows: 0,
     };
   }
@@ -515,11 +548,35 @@ export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targe
     const ancestors = getUpstreamAncestors(graph, targetNodeId);
     activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
   }
-  const mutatingNodes = graph.nodes.filter((n) => {
-    if (!activeIds.has(n.id) || n.type !== 'http_request') return false;
-    const cfg = HttpRequestConfigSchema.parse(n.data.config);
-    return ['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method);
-  });
+
+  const mutatingActions: ProdRiskAction[] = [];
+  for (const n of graph.nodes) {
+    if (!activeIds.has(n.id)) continue;
+    if (n.type === 'http_request') {
+      const cfg = HttpRequestConfigSchema.parse(n.data.config);
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method)) {
+        mutatingActions.push({
+          nodeId: n.id,
+          label: n.data.label,
+          method: cfg.method,
+          path: cfg.path,
+        });
+      }
+    } else if (n.type === 'db_operation') {
+      const cfg = DbOperationConfigSchema.parse(n.data.config);
+      if (isMutatingDbOperation(cfg)) {
+        mutatingActions.push({
+          nodeId: n.id,
+          label: n.data.label,
+          method: `DB ${cfg.operation.toUpperCase()}`,
+          path:
+            cfg.operation === 'raw_sql'
+              ? cfg.rawSql.replace(/\s+/g, ' ').slice(0, 64)
+              : cfg.table || '(table)',
+        });
+      }
+    }
+  }
 
   const excelNode = graph.nodes.find((n) => activeIds.has(n.id) && n.type === 'excel_input');
   let estimatedRows = 1;
@@ -529,13 +586,133 @@ export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targe
   }
 
   return {
-    hasMutatingRequests: mutatingNodes.length > 0,
-    mutatingActions: mutatingNodes.map((n) => {
-      const cfg = HttpRequestConfigSchema.parse(n.data.config);
-      return { nodeId: n.id, label: n.data.label, method: cfg.method, path: cfg.path };
-    }),
+    hasMutatingRequests: mutatingActions.length > 0,
+    mutatingActions,
     estimatedRows,
   };
+}
+
+/**
+ * Deep async PROD risk inspector: inspects top-level HTTP & DB mutations AND
+ * recursively inspects inside every Composite Component's `subGraph` so mutating
+ * actions can never be hidden inside a Component to bypass the PROD 409 guard.
+ */
+export async function inspectProdRiskDeep(
+  ctx: DbContext,
+  graph: WorkflowGraph,
+  mode: ExecutionMode,
+  targetNodeId?: string
+): Promise<{
+  hasMutatingRequests: boolean;
+  mutatingActions: ProdRiskAction[];
+  estimatedRows: number;
+}> {
+  const base = inspectProdRisk(graph, mode, targetNodeId);
+  if (mode === 'dry_run') return base;
+
+  let activeIds = new Set(
+    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
+  );
+  if (mode === 'run_to_node' && targetNodeId) {
+    const ancestors = getUpstreamAncestors(graph, targetNodeId);
+    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
+  }
+
+  const actions: ProdRiskAction[] = [...base.mutatingActions];
+
+  const scanCompositeGraph = async (
+    subGraph: WorkflowGraph,
+    labelPrefix: string,
+    visitedIds: Set<string>,
+    depth: number
+  ) => {
+    if (depth > 6) return;
+    for (const inner of subGraph.nodes) {
+      if (inner.type === 'sticky_note' || inner.data.disabled) continue;
+      if (inner.type === 'http_request') {
+        const cfg = HttpRequestConfigSchema.parse(inner.data.config);
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method)) {
+          actions.push({
+            nodeId: `${labelPrefix}:${inner.id}`,
+            label: `${labelPrefix} › ${inner.data.label}`,
+            method: cfg.method,
+            path: cfg.path,
+          });
+        }
+      } else if (inner.type === 'db_operation') {
+        const cfg = DbOperationConfigSchema.parse(inner.data.config);
+        if (isMutatingDbOperation(cfg)) {
+          actions.push({
+            nodeId: `${labelPrefix}:${inner.id}`,
+            label: `${labelPrefix} › ${inner.data.label}`,
+            method: `DB ${cfg.operation.toUpperCase()}`,
+            path:
+              cfg.operation === 'raw_sql'
+                ? cfg.rawSql.replace(/\s+/g, ' ').slice(0, 64)
+                : cfg.table || '(table)',
+          });
+        }
+      } else if (inner.type === 'custom_node') {
+        const inst = CustomNodeInstanceConfigSchema.parse(inner.data.config);
+        if (inst.customNodeId && !visitedIds.has(inst.customNodeId)) {
+          const def = await getCustomNodeById(ctx, inst.customNodeId);
+          if (def?.kind === 'composite' && def.subGraph) {
+            const nextVisited = new Set(visitedIds);
+            nextVisited.add(def.id);
+            await scanCompositeGraph(
+              def.subGraph,
+              `${labelPrefix} › ${inner.data.label}`,
+              nextVisited,
+              depth + 1
+            );
+          }
+        }
+      }
+    }
+  };
+
+  for (const n of graph.nodes) {
+    if (!activeIds.has(n.id) || n.type !== 'custom_node') continue;
+    const inst = CustomNodeInstanceConfigSchema.parse(n.data.config);
+    if (!inst.customNodeId) continue;
+    const def = await getCustomNodeById(ctx, inst.customNodeId);
+    if (def?.kind === 'composite' && def.subGraph) {
+      await scanCompositeGraph(def.subGraph, n.data.label, new Set([def.id]), 1);
+    }
+  }
+
+  return {
+    hasMutatingRequests: actions.length > 0,
+    mutatingActions: actions,
+    estimatedRows: base.estimatedRows,
+  };
+}
+
+async function assertCustomNodesApprovedRecursive(
+  ctx: DbContext,
+  graph: WorkflowGraph,
+  visited = new Set<string>(),
+  depth = 0
+): Promise<void> {
+  if (depth > 8) return;
+  for (const n of graph.nodes) {
+    if (n.type !== 'custom_node' || n.data.disabled) continue;
+    const cfg = CustomNodeInstanceConfigSchema.parse(n.data.config);
+    if (!cfg.customNodeId || visited.has(cfg.customNodeId)) continue;
+    visited.add(cfg.customNodeId);
+    const def = await getCustomNodeById(ctx, cfg.customNodeId);
+    if (!def) {
+      throw new Error(`Custom node "${cfg.customNodeId}" not found.`);
+    }
+    if (def.reviewStatus !== 'approved') {
+      throw new Error(
+        `Custom node "${def.name}" is "${def.reviewStatus}" and cannot run on PROD until approved by a human.`
+      );
+    }
+    if (def.kind === 'composite' && def.subGraph) {
+      await assertCustomNodesApprovedRecursive(ctx, def.subGraph, visited, depth + 1);
+    }
+  }
 }
 
 export async function startWorkflowExecution(
@@ -554,34 +731,19 @@ export async function startWorkflowExecution(
 
   const graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
 
-  // Guardrail: Unapproved AI Draft workflows or unapproved Custom Nodes cannot run on PROD!
+  // Guardrail: Unapproved AI Draft workflows or unapproved Custom Nodes (including nested Composites) cannot run on PROD!
   if (params.env === 'PROD') {
     if (wfRow.reviewStatus !== 'approved') {
       throw new Error(
         `Workflow "${wfRow.name}" is currently "${wfRow.reviewStatus}" and cannot run on PROD until approved by a human.`
       );
     }
-    for (const n of graph.nodes) {
-      if (n.type === 'custom_node') {
-        const cfg = CustomNodeInstanceConfigSchema.parse(n.data.config);
-        if (cfg.customNodeId) {
-          const def = await getCustomNodeById(ctx, cfg.customNodeId);
-          if (!def) {
-            throw new Error(`Custom node "${cfg.customNodeId}" not found.`);
-          }
-          if (def.reviewStatus !== 'approved') {
-            throw new Error(
-              `Custom node "${def.name}" is "${def.reviewStatus}" and cannot run on PROD until approved by a human.`
-            );
-          }
-        }
-      }
-    }
+    await assertCustomNodesApprovedRecursive(ctx, graph);
   }
 
-  // Enforce PROD confirmation on backend as well (skip for dry_run since no HTTP requests are sent)
+  // Enforce PROD confirmation on backend as well (skip for dry_run since no HTTP/DB requests are sent)
   if (params.env === 'PROD' && !params.confirmProd && params.mode !== 'dry_run') {
-    const risk = inspectProdRisk(graph, params.mode, params.targetNodeId);
+    const risk = await inspectProdRiskDeep(ctx, graph, params.mode, params.targetNodeId);
     if (risk.hasMutatingRequests) {
       const err = new Error('Production execution requires explicit confirmation') as Error & {
         statusCode?: number;
@@ -1073,6 +1235,727 @@ async function executeHttpRequestNode(
   return lastResult;
 }
 
+interface DbOperationExecOutput {
+  ok: boolean;
+  operation: DbOperationType;
+  dialect: DbDialect;
+  table: string;
+  sql: string;
+  params: unknown[];
+  rows: Record<string, unknown>[];
+  items: Record<string, unknown>[];
+  item: Record<string, unknown> | null;
+  rowCount: number;
+  affectedRows: number;
+  lastInsertId: string | number | null;
+  durationMs: number;
+  error: string | null;
+  _dryRun?: boolean;
+}
+
+async function executeDbOperationNode(
+  ctx: DbContext,
+  node: WorkflowNode,
+  env: EnvType,
+  runtimeContext: Record<string, unknown>,
+  signal: AbortSignal,
+  dryRun = false
+): Promise<DbOperationExecOutput> {
+  const cfg: DbOperationConfig = DbOperationConfigSchema.parse(node.data.config);
+  const started = Date.now();
+  let dialect: DbDialect = 'sqlite';
+  let table = cfg.table || '';
+  let sql = '';
+  let params: unknown[] = [];
+
+  try {
+    const { dbConfig } = await resolveDbConnectionForExecution(ctx, cfg.connectionId, env);
+    dialect = dbConfig.dialect;
+    const built = buildParameterizedSql(cfg, dialect, runtimeContext);
+    table = built.table;
+    sql = built.sql;
+    params = built.params;
+
+    if (dryRun) {
+      return {
+        ok: true,
+        operation: cfg.operation,
+        dialect,
+        table,
+        sql,
+        params,
+        rows: [],
+        items: [],
+        item: null,
+        rowCount: 0,
+        affectedRows: 0,
+        lastInsertId: null,
+        durationMs: 0,
+        error: null,
+        _dryRun: true,
+      };
+    }
+
+    const res = await executeSqlAgainstDatabase(dbConfig, sql, params, {
+      dataDir: ctx.dataDir,
+      timeoutMs: cfg.timeoutMs,
+      returnsRows: built.returnsRows,
+      signal,
+    });
+
+    return {
+      ok: true,
+      operation: cfg.operation,
+      dialect,
+      table,
+      sql,
+      params,
+      rows: res.rows,
+      items: res.rows,
+      item: res.rows[0] ?? null,
+      rowCount: res.rowCount,
+      affectedRows: res.affectedRows,
+      lastInsertId: res.lastInsertId,
+      durationMs: res.durationMs,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      operation: cfg.operation,
+      dialect,
+      table,
+      sql,
+      params,
+      rows: [],
+      items: [],
+      item: null,
+      rowCount: 0,
+      affectedRows: 0,
+      lastInsertId: null,
+      durationMs: Date.now() - started,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function dbOutToStepLog(
+  node: WorkflowNode,
+  dbOut: DbOperationExecOutput,
+  componentPath?: string
+): ExecutionStepLog {
+  return {
+    nodeId: node.id,
+    nodeLabel: componentPath ? `${componentPath} › ${node.data.label}` : node.data.label,
+    nodeType: 'db_operation',
+    ok: dbOut.ok,
+    httpMethod: `DB ${dbOut.operation.toUpperCase()}`,
+    requestUrl: `${dbOut.dialect}://${dbOut.table}`,
+    maskedHeaders: null,
+    requestBody: { sql: dbOut.sql, params: dbOut.params },
+    httpStatus: dbOut.ok ? 200 : 500,
+    responseBody: {
+      rowCount: dbOut.rowCount,
+      affectedRows: dbOut.affectedRows,
+      lastInsertId: dbOut.lastInsertId,
+      rows: dbOut.rows.slice(0, 20),
+      ...(dbOut._dryRun ? { _dryRun: true } : {}),
+    },
+    errorMessage: dbOut.error,
+    durationMs: dbOut.durationMs,
+    dbDialect: dbOut.dialect,
+    dbOperation: dbOut.operation,
+    dbTable: dbOut.table,
+    sql: dbOut.sql,
+    affectedRows: dbOut.affectedRows,
+    componentPath: componentPath ?? null,
+  };
+}
+
+const MAX_COMPONENT_DEPTH = 6;
+
+export interface CompositeComponentExecResult {
+  ok: boolean;
+  componentId: string;
+  componentName: string;
+  activePorts: string[];
+  portOutputs: Record<string, unknown>;
+  primaryOutput: unknown;
+  item: unknown;
+  result: unknown;
+  items: unknown[];
+  rows: unknown[];
+  steps: ExecutionStepLog[];
+  stepsCount: number;
+  innerNodeOutputs: Record<string, unknown>;
+  durationMs: number;
+  error: string | null;
+}
+
+async function executeCompositeComponentNode(
+  ctx: DbContext,
+  def: CustomNodeDefinition,
+  options: {
+    env: EnvType;
+    dryRun: boolean;
+    signal: AbortSignal;
+    inputValue: unknown;
+    portInputs: Record<string, unknown>;
+    resolvedParams: Record<string, unknown>;
+    originalRow: Record<string, unknown> | null;
+    componentPath: string;
+    visitedComponentIds: Set<string>;
+    depth: number;
+  }
+): Promise<CompositeComponentExecResult> {
+  const started = Date.now();
+  if (options.depth > MAX_COMPONENT_DEPTH) {
+    throw new Error(
+      `Maximum composite component nesting depth (${MAX_COMPONENT_DEPTH}) exceeded at "${def.name}"`
+    );
+  }
+  if (options.visitedComponentIds.has(def.id)) {
+    throw new Error(
+      `Circular composite component reference detected: "${def.name}" (${def.id}) references itself`
+    );
+  }
+
+  const subGraph = def.subGraph;
+  if (!subGraph || subGraph.nodes.length === 0) {
+    const defaultPort = def.outputPorts[0]?.id ?? 'out';
+    return {
+      ok: true,
+      componentId: def.id,
+      componentName: def.name,
+      activePorts: [defaultPort],
+      portOutputs: { [defaultPort]: options.inputValue },
+      primaryOutput: options.inputValue,
+      item: options.inputValue,
+      result: options.inputValue,
+      items: options.inputValue !== undefined ? [options.inputValue] : [],
+      rows: options.inputValue !== undefined ? [options.inputValue] : [],
+      steps: [],
+      stepsCount: 0,
+      innerNodeOutputs: {},
+      durationMs: Date.now() - started,
+      error: null,
+    };
+  }
+
+  const nextVisited = new Set(options.visitedComponentIds);
+  nextVisited.add(def.id);
+
+  const subNodes = subGraph.nodes.filter((n) => n.type !== 'sticky_note');
+  const subNodeIds = new Set(subNodes.map((n) => n.id));
+  const subEdges = subGraph.edges.filter(
+    (e) => subNodeIds.has(e.source) && subNodeIds.has(e.target)
+  );
+  const subNodeById = new Map(subNodes.map((n) => [n.id, n]));
+  const subNumMap = resolveNodeNumbers(
+    subNodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      position: n.position,
+      nodeNumber: n.data.nodeNumber,
+    })),
+    subEdges
+  );
+  const orderedSubNodes = topologicalOrder(subNodes, subEdges);
+
+  const subOutputs: Record<string, unknown> = {};
+  const subDollarNode: Record<string, unknown> = {};
+  const subFlowOutputs = new Map<string, unknown>();
+  const subSkipped = new Set<string>();
+  const subDisabledEdges = new Set<string>();
+  const localSteps: ExecutionStepLog[] = [];
+  const portOutputs: Record<string, unknown> = {};
+  const activePorts: string[] = [];
+
+  let lastExecutedOutput: unknown = options.inputValue;
+  let lastError: string | null = null;
+  let hadStepFailure = false;
+
+  const getSubEdgeFlow = (edge: WorkflowGraph['edges'][number]): unknown => {
+    if (edge.sourceHandle && subFlowOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
+      return subFlowOutputs.get(`${edge.source}::${edge.sourceHandle}`);
+    }
+    return subFlowOutputs.get(edge.source);
+  };
+
+  const recordSubOut = (sNode: WorkflowNode, outVal: unknown, flowVal: unknown) => {
+    subOutputs[sNode.id] = outVal;
+    subDollarNode[sNode.id] = outVal;
+    subDollarNode[sNode.data.label] = outVal;
+    subDollarNode[`#${subNumMap[sNode.id]}`] = outVal;
+    subFlowOutputs.set(sNode.id, flowVal);
+    lastExecutedOutput = outVal;
+  };
+
+  const buildSubContext = (flowInput: unknown): Record<string, unknown> => ({
+    ...subOutputs,
+    $node: subDollarNode,
+    params: options.resolvedParams,
+    ports: options.portInputs,
+    input: flowInput,
+    $input: flowInput,
+    loop: {
+      item: options.inputValue,
+      index: 0,
+      rowNumber: 1,
+      total: 1,
+      originalRow: options.originalRow ?? options.inputValue,
+    },
+  });
+
+  for (const sNode of orderedSubNodes) {
+    if (options.signal.aborted) break;
+    if (subSkipped.has(sNode.id)) continue;
+
+    const incoming = subEdges.filter((e) => e.target === sNode.id);
+    const activeIncoming = incoming.filter(
+      (e) => !subSkipped.has(e.source) && !subDisabledEdges.has(e.id)
+    );
+    if (incoming.length > 0 && activeIncoming.length === 0) {
+      subSkipped.add(sNode.id);
+      continue;
+    }
+
+    const primaryEdge = activeIncoming[0];
+    const stepInput = primaryEdge ? getSubEdgeFlow(primaryEdge) : options.inputValue;
+    const subCtx = buildSubContext(stepInput);
+
+    if (sNode.data.disabled) {
+      recordSubOut(sNode, stepInput ?? { muted: true }, stepInput);
+      continue;
+    }
+
+    if (sNode.data.pinnedOutput !== undefined && options.env !== 'PROD') {
+      const pinned = sNode.data.pinnedOutput;
+      recordSubOut(sNode, pinned, deriveFlowOutput(sNode.type, pinned, { insideLoop: true }));
+      continue;
+    }
+
+    switch (sNode.type) {
+      case 'component_input': {
+        const baseObj =
+          options.inputValue &&
+          typeof options.inputValue === 'object' &&
+          !Array.isArray(options.inputValue)
+            ? (options.inputValue as Record<string, unknown>)
+            : {};
+        const cinOut = {
+          ...baseObj,
+          input: options.inputValue,
+          item: options.inputValue,
+          ports: options.portInputs,
+          params: options.resolvedParams,
+        };
+        recordSubOut(sNode, cinOut, options.inputValue);
+        for (const p of def.inputPorts) {
+          const pVal =
+            p.id in options.portInputs ? options.portInputs[p.id] : options.inputValue;
+          subFlowOutputs.set(`${sNode.id}::${p.id}`, pVal);
+        }
+        break;
+      }
+
+      case 'component_output': {
+        const outCfg = ComponentOutputConfigSchema.parse(sNode.data.config);
+        const expr = outCfg.outputExpression?.trim() || '{{input}}';
+        let outVal = resolveTemplatePreservingType(expr, subCtx);
+        if (outVal === undefined) outVal = stepInput;
+        const pId = outCfg.portId?.trim() || def.outputPorts[0]?.id || 'out';
+        portOutputs[pId] = outVal;
+        if (!activePorts.includes(pId)) activePorts.push(pId);
+        recordSubOut(sNode, { portId: pId, output: outVal }, outVal);
+        break;
+      }
+
+      case 'manual_form': {
+        const cfg = ManualFormConfigSchema.parse(sNode.data.config);
+        let record: Record<string, unknown> = {};
+        if (cfg.mode === 'json') {
+          record = JSON.parse(cfg.rawJson || '{}') as Record<string, unknown>;
+        } else {
+          for (const f of cfg.fields) {
+            if (!f.name.trim()) continue;
+            if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
+            else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
+            else record[f.name] = f.value;
+          }
+        }
+        const mfOut = { ...record, item: record, items: [record], rows: [record] };
+        recordSubOut(sNode, mfOut, record);
+        break;
+      }
+
+      case 'set_fields': {
+        const sfCfg = SetFieldsConfigSchema.parse(sNode.data.config);
+        const sfOut = applySetFields(sfCfg, stepInput, subCtx);
+        recordSubOut(sNode, sfOut, sfOut);
+        break;
+      }
+
+      case 'field_mapper': {
+        const fmCfg = FieldMapperConfigSchema.parse(sNode.data.config);
+        const srcRow: Record<string, unknown> =
+          stepInput && typeof stepInput === 'object' && !Array.isArray(stepInput)
+            ? (stepInput as Record<string, unknown>)
+            : { value: stepInput };
+        const mapped = applyFieldMappings([srcRow], fmCfg);
+        const firstMapped = mapped.items[0] ?? {};
+        const fmOut = { ...firstMapped, item: firstMapped, items: mapped.items };
+        recordSubOut(sNode, fmOut, firstMapped);
+        break;
+      }
+
+      case 'if_condition': {
+        const ifCfg = IfConditionConfigSchema.parse(sNode.data.config);
+        const passed = evaluateIfCondition(ifCfg, subCtx);
+        const branch: 'true' | 'false' = passed ? 'true' : 'false';
+        recordSubOut(sNode, { passed, branch }, stepInput);
+        const disabledHandle = passed ? 'false' : 'true';
+        for (const e of subEdges) {
+          if (e.source === sNode.id && e.sourceHandle === disabledHandle) {
+            subDisabledEdges.add(e.id);
+          }
+        }
+        break;
+      }
+
+      case 'switch': {
+        const swCfg = SwitchConfigSchema.parse(sNode.data.config);
+        const swRes = evaluateSwitchNode(swCfg, subCtx);
+        recordSubOut(sNode, swRes, stepInput);
+        for (const e of subEdges) {
+          if (e.source === sNode.id && (e.sourceHandle || 'default') !== swRes.matchedHandle) {
+            subDisabledEdges.add(e.id);
+          }
+        }
+        break;
+      }
+
+      case 'wait': {
+        const wCfg = WaitConfigSchema.parse(sNode.data.config);
+        const waitMs = options.dryRun ? 0 : wCfg.delayMs;
+        if (waitMs > 0) await sleep(waitMs, options.signal);
+        recordSubOut(sNode, { waitedMs: waitMs, note: wCfg.note }, stepInput);
+        break;
+      }
+
+      case 'code': {
+        const codeCfg = CodeNodeConfigSchema.parse(sNode.data.config);
+        const codeRes = await runUserCode({
+          language: codeCfg.language,
+          mode: 'per_item',
+          singleItemMode: true,
+          code: codeCfg.code,
+          timeoutMs: codeCfg.timeoutMs,
+          item: stepInput,
+          index: 0,
+          originalRow: options.originalRow,
+          params: options.resolvedParams,
+          nodes: subCtx,
+          context: subCtx,
+          signal: options.signal,
+        });
+        const resObj =
+          codeRes.result !== null &&
+          typeof codeRes.result === 'object' &&
+          !Array.isArray(codeRes.result)
+            ? (codeRes.result as Record<string, unknown>)
+            : {};
+        recordSubOut(
+          sNode,
+          { ...resObj, item: codeRes.result, result: codeRes.result, logs: codeRes.logs },
+          codeRes.result
+        );
+        break;
+      }
+
+      case 'http_request': {
+        const res = await executeHttpRequestNode(
+          ctx,
+          sNode,
+          options.env,
+          subCtx,
+          options.signal,
+          options.dryRun
+        );
+        const httpOut = {
+          ok: res.ok,
+          status: res.status,
+          body: res.body,
+          headers: res.headers,
+          durationMs: res.durationMs,
+          url: res.url,
+          method: res.method,
+          error: res.errorMessage,
+        };
+        recordSubOut(sNode, httpOut, httpOut);
+        localSteps.push({
+          nodeId: sNode.id,
+          nodeLabel: `${options.componentPath} › ${sNode.data.label}`,
+          nodeType: 'http_request',
+          ok: res.ok,
+          httpMethod: res.method,
+          requestUrl: res.url,
+          maskedHeaders: res.maskedHeaders,
+          requestBody: res.requestBody ?? null,
+          httpStatus: res.status,
+          responseBody: res.body ?? null,
+          errorMessage: res.errorMessage,
+          durationMs: res.durationMs,
+          componentPath: options.componentPath,
+        });
+        if (!res.ok) {
+          hadStepFailure = true;
+          lastError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
+        }
+        break;
+      }
+
+      case 'db_operation': {
+        const dbOut = await executeDbOperationNode(
+          ctx,
+          sNode,
+          options.env,
+          subCtx,
+          options.signal,
+          options.dryRun
+        );
+        recordSubOut(sNode, dbOut, dbOut);
+        localSteps.push(dbOutToStepLog(sNode, dbOut, options.componentPath));
+        if (!dbOut.ok) {
+          hadStepFailure = true;
+          lastError = dbOut.error ?? 'Database operation failed';
+        }
+        break;
+      }
+
+      case 'merge': {
+        const mCfg = MergeConfigSchema.parse(sNode.data.config);
+        const extra: Record<string, unknown> = {};
+        for (const ef of mCfg.extraFields) {
+          if (ef.key.trim()) {
+            extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, subCtx);
+          }
+        }
+        const merged = {
+          ...(mCfg.includeOriginalRow && options.originalRow ? options.originalRow : {}),
+          ...extra,
+          status: hadStepFailure ? 'failed' : 'success',
+        };
+        recordSubOut(sNode, merged, merged);
+        break;
+      }
+
+      case 'custom_node': {
+        const instCfg = CustomNodeInstanceConfigSchema.parse(sNode.data.config);
+        if (!instCfg.customNodeId) {
+          throw new Error(`Nested custom node "${sNode.data.label}" is unbound`);
+        }
+        const nestedDef = await getCustomNodeById(ctx, instCfg.customNodeId);
+        if (!nestedDef) {
+          throw new Error(`Nested custom node "${instCfg.customNodeId}" not found`);
+        }
+        const nestedParams = resolveCustomNodeParams(
+          nestedDef.paramsSchema,
+          instCfg.params ?? {},
+          subCtx
+        );
+
+        if (nestedDef.kind === 'composite') {
+          const nestedPortInputs: Record<string, unknown> = {};
+          for (const e of activeIncoming) {
+            const pId = e.targetHandle || nestedDef.inputPorts[0]?.id || 'in';
+            nestedPortInputs[pId] = getSubEdgeFlow(e);
+          }
+          const defaultInPort = nestedDef.inputPorts[0]?.id || 'in';
+          if (!(defaultInPort in nestedPortInputs)) {
+            nestedPortInputs[defaultInPort] = stepInput;
+          }
+
+          const nestedRes = await executeCompositeComponentNode(ctx, nestedDef, {
+            env: options.env,
+            dryRun: options.dryRun,
+            signal: options.signal,
+            inputValue: nestedPortInputs[defaultInPort] ?? stepInput,
+            portInputs: nestedPortInputs,
+            resolvedParams: nestedParams,
+            originalRow: options.originalRow,
+            componentPath: `${options.componentPath} › ${sNode.data.label}`,
+            visitedComponentIds: nextVisited,
+            depth: options.depth + 1,
+          });
+          localSteps.push(...nestedRes.steps);
+          recordSubOut(sNode, nestedRes, nestedRes.primaryOutput);
+          for (const [pId, pVal] of Object.entries(nestedRes.portOutputs)) {
+            subFlowOutputs.set(`${sNode.id}::${pId}`, pVal);
+          }
+          // Prune inactive output handles of the nested component
+          for (const e of subEdges) {
+            if (
+              e.source === sNode.id &&
+              e.sourceHandle &&
+              !nestedRes.activePorts.includes(e.sourceHandle)
+            ) {
+              subDisabledEdges.add(e.id);
+            }
+          }
+          if (!nestedRes.ok) {
+            hadStepFailure = true;
+            lastError = nestedRes.error ?? `Nested component "${nestedDef.name}" failed`;
+          }
+        } else {
+          const codeRes = await runUserCode({
+            language: nestedDef.language,
+            mode: 'per_item',
+            singleItemMode: true,
+            code: nestedDef.code,
+            timeoutMs: nestedDef.timeoutMs,
+            item: stepInput,
+            index: 0,
+            originalRow: options.originalRow,
+            params: nestedParams,
+            nodes: subCtx,
+            context: subCtx,
+            signal: options.signal,
+          });
+          const resObj =
+            codeRes.result !== null &&
+            typeof codeRes.result === 'object' &&
+            !Array.isArray(codeRes.result)
+              ? (codeRes.result as Record<string, unknown>)
+              : {};
+          recordSubOut(
+            sNode,
+            { ...resObj, item: codeRes.result, result: codeRes.result, logs: codeRes.logs },
+            codeRes.result
+          );
+        }
+        break;
+      }
+
+      default: {
+        // Any non-standard node inside composite simply forwards stepInput
+        if (subNodeById.has(sNode.id)) {
+          recordSubOut(sNode, stepInput, stepInput);
+        }
+        break;
+      }
+    }
+  }
+
+  // If no component_output was executed, emit on the first defined output port with lastExecutedOutput
+  const hasExplicitOutputs = subNodes.some((n) => n.type === 'component_output');
+  if (!hasExplicitOutputs && activePorts.length === 0) {
+    const defaultOut = def.outputPorts[0]?.id ?? 'out';
+    activePorts.push(defaultOut);
+    portOutputs[defaultOut] = lastExecutedOutput;
+  }
+
+  const firstActivePort = activePorts[0];
+  const primaryOutput =
+    firstActivePort !== undefined ? portOutputs[firstActivePort] : lastExecutedOutput;
+  const primaryAsList = Array.isArray(primaryOutput)
+    ? primaryOutput
+    : primaryOutput !== undefined && primaryOutput !== null
+      ? [primaryOutput]
+      : [];
+
+  // Determine overall `ok`: if a failure occurred and either no port fired OR only an `error` port fired
+  const onlyErrorPortFired =
+    activePorts.length > 0 && activePorts.every((p) => p.toLowerCase() === 'error');
+  const ok = !hadStepFailure || (activePorts.length > 0 && !onlyErrorPortFired);
+
+  return {
+    ok,
+    componentId: def.id,
+    componentName: def.name,
+    activePorts,
+    portOutputs,
+    primaryOutput,
+    item: primaryOutput,
+    result: primaryOutput,
+    items: primaryAsList,
+    rows: primaryAsList,
+    steps: localSteps,
+    stepsCount: localSteps.length,
+    innerNodeOutputs: subOutputs,
+    durationMs: Date.now() - started,
+    error: ok ? null : lastError,
+  };
+}
+
+export async function testCompositeCustomNode(
+  ctx: DbContext,
+  def: CustomNodeDefinition,
+  options?: {
+    sampleInput?: unknown[];
+    params?: Record<string, unknown>;
+    env?: EnvType;
+    dryRun?: boolean;
+  }
+) {
+  const sampleArr = options?.sampleInput ?? def.sampleInput ?? [{}];
+  const sampleItem = Array.isArray(sampleArr) && sampleArr.length > 0 ? sampleArr[0] : {};
+  const resolvedParams = resolveCustomNodeParams(def.paramsSchema, options?.params ?? {}, {});
+  const defaultInPort = def.inputPorts[0]?.id ?? 'in';
+  const controller = new AbortController();
+
+  const compRes = await executeCompositeComponentNode(ctx, def, {
+    env: options?.env ?? 'DEV',
+    dryRun: Boolean(options?.dryRun),
+    signal: controller.signal,
+    inputValue: sampleItem,
+    portInputs: { [defaultInPort]: sampleItem },
+    resolvedParams,
+    originalRow:
+      sampleItem && typeof sampleItem === 'object' && !Array.isArray(sampleItem)
+        ? (sampleItem as Record<string, unknown>)
+        : null,
+    componentPath: def.name,
+    visitedComponentIds: new Set(),
+    depth: 0,
+  });
+
+  const logs = compRes.steps.map(
+    (s) =>
+      `[${s.ok ? 'OK' : 'FAIL'}] ${s.nodeLabel}: ${s.httpMethod ?? ''} ${s.requestUrl ?? ''} (${s.durationMs}ms)${s.errorMessage ? ` — ${s.errorMessage}` : ''}`
+  );
+  if (compRes.activePorts.length > 0) {
+    logs.push(`Active Output Port(s): ${compRes.activePorts.join(', ')}`);
+  }
+
+  const savedTestRecord = {
+    testedAt: new Date().toISOString(),
+    durationMs: compRes.durationMs,
+    logs,
+    result: compRes,
+  };
+
+  await ctx.db
+    .update(customNodesTable)
+    .set({
+      lastTestOutputJson: JSON.stringify(savedTestRecord),
+      updatedAt: new Date().toISOString(),
+    })
+    .where(eq(customNodesTable.id, def.id))
+    .run();
+
+  return {
+    result: compRes,
+    activePorts: compRes.activePorts,
+    portOutputs: compRes.portOutputs,
+    steps: compRes.steps,
+    innerNodeOutputs: compRes.innerNodeOutputs,
+    logs,
+    durationMs: compRes.durationMs,
+    language: 'javascript' as const,
+  };
+}
+
 async function executeGraphAsync(
   ctx: DbContext,
   graph: WorkflowGraph,
@@ -1378,12 +2261,19 @@ async function executeGraphAsync(
             continue;
           }
 
-          // Resolve flowing input (`{{input}}` / `{{$input}}`) from immediate active upstream node
+          // Resolve flowing input (`{{input}}` / `{{$input}}`) from immediate active upstream node (handle-aware!)
+          const getIterEdgeFlow = (edge: WorkflowGraph['edges'][number]) => {
+            if (edge.sourceHandle && iterFlowOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
+              return iterFlowOutputs.get(`${edge.source}::${edge.sourceHandle}`);
+            }
+            return iterFlowOutputs.get(edge.source);
+          };
           const activeSrcEdge = activeIncomingInBody[0];
           const activeSrcId = activeSrcEdge?.source ?? (directFromLoop ? loopNode.id : undefined);
           const activeSrcNode = activeSrcId ? nodeById.get(activeSrcId) : undefined;
-          const stepInput =
-            activeSrcId !== undefined && iterFlowOutputs.has(activeSrcId)
+          const stepInput = activeSrcEdge
+            ? getIterEdgeFlow(activeSrcEdge) ?? entry.item
+            : activeSrcId !== undefined && iterFlowOutputs.has(activeSrcId)
               ? iterFlowOutputs.get(activeSrcId)
               : entry.item;
           iterContext.input = stepInput;
@@ -1751,6 +2641,45 @@ async function executeGraphAsync(
               });
               break;
             }
+          } else if (bNode.type === 'db_operation') {
+            const dbOut = await executeDbOperationNode(
+              ctx,
+              bNode,
+              summary.env,
+              iterContext,
+              signal,
+              summary.mode === 'dry_run'
+            );
+            recordIterOutput(bNode, dbOut, dbOut);
+            stepLogs.push(dbOutToStepLog(bNode, dbOut));
+            if (!dbOut.ok) {
+              itemFailed = true;
+              itemError = dbOut.error ?? 'Database operation failed';
+            }
+            bumpNestedStat(bNode.id, !dbOut.ok, dbOut);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: dbOut.ok ? 'success' : 'failed',
+              durationMs: dbOut.durationMs,
+              dataPreview:
+                summary.mode === 'dry_run'
+                  ? `DRY-RUN DB ${dbOut.operation.toUpperCase()} ${dbOut.table}`
+                  : `DB ${dbOut.operation.toUpperCase()} ${dbOut.table} · ${
+                      dbOut.operation === 'select'
+                        ? `${dbOut.rowCount} row(s)`
+                        : `${dbOut.affectedRows} affected`
+                    }`,
+              error: dbOut.error,
+            });
           } else if (bNode.type === 'custom_node') {
             const instCfg = CustomNodeInstanceConfigSchema.parse(bNode.data.config);
             try {
@@ -1763,49 +2692,123 @@ async function executeGraphAsync(
                 instCfg.params ?? {},
                 iterContext
               );
-              const codeRes = await runUserCode({
-                language: def.language,
-                mode: 'per_item',
-                singleItemMode: true,
-                code: def.code,
-                timeoutMs: def.timeoutMs,
-                item: stepInput,
-                index: entry.itemIndex,
-                originalRow: entry.originalRow,
-                params: resolvedParams,
-                nodes: iterContext,
-                context: iterContext,
-                signal,
-              });
-              const resObj =
-                codeRes.result !== null &&
-                typeof codeRes.result === 'object' &&
-                !Array.isArray(codeRes.result)
-                  ? (codeRes.result as Record<string, unknown>)
-                  : {};
-              const customOut = {
-                ...resObj,
-                item: codeRes.result,
-                result: codeRes.result,
-                logs: codeRes.logs,
-              };
-              recordIterOutput(bNode, customOut, codeRes.result);
-              bumpNestedStat(bNode.id, false, customOut);
-              runRegistry.emit(executionId, {
-                type: 'loop:node_step',
-                loopNodeId: loopNode.id,
-                loopDepth: depth,
-                iterationPath: iterPath,
-                nodeId: bNode.id,
-                nodeType: bNode.type,
-                nodeLabel: bNode.data.label,
-                itemIndex: entry.itemIndex,
-                total: entries.length,
-                phase: 'completed',
-                status: 'success',
-                durationMs: codeRes.durationMs,
-                dataPreview: summarizeDataPreview(codeRes.result),
-              });
+
+              if (def.kind === 'composite') {
+                const portInputs: Record<string, unknown> = {};
+                for (const e of activeIncomingInBody) {
+                  const pId = e.targetHandle || def.inputPorts[0]?.id || 'in';
+                  portInputs[pId] = getIterEdgeFlow(e);
+                }
+                const defaultInPort = def.inputPorts[0]?.id || 'in';
+                if (!(defaultInPort in portInputs)) {
+                  portInputs[defaultInPort] = stepInput;
+                }
+
+                const compRes = await executeCompositeComponentNode(ctx, def, {
+                  env: summary.env,
+                  dryRun: summary.mode === 'dry_run',
+                  signal,
+                  inputValue: portInputs[defaultInPort] ?? stepInput,
+                  portInputs,
+                  resolvedParams,
+                  originalRow: entry.originalRow,
+                  componentPath: bNode.data.label,
+                  visitedComponentIds: new Set(),
+                  depth: 0,
+                });
+
+                stepLogs.push(...compRes.steps);
+                const compOut = {
+                  ...(compRes.primaryOutput &&
+                  typeof compRes.primaryOutput === 'object' &&
+                  !Array.isArray(compRes.primaryOutput)
+                    ? (compRes.primaryOutput as Record<string, unknown>)
+                    : {}),
+                  ...compRes,
+                };
+                recordIterOutput(bNode, compOut, compRes.primaryOutput);
+                for (const [pId, pVal] of Object.entries(compRes.portOutputs)) {
+                  iterFlowOutputs.set(`${bNode.id}::${pId}`, pVal);
+                }
+                // Multi-port branch pruning for outgoing edges of this Composite Component
+                for (const e of bodyEdges) {
+                  if (
+                    e.source === bNode.id &&
+                    e.sourceHandle &&
+                    !compRes.activePorts.includes(e.sourceHandle)
+                  ) {
+                    iterDisabledEdges.add(e.id);
+                  }
+                }
+                const hasErrorPortHandler = bodyEdges.some(
+                  (e) => e.source === bNode.id && e.sourceHandle === 'error'
+                );
+                if (!compRes.ok && !hasErrorPortHandler) {
+                  itemFailed = true;
+                  itemError = compRes.error ?? `Component "${def.name}" failed`;
+                }
+                bumpNestedStat(bNode.id, !compRes.ok && !hasErrorPortHandler, compOut);
+                runRegistry.emit(executionId, {
+                  type: 'loop:node_step',
+                  loopNodeId: loopNode.id,
+                  loopDepth: depth,
+                  iterationPath: iterPath,
+                  nodeId: bNode.id,
+                  nodeType: bNode.type,
+                  nodeLabel: bNode.data.label,
+                  itemIndex: entry.itemIndex,
+                  total: entries.length,
+                  phase: 'completed',
+                  status: compRes.ok || hasErrorPortHandler ? 'success' : 'failed',
+                  durationMs: compRes.durationMs,
+                  dataPreview: `Ports: [${compRes.activePorts.join(', ')}] · ${compRes.stepsCount} step(s)`,
+                  error: compRes.error,
+                });
+              } else {
+                const codeRes = await runUserCode({
+                  language: def.language,
+                  mode: 'per_item',
+                  singleItemMode: true,
+                  code: def.code,
+                  timeoutMs: def.timeoutMs,
+                  item: stepInput,
+                  index: entry.itemIndex,
+                  originalRow: entry.originalRow,
+                  params: resolvedParams,
+                  nodes: iterContext,
+                  context: iterContext,
+                  signal,
+                });
+                const resObj =
+                  codeRes.result !== null &&
+                  typeof codeRes.result === 'object' &&
+                  !Array.isArray(codeRes.result)
+                    ? (codeRes.result as Record<string, unknown>)
+                    : {};
+                const customOut = {
+                  ...resObj,
+                  item: codeRes.result,
+                  result: codeRes.result,
+                  logs: codeRes.logs,
+                };
+                recordIterOutput(bNode, customOut, codeRes.result);
+                bumpNestedStat(bNode.id, false, customOut);
+                runRegistry.emit(executionId, {
+                  type: 'loop:node_step',
+                  loopNodeId: loopNode.id,
+                  loopDepth: depth,
+                  iterationPath: iterPath,
+                  nodeId: bNode.id,
+                  nodeType: bNode.type,
+                  nodeLabel: bNode.data.label,
+                  itemIndex: entry.itemIndex,
+                  total: entries.length,
+                  phase: 'completed',
+                  status: 'success',
+                  durationMs: codeRes.durationMs,
+                  dataPreview: summarizeDataPreview(codeRes.result),
+                });
+              }
             } catch (codeErr) {
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
@@ -1863,6 +2866,7 @@ async function executeGraphAsync(
         }
 
         const durationMs = Math.max(lastHttp?.durationMs ?? 0, Date.now() - iterStarted);
+        const lastStep = stepLogs.length > 0 ? stepLogs[stepLogs.length - 1] : null;
         const itemLog: ExecutionItemLog = {
           id: `item_${nanoid(12)}`,
           executionId,
@@ -1871,12 +2875,12 @@ async function executeGraphAsync(
           status: itemFailed ? 'failed' : 'success',
           originalRow: entry.originalRow,
           mappedPayload: entry.item,
-          httpMethod: lastHttp?.method ?? null,
-          requestUrl: lastHttp?.url ?? null,
-          maskedHeaders: lastHttp?.maskedHeaders ?? null,
-          requestBody: lastHttp?.requestBody ?? entry.item,
-          httpStatus: lastHttp?.status ?? null,
-          responseBody: lastHttp?.body ?? null,
+          httpMethod: lastHttp?.method ?? lastStep?.httpMethod ?? null,
+          requestUrl: lastHttp?.url ?? lastStep?.requestUrl ?? null,
+          maskedHeaders: lastHttp?.maskedHeaders ?? lastStep?.maskedHeaders ?? null,
+          requestBody: lastHttp?.requestBody ?? lastStep?.requestBody ?? entry.item,
+          httpStatus: lastHttp?.status ?? lastStep?.httpStatus ?? null,
+          responseBody: lastHttp?.body ?? lastStep?.responseBody ?? null,
           errorMessage: itemError,
           durationMs,
           steps: stepLogs.length > 0 ? stepLogs : undefined,
@@ -2066,17 +3070,24 @@ async function executeGraphAsync(
             !skippedNodeIds.has(e.source) &&
             !disabledTopEdgeIds.has(e.id)
         );
+        const getTopEdgeFlow = (edge: WorkflowGraph['edges'][number]) => {
+          if (edge.sourceHandle && topFlowOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
+            return topFlowOutputs.get(`${edge.source}::${edge.sourceHandle}`);
+          }
+          if (topFlowOutputs.has(edge.source)) {
+            return topFlowOutputs.get(edge.source);
+          }
+          return nodeOutputs[edge.source];
+        };
         // Prefer an incoming source that carries an items/rows array when a node has multiple inputs (e.g. HTTP GET + Excel -> Code)
         const arrayEdge = incomingEdges.find((e) => {
           const out = nodeOutputs[e.source] as { items?: unknown[]; rows?: unknown[] } | undefined;
           return Boolean(out && (Array.isArray(out.items) || Array.isArray(out.rows)));
         });
-        const primarySourceId = (arrayEdge ?? incomingEdges[0])?.source;
+        const primaryEdge = arrayEdge ?? incomingEdges[0];
+        const primarySourceId = primaryEdge?.source;
         const primarySourceOutput = primarySourceId ? nodeOutputs[primarySourceId] : undefined;
-        const flowInput =
-          primarySourceId !== undefined && topFlowOutputs.has(primarySourceId)
-            ? topFlowOutputs.get(primarySourceId)
-            : primarySourceOutput;
+        const flowInput = primaryEdge ? getTopEdgeFlow(primaryEdge) : undefined;
         const nodeContext = buildTopContext(flowInput);
 
         // 1. Muted / Disabled node bypasses execution while passing flowInput downstream cleanly
@@ -2336,6 +3347,97 @@ async function executeGraphAsync(
             if (!def) {
               throw new Error(`Custom node definition "${instCfg.customNodeId}" not found`);
             }
+            const resolvedParams = resolveCustomNodeParams(
+              def.paramsSchema,
+              instCfg.params ?? {},
+              nodeContext
+            );
+
+            if (def.kind === 'composite') {
+              const portInputs: Record<string, unknown> = {};
+              for (const e of incomingEdges) {
+                const pId = e.targetHandle || def.inputPorts[0]?.id || 'in';
+                portInputs[pId] = getTopEdgeFlow(e);
+              }
+              const defaultInPort = def.inputPorts[0]?.id || 'in';
+              if (!(defaultInPort in portInputs)) {
+                portInputs[defaultInPort] = flowInput;
+              }
+              const origRowObj =
+                flowInput && typeof flowInput === 'object' && !Array.isArray(flowInput)
+                  ? (flowInput as Record<string, unknown>)
+                  : null;
+
+              const compRes = await executeCompositeComponentNode(ctx, def, {
+                env: summary.env,
+                dryRun: summary.mode === 'dry_run',
+                signal,
+                inputValue: portInputs[defaultInPort] ?? flowInput,
+                portInputs,
+                resolvedParams,
+                originalRow: origRowObj,
+                componentPath: node.data.label,
+                visitedComponentIds: new Set(),
+                depth: 0,
+              });
+
+              output = {
+                ...(compRes.primaryOutput &&
+                typeof compRes.primaryOutput === 'object' &&
+                !Array.isArray(compRes.primaryOutput)
+                  ? (compRes.primaryOutput as Record<string, unknown>)
+                  : {}),
+                ...compRes,
+                customNodeName: def.name,
+              };
+              itemCount = compRes.items.length || 1;
+
+              // Store per-port outputs & prune inactive top-level outgoing handles
+              for (const [pId, pVal] of Object.entries(compRes.portOutputs)) {
+                topFlowOutputs.set(`${node.id}::${pId}`, pVal);
+              }
+              for (const e of topLevelEdges) {
+                if (
+                  e.source === node.id &&
+                  e.sourceHandle &&
+                  !compRes.activePorts.includes(e.sourceHandle)
+                ) {
+                  disabledTopEdgeIds.add(e.id);
+                }
+              }
+
+              // Log composite inner HTTP/DB steps to permanent audit log so Audit Logs & Dry-Run show them!
+              if (compRes.steps.length > 0) {
+                const lastStep = compRes.steps[compRes.steps.length - 1];
+                const itemLog: ExecutionItemLog = {
+                  id: `item_${nanoid(12)}`,
+                  executionId,
+                  loopNodeId: node.id,
+                  itemIndex: 0,
+                  status: compRes.ok ? 'success' : 'failed',
+                  originalRow: origRowObj,
+                  mappedPayload: portInputs[defaultInPort] ?? null,
+                  httpMethod: lastStep.httpMethod,
+                  requestUrl: lastStep.requestUrl,
+                  maskedHeaders: lastStep.maskedHeaders,
+                  requestBody: lastStep.requestBody ?? null,
+                  httpStatus: lastStep.httpStatus,
+                  responseBody: compRes.primaryOutput ?? lastStep.responseBody ?? null,
+                  errorMessage: compRes.error,
+                  durationMs: compRes.durationMs,
+                  steps: compRes.steps,
+                  createdAt: new Date().toISOString(),
+                };
+                await insertItemLog(ctx, itemLog);
+                allItemLogs.push(itemLog);
+                summary.totalItems += 1;
+                if (compRes.ok) summary.successCount += 1;
+                else summary.failedCount += 1;
+                runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+              }
+              break;
+            }
+
             const srcObj = (primarySourceOutput ?? {}) as {
               rows?: unknown[];
               items?: unknown[];
@@ -2354,11 +3456,6 @@ async function executeGraphAsync(
             const origRows =
               srcObj.originalRows ??
               (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
-            const resolvedParams = resolveCustomNodeParams(
-              def.paramsSchema,
-              instCfg.params ?? {},
-              nodeContext
-            );
 
             const codeRes = await runUserCode({
               language: def.language,
@@ -2584,6 +3681,89 @@ async function executeGraphAsync(
             if (res.ok) summary.successCount += 1;
             else summary.failedCount += 1;
             runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+            break;
+          }
+
+          case 'db_operation': {
+            const singleContext: Record<string, unknown> = { ...nodeContext };
+            if (flowInput !== undefined) {
+              singleContext.loop = {
+                item: flowInput,
+                index: 0,
+                rowNumber: 1,
+                total: 1,
+                originalRow: flowInput,
+              };
+            }
+
+            const dbOut = await executeDbOperationNode(
+              ctx,
+              node,
+              summary.env,
+              singleContext,
+              signal,
+              summary.mode === 'dry_run'
+            );
+            output = dbOut;
+            itemCount = dbOut.operation === 'select' ? dbOut.rowCount : dbOut.affectedRows || 1;
+            if (dbOut.rows.length > 0) {
+              nodeOriginalRows[node.id] = dbOut.rows;
+            }
+
+            const origRowObj =
+              flowInput && typeof flowInput === 'object' && !Array.isArray(flowInput)
+                ? (flowInput as Record<string, unknown>)
+                : null;
+            const stepLog = dbOutToStepLog(node, dbOut);
+            const itemLog: ExecutionItemLog = {
+              id: `item_${nanoid(12)}`,
+              executionId,
+              loopNodeId: node.id,
+              itemIndex: 0,
+              status: dbOut.ok ? 'success' : 'failed',
+              originalRow: origRowObj,
+              mappedPayload: { sql: dbOut.sql, params: dbOut.params },
+              httpMethod: stepLog.httpMethod,
+              requestUrl: stepLog.requestUrl,
+              maskedHeaders: null,
+              requestBody: stepLog.requestBody,
+              httpStatus: stepLog.httpStatus,
+              responseBody: stepLog.responseBody,
+              errorMessage: dbOut.error,
+              durationMs: dbOut.durationMs,
+              steps: [stepLog],
+              createdAt: new Date().toISOString(),
+            };
+            await insertItemLog(ctx, itemLog);
+            allItemLogs.push(itemLog);
+            summary.totalItems += 1;
+            if (dbOut.ok) summary.successCount += 1;
+            else summary.failedCount += 1;
+            runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+            break;
+          }
+
+          case 'component_input': {
+            const cfg = ComponentInputConfigSchema.parse(node.data.config);
+            const sample = flowInput !== undefined ? flowInput : cfg.sampleInput;
+            output = {
+              ...(sample && typeof sample === 'object' && !Array.isArray(sample)
+                ? (sample as Record<string, unknown>)
+                : {}),
+              input: sample,
+              item: sample,
+              ports: { in: sample },
+            };
+            itemCount = 1;
+            break;
+          }
+
+          case 'component_output': {
+            const cfg = ComponentOutputConfigSchema.parse(node.data.config);
+            const expr = cfg.outputExpression?.trim() || '{{input}}';
+            const val = resolveTemplatePreservingType(expr, nodeContext) ?? flowInput;
+            output = { portId: cfg.portId, output: val };
+            itemCount = 1;
             break;
           }
 

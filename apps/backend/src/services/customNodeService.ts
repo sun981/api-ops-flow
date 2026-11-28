@@ -4,26 +4,48 @@ import {
   resolveTemplateString,
   type CodeExecutionMode,
   type CodeLanguage,
+  type ComponentPort,
   type CustomNodeDefinition,
+  type CustomNodeKind,
   type CustomNodeParam,
+  type EnvType,
   type ReviewStatus,
+  type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { customNodes } from '../db/schema.js';
 import { runUserCode } from './codeRunner.js';
 
+const DEFAULT_IN_PORTS: ComponentPort[] = [{ id: 'in', label: 'In', description: '', color: 'indigo' }];
+const DEFAULT_OUT_PORTS: ComponentPort[] = [{ id: 'out', label: 'Out', description: '', color: 'indigo' }];
+
+function parsePorts(raw: string | null | undefined, fallback: ComponentPort[]): ComponentPort[] {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed as ComponentPort[];
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
 function rowToCustomNode(row: typeof customNodes.$inferSelect): CustomNodeDefinition {
+  const kind: CustomNodeKind = row.kind === 'composite' ? 'composite' : 'code';
   return {
     id: row.id,
     name: row.name,
     description: row.description,
+    kind,
     category: row.category as CustomNodeDefinition['category'],
     color: row.color,
     language: row.language as CodeLanguage,
     mode: row.mode as CodeExecutionMode,
     timeoutMs: row.timeoutMs,
     paramsSchema: JSON.parse(row.paramsSchemaJson || '[]') as CustomNodeParam[],
-    code: row.code,
+    code: row.code || '',
+    inputPorts: parsePorts(row.inputPortsJson, DEFAULT_IN_PORTS),
+    outputPorts: parsePorts(row.outputPortsJson, DEFAULT_OUT_PORTS),
+    subGraph: row.subGraphJson ? (JSON.parse(row.subGraphJson) as WorkflowGraph) : undefined,
     sampleInput: JSON.parse(row.sampleInputJson || '[]') as unknown[],
     lastTestOutput: row.lastTestOutputJson ? JSON.parse(row.lastTestOutputJson) : undefined,
     reviewStatus: row.reviewStatus as ReviewStatus,
@@ -61,13 +83,17 @@ export async function createCustomNode(
     id?: string;
     name: string;
     description?: string;
+    kind?: CustomNodeKind;
     category?: CustomNodeDefinition['category'];
     color?: string;
     language?: CodeLanguage;
     mode?: CodeExecutionMode;
     timeoutMs?: number;
     paramsSchema?: CustomNodeParam[];
-    code: string;
+    code?: string;
+    inputPorts?: ComponentPort[];
+    outputPorts?: ComponentPort[];
+    subGraph?: WorkflowGraph;
     sampleInput?: unknown[];
     reviewStatus?: ReviewStatus;
     createdBy?: string;
@@ -75,20 +101,67 @@ export async function createCustomNode(
   }
 ): Promise<CustomNodeDefinition> {
   const now = new Date().toISOString();
-  const id = input.id ?? `cnode_${nanoid(10)}`;
+  const kind: CustomNodeKind = input.kind === 'composite' ? 'composite' : 'code';
+  const id = input.id ?? `${kind === 'composite' ? 'comp' : 'cnode'}_${nanoid(10)}`;
+  const defaultSubGraph: WorkflowGraph | undefined =
+    kind === 'composite'
+      ? input.subGraph ?? {
+          nodes: [
+            {
+              id: 'cin_1',
+              type: 'component_input',
+              position: { x: 80, y: 160 },
+              data: {
+                label: 'Component Input',
+                config: {
+                  ports: input.inputPorts?.length ? input.inputPorts : DEFAULT_IN_PORTS,
+                  sampleInput: {},
+                },
+              },
+            },
+            {
+              id: 'cout_1',
+              type: 'component_output',
+              position: { x: 520, y: 160 },
+              data: {
+                label: 'Component Output',
+                config: {
+                  portId: (input.outputPorts?.[0]?.id) ?? 'out',
+                  portLabel: (input.outputPorts?.[0]?.label) ?? 'Out',
+                  color: (input.outputPorts?.[0]?.color) ?? 'emerald',
+                  outputExpression: '{{input}}',
+                },
+              },
+            },
+          ],
+          edges: [
+            {
+              id: 'ce_init',
+              source: 'cin_1',
+              sourceHandle: (input.inputPorts?.[0]?.id) ?? 'in',
+              target: 'cout_1',
+            },
+          ],
+        }
+      : input.subGraph;
+
   await ctx.db
     .insert(customNodes)
     .values({
       id,
       name: input.name,
       description: input.description ?? '',
-      category: input.category ?? 'Transform',
-      color: input.color ?? 'fuchsia',
+      kind,
+      category: input.category ?? (kind === 'composite' ? 'Action' : 'Transform'),
+      color: input.color ?? (kind === 'composite' ? 'emerald' : 'fuchsia'),
       language: input.language ?? 'javascript',
       mode: input.mode ?? 'all_items',
-      timeoutMs: input.timeoutMs ?? 10000,
+      timeoutMs: input.timeoutMs ?? 15000,
       paramsSchemaJson: JSON.stringify(input.paramsSchema ?? []),
-      code: input.code,
+      code: input.code ?? '',
+      inputPortsJson: JSON.stringify(input.inputPorts?.length ? input.inputPorts : DEFAULT_IN_PORTS),
+      outputPortsJson: JSON.stringify(input.outputPorts?.length ? input.outputPorts : DEFAULT_OUT_PORTS),
+      subGraphJson: defaultSubGraph ? JSON.stringify(defaultSubGraph) : null,
       sampleInputJson: JSON.stringify(input.sampleInput ?? []),
       lastTestOutputJson: null,
       reviewStatus: input.reviewStatus ?? 'approved',
@@ -108,6 +181,7 @@ export async function updateCustomNode(
   patch: Partial<{
     name: string;
     description: string;
+    kind: CustomNodeKind;
     category: CustomNodeDefinition['category'];
     color: string;
     language: CodeLanguage;
@@ -115,6 +189,9 @@ export async function updateCustomNode(
     timeoutMs: number;
     paramsSchema: CustomNodeParam[];
     code: string;
+    inputPorts: ComponentPort[];
+    outputPorts: ComponentPort[];
+    subGraph: WorkflowGraph;
     sampleInput: unknown[];
     reviewStatus: ReviewStatus;
     reviewNote: string;
@@ -129,6 +206,7 @@ export async function updateCustomNode(
     .set({
       name: patch.name ?? existing.name,
       description: patch.description ?? existing.description,
+      kind: patch.kind ?? existing.kind,
       category: patch.category ?? existing.category,
       color: patch.color ?? existing.color,
       language: patch.language ?? existing.language,
@@ -138,7 +216,19 @@ export async function updateCustomNode(
         patch.paramsSchema !== undefined
           ? JSON.stringify(patch.paramsSchema)
           : existing.paramsSchemaJson,
-      code: patch.code ?? existing.code,
+      code: patch.code !== undefined ? patch.code : existing.code,
+      inputPortsJson:
+        patch.inputPorts !== undefined
+          ? JSON.stringify(patch.inputPorts.length > 0 ? patch.inputPorts : DEFAULT_IN_PORTS)
+          : existing.inputPortsJson,
+      outputPortsJson:
+        patch.outputPorts !== undefined
+          ? JSON.stringify(patch.outputPorts.length > 0 ? patch.outputPorts : DEFAULT_OUT_PORTS)
+          : existing.outputPortsJson,
+      subGraphJson:
+        patch.subGraph !== undefined
+          ? JSON.stringify(patch.subGraph)
+          : existing.subGraphJson,
       sampleInputJson:
         patch.sampleInput !== undefined
           ? JSON.stringify(patch.sampleInput)

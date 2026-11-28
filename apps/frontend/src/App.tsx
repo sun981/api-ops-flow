@@ -12,12 +12,17 @@ import {
   type Connection as RFConnection,
   type Edge,
   type Node,
+  type OnConnectStartParams,
   type ReactFlowInstance,
 } from '@xyflow/react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  Blocks,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -31,13 +36,18 @@ import {
   Lock,
   LogOut,
   Maximize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   Puzzle,
   Redo2,
   Repeat,
   Save,
+  Search,
+  Settings,
   Shield,
+  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -45,6 +55,7 @@ import {
   Users,
   Workflow as WorkflowIcon,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   analyzeLoopScopes,
@@ -80,12 +91,25 @@ import {
 } from './components/WorkflowNodeCard';
 import { StickyNoteNode } from './components/StickyNoteNode';
 import { LoopBoundaryLayer } from './components/LoopBoundaryLayer';
+import {
+  CanvasQuickAddMenu,
+  type InsertOnEdgeContext,
+  type PendingWireContext,
+} from './components/CanvasQuickAddMenu';
+import {
+  CanvasContextMenu,
+  type CanvasContextTarget,
+} from './components/CanvasContextMenu';
 import { autoLayoutNodes } from './utils/graphLayout';
 import { NodeInspector } from './components/NodeInspector';
 import { ExecutionDrawer, type LiveTraceEvent } from './components/ExecutionDrawer';
 import { CurrentTasksMenu, formatTriggerBadge } from './components/CurrentTasksMenu';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
+import {
+  GroupToComponentModal,
+  type GroupComponentResult,
+} from './components/GroupToComponentModal';
 import { LoginScreen } from './components/LoginScreen';
 
 const FieldMapperModal = lazy(() =>
@@ -118,21 +142,206 @@ const UsersAndRbacPage = lazy(() =>
   import('./pages/UsersAndRbacPage').then((m) => ({ default: m.UsersAndRbacPage }))
 );
 
-const NODE_TYPES_LIST: NodeType[] = [
-  'excel_input',
-  'manual_form',
-  'field_mapper',
-  'set_fields',
-  'code',
-  'loop',
-  'if_condition',
-  'switch',
-  'wait',
-  'merge',
-  'http_request',
-  'export_excel',
-  'sticky_note',
+const PALETTE_GROUPS: Array<{ id: string; label: string; types: NodeType[] }> = [
+  { id: 'action', label: 'Actions (DB & API)', types: ['db_operation', 'http_request'] },
+  { id: 'control', label: 'Control & Flow', types: ['loop', 'if_condition', 'switch', 'merge', 'wait'] },
+  { id: 'transform', label: 'Transform & Code', types: ['field_mapper', 'set_fields', 'code'] },
+  { id: 'io', label: 'Input & Output', types: ['excel_input', 'manual_form', 'export_excel', 'sticky_note'] },
 ];
+
+const COMPONENT_BOUNDARY_TYPES: NodeType[] = ['component_input', 'component_output'];
+
+type ToastTone = 'info' | 'success' | 'error' | 'warning';
+
+function inferToastTone(message: string): ToastTone {
+  const m = message.toLowerCase();
+  if (/(fail|error|cannot|blocked|invalid|denied|not found|required)/.test(m)) return 'error';
+  if (/(warn|locked|pending|stop signal|muted|no failed|no remaining)/.test(m)) return 'warning';
+  if (
+    /(saved|deleted|approved|created|copied|pasted|duplicated|imported|rolled back|connected|enabled|arranged|updated|completed|grouped|tested)/.test(
+      m
+    )
+  ) {
+    return 'success';
+  }
+  return 'info';
+}
+
+const PALETTE_DND_MIME = 'application/x-api-ops-palette';
+
+const PORT_HEX: Record<string, string> = {
+  emerald: '#34d399',
+  rose: '#fb7185',
+  amber: '#fbbf24',
+  sky: '#38bdf8',
+  violet: '#a78bfa',
+  cyan: '#22d3ee',
+  fuchsia: '#e879f9',
+  indigo: '#818cf8',
+};
+
+const SWITCH_CASE_HEX = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#22d3ee'];
+
+function resolveEdgeSemanticColor(
+  edge: Pick<Edge, 'sourceHandle'>,
+  sourceNode: Node<CanvasNodeData> | undefined,
+  customNodeById: Map<string, CustomNodeDefinition>
+): string {
+  const handle = edge.sourceHandle ?? undefined;
+  const sType = sourceNode?.data.nodeType;
+
+  if (sType === 'custom_node') {
+    const cnId = String((sourceNode?.data.config as { customNodeId?: string })?.customNodeId ?? '');
+    const def = cnId ? customNodeById.get(cnId) : undefined;
+    if (def?.kind === 'composite') {
+      const port = def.outputPorts?.find((p) => p.id === handle) ?? def.outputPorts?.[0];
+      if (port?.color && PORT_HEX[port.color]) return PORT_HEX[port.color];
+    } else {
+      return '#e879f9';
+    }
+  }
+
+  if (sType === 'component_input') {
+    const ports = Array.isArray((sourceNode?.data.config as { ports?: unknown })?.ports)
+      ? ((sourceNode?.data.config as { ports: Array<{ id: string; color?: string }> }).ports)
+      : [];
+    const port = ports.find((p) => p.id === handle) ?? ports[0];
+    if (port?.color && PORT_HEX[port.color]) return PORT_HEX[port.color];
+    return '#22d3ee';
+  }
+
+  if (sType === 'if_condition') {
+    if (handle === 'true') return '#34d399';
+    if (handle === 'false') return '#fb7185';
+  }
+
+  if (sType === 'loop') {
+    if (handle === 'item') return '#fbbf24';
+    if (handle === 'done') return '#22d3ee';
+  }
+
+  if (sType === 'switch') {
+    if (handle === 'default') return '#94a3b8';
+    const cases = Array.isArray((sourceNode?.data.config as { cases?: unknown })?.cases)
+      ? ((sourceNode?.data.config as { cases: Array<{ id: string }> }).cases)
+      : [];
+    const idx = cases.findIndex((c) => c.id === handle);
+    if (idx >= 0) return SWITCH_CASE_HEX[idx % SWITCH_CASE_HEX.length];
+    return '#fbbf24';
+  }
+
+  // Fallback handle-name coloring (also covers orphaned or imported composite edges)
+  if (handle === 'true' || handle === 'success' || handle === 'deleted') return '#34d399';
+  if (handle === 'false' || handle === 'error') return '#fb7185';
+  if (handle === 'item' || handle === 'duplicate' || handle === 'not_found') return '#fbbf24';
+  if (handle === 'done') return '#22d3ee';
+
+  // Semantic source-node coloring for single-output wires
+  switch (sType) {
+    case 'db_operation':
+      return '#10b981';
+    case 'http_request':
+      return '#38bdf8';
+    case 'excel_input':
+    case 'manual_form':
+      return '#2dd4bf';
+    case 'field_mapper':
+    case 'set_fields':
+      return '#a78bfa';
+    case 'code':
+      return '#facc15';
+    case 'merge':
+      return '#22d3ee';
+    case 'wait':
+      return '#94a3b8';
+    default:
+      return '#64748b';
+  }
+}
+
+function resolveEdgePortLabel(
+  sourceHandle: string | null | undefined,
+  sourceNode: Node<CanvasNodeData> | undefined,
+  customNodeById: Map<string, CustomNodeDefinition>
+): string | undefined {
+  if (!sourceHandle) return undefined;
+  const sType = sourceNode?.data.nodeType;
+  if (sType === 'custom_node') {
+    const cnId = String((sourceNode?.data.config as { customNodeId?: string })?.customNodeId ?? '');
+    const def = cnId ? customNodeById.get(cnId) : undefined;
+    if (def?.kind === 'composite') {
+      const port = def.outputPorts?.find((p) => p.id === sourceHandle);
+      if (port) return port.label || port.id;
+    }
+  }
+  if (sType === 'component_input') {
+    const ports = Array.isArray((sourceNode?.data.config as { ports?: unknown })?.ports)
+      ? ((sourceNode?.data.config as { ports: Array<{ id: string; label?: string }> }).ports)
+      : [];
+    const port = ports.find((p) => p.id === sourceHandle);
+    if (port) return port.label || port.id;
+  }
+  if (sType === 'switch') {
+    if (sourceHandle === 'default') return 'Default';
+    const cases = Array.isArray((sourceNode?.data.config as { cases?: unknown })?.cases)
+      ? ((sourceNode?.data.config as { cases: Array<{ id: string; label?: string }> }).cases)
+      : [];
+    const found = cases.find((c) => c.id === sourceHandle);
+    if (found) return found.label || found.id;
+  }
+  if (sourceHandle === 'item') return 'Each Item';
+  if (sourceHandle === 'done') return 'Done';
+  if (sourceHandle === 'true') return 'True';
+  if (sourceHandle === 'false') return 'False';
+  if (sourceHandle === 'default') return 'Default';
+  return sourceHandle;
+}
+
+function getDefaultTargetHandle(
+  nodeType: NodeType,
+  customNodeDef?: CustomNodeDefinition | null
+): string | undefined | null {
+  if (
+    nodeType === 'excel_input' ||
+    nodeType === 'manual_form' ||
+    nodeType === 'component_input' ||
+    nodeType === 'sticky_note'
+  ) {
+    return null;
+  }
+  if (nodeType === 'custom_node' && customNodeDef?.kind === 'composite') {
+    return customNodeDef.inputPorts?.[0]?.id ?? 'in';
+  }
+  return undefined;
+}
+
+function getDefaultSourceHandle(
+  nodeType: NodeType,
+  customNodeDef?: CustomNodeDefinition | null,
+  config?: Record<string, unknown>
+): string | undefined | null {
+  if (nodeType === 'export_excel' || nodeType === 'component_output' || nodeType === 'sticky_note') {
+    return null;
+  }
+  if (nodeType === 'custom_node' && customNodeDef?.kind === 'composite') {
+    return customNodeDef.outputPorts?.[0]?.id ?? 'out';
+  }
+  if (nodeType === 'component_input') {
+    const ports = Array.isArray((config as { ports?: unknown })?.ports)
+      ? ((config as { ports: Array<{ id: string }> }).ports)
+      : [];
+    return ports[0]?.id ?? 'in';
+  }
+  if (nodeType === 'loop') return 'item';
+  if (nodeType === 'if_condition') return 'true';
+  if (nodeType === 'switch') {
+    const cases = Array.isArray((config as { cases?: unknown })?.cases)
+      ? ((config as { cases: Array<{ id: string }> }).cases)
+      : [];
+    return cases[0]?.id ?? 'default';
+  }
+  return undefined;
+}
 
 const nodeTypes = {
   workflowNode: WorkflowNodeCard,
@@ -273,7 +482,18 @@ export default function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; message: string; tone: ToastTone } | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('api_ops_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [paletteSearch, setPaletteSearch] = useState('');
+  const [collapsedPaletteCats, setCollapsedPaletteCats] = useState<Record<string, boolean>>({});
+  const [creatingWorkflowInline, setCreatingWorkflowInline] = useState(false);
+  const [newWorkflowNameInput, setNewWorkflowNameInput] = useState('New API Pipeline');
   const [showExportModal, setShowExportModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -282,6 +502,19 @@ export default function App() {
   const [dryRunItems, setDryRunItems] = useState<ExecutionItemLog[]>([]);
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [inspectCustomNodeId, setInspectCustomNodeId] = useState<string | null>(null);
+  const [showGroupModal, setShowGroupModal] = useState(false);
+
+  // ComfyUI-style Component Subgraph Drill-Down Stack (supports nested Components!)
+  const [componentStack, setComponentStack] = useState<
+    Array<{
+      component: CustomNodeDefinition;
+      savedParentGraph: WorkflowGraph;
+      parentNodeOutputs: Record<string, unknown>;
+    }>
+  >([]);
+  const [testingComponent, setTestingComponent] = useState(false);
+  const editingComponent =
+    componentStack.length > 0 ? componentStack[componentStack.length - 1].component : null;
 
   // Operators are automatically restricted to Run-Only mode when Auth is active
   const effectiveLocked = isLocked || (authEnabled && currentUser?.role === 'operator');
@@ -313,6 +546,27 @@ export default function App() {
     triggerType?: TriggerType;
   } | null>(null);
   const [workflowSearch, setWorkflowSearch] = useState('');
+  const [confirmDeleteWorkflowId, setConfirmDeleteWorkflowId] = useState<string | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPaneClickRef = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+  const pendingConnectRef = useRef<{
+    nodeId: string;
+    handleId?: string | null;
+    handleType: 'source' | 'target';
+  } | null>(null);
+  const connectSucceededRef = useRef(false);
+  const [isDraggingFromPalette, setIsDraggingFromPalette] = useState(false);
+  const [quickAddState, setQuickAddState] = useState<{
+    screenPos: { x: number; y: number };
+    flowPos: { x: number; y: number };
+    pendingWire?: PendingWireContext | null;
+    insertOnEdge?: InsertOnEdgeContext | null;
+  } | null>(null);
+  const [contextMenuState, setContextMenuState] = useState<{
+    screenPos: { x: number; y: number };
+    target: CanvasContextTarget;
+  } | null>(null);
   const [nodeRuntime, setNodeRuntime] = useState<Record<string, NodeRuntimeBadge>>({});
   const [nodeOutputs, setNodeOutputs] = useState<Record<string, unknown>>({});
   const [isRunning, setIsRunning] = useState(false);
@@ -355,16 +609,31 @@ export default function App() {
   const runHandlerRef = useRef<(nodeId: string) => void>(() => {});
   const openMapperRef = useRef<(nodeId: string) => void>(() => {});
   const openCodeRef = useRef<(nodeId: string) => void>(() => {});
+  const openComponentRef = useRef<(customNodeId: string) => void>(() => {});
   const inlineUpdateConfigRef = useRef<(nodeId: string, config: Record<string, unknown>) => void>(
     () => {}
   );
   const deleteSelfRef = useRef<(nodeId: string) => void>(() => {});
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, tone?: ToastTone) => {
+    const id = Date.now() + Math.random();
+    const resolvedTone = tone ?? inferToastTone(msg);
+    setToast({ id, message: msg, tone: resolvedTone });
     setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 3000);
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, resolvedTone === 'error' ? 4800 : 3200);
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('api_ops_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   }, []);
 
   const pushUndoSnapshot = useCallback(() => {
@@ -504,6 +773,7 @@ export default function App() {
       setActiveNodeId(null);
       setActiveHud(null);
       setDirty(false);
+      setComponentStack([]);
       historyPastRef.current = [];
       historyFutureRef.current = [];
       setHistoryCounts({ past: 0, future: 0 });
@@ -623,8 +893,17 @@ export default function App() {
       validateWorkflowGraph(graphNodesForAnalysis, graphEdgesForAnalysis, {
         connectionIds: new Set(connections.map((c) => c.id)),
         liveNodeOutputs: nodeOutputs,
+        componentParamsSchema: editingComponent?.paramsSchema,
+        componentInputPorts: editingComponent?.inputPorts,
       }),
-    [connections, graphEdgesForAnalysis, graphNodesForAnalysis, nodeOutputs]
+    [
+      connections,
+      editingComponent?.inputPorts,
+      editingComponent?.paramsSchema,
+      graphEdgesForAnalysis,
+      graphNodesForAnalysis,
+      nodeOutputs,
+    ]
   );
 
   const issuesByNodeId = useMemo(() => {
@@ -635,6 +914,23 @@ export default function App() {
     }
     return map;
   }, [validationIssues]);
+
+  const customNodeById = useMemo(
+    () => new Map(customNodes.map((c) => [c.id, c])),
+    [customNodes]
+  );
+
+  const selectedGroupableNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n) =>
+          n.selected &&
+          n.data.nodeType !== 'sticky_note' &&
+          n.data.nodeType !== 'component_input' &&
+          n.data.nodeType !== 'component_output'
+      ),
+    [nodes]
+  );
 
   const renderedNodes = useMemo<Node<CanvasNodeData>[]>(() => {
     const badgeMap = new Map<string, { badge: 'start' | 'end' | 'start_end'; colorIndex: number }>();
@@ -657,11 +953,18 @@ export default function App() {
       const isHighlighted = highlightedNodeId === n.id;
       const liveNum = nodeNumberById[n.id];
       const nodeIssues = issuesByNodeId[n.id];
+      const cnId =
+        n.data.nodeType === 'custom_node'
+          ? String((n.data.config as { customNodeId?: string })?.customNodeId ?? '')
+          : '';
+      const cnDef = cnId ? customNodeById.get(cnId) ?? null : null;
       return {
         ...n,
         data: {
           ...n.data,
           nodeNumber: liveNum,
+          customNodeDef: cnDef,
+          onOpenComponentSubgraph: (cid: string) => openComponentRef.current(cid),
           loopBadge: info?.badge,
           loopColorIndex: info?.colorIndex,
           isHighlighted,
@@ -669,7 +972,61 @@ export default function App() {
         },
       };
     });
-  }, [highlightedNodeId, issuesByNodeId, loopScopes, nodeNumberById, nodes, showLoopBoundaries]);
+  }, [
+    customNodeById,
+    highlightedNodeId,
+    issuesByNodeId,
+    loopScopes,
+    nodeNumberById,
+    nodes,
+    showLoopBoundaries,
+  ]);
+
+  // ComfyUI-style semantic port-colored edges + live execution glow
+  const renderedEdges = useMemo<Edge[]>(() => {
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    return edges.map((e) => {
+      const isFlowingIn =
+        (activeNodeId !== null && e.target === activeNodeId) ||
+        nodeRuntime[e.target]?.status === 'running';
+      const srcStatus = nodeRuntime[e.source]?.status;
+      const tgtStatus = nodeRuntime[e.target]?.status;
+      const baseColor = resolveEdgeSemanticColor(e, nodeById.get(e.source), customNodeById);
+
+      const stroke = isFlowingIn
+        ? '#38bdf8'
+        : srcStatus === 'success' && tgtStatus === 'success'
+          ? '#10b981'
+          : tgtStatus === 'failed'
+            ? '#f43f5e'
+            : baseColor;
+
+      return {
+        ...e,
+        animated: isFlowingIn,
+        markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
+        style: {
+          ...e.style,
+          stroke,
+          strokeWidth: isFlowingIn ? 3 : 2,
+        },
+        labelStyle: {
+          fill: '#e2e8f0',
+          fontSize: 10,
+          fontWeight: 600,
+        },
+        labelBgStyle: {
+          fill: '#0f172a',
+          fillOpacity: 0.92,
+          stroke: stroke,
+          strokeWidth: 0.8,
+          strokeOpacity: 0.55,
+        },
+        labelBgPadding: [5, 2] as [number, number],
+        labelBgBorderRadius: 6,
+      };
+    });
+  }, [activeNodeId, customNodeById, edges, nodeRuntime, nodes]);
 
   const handleAutoLayout = useCallback(() => {
     if (effectiveLocked || nodes.length === 0) return;
@@ -692,6 +1049,7 @@ export default function App() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable ||
           target.closest('.cm-editor'))
       ) {
@@ -699,7 +1057,40 @@ export default function App() {
       }
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
-      if (e.shiftKey && !mod && k === 'l') {
+      if (!mod && !e.shiftKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+        if (target?.tagName === 'BUTTON') return;
+        if (
+          quickAddState ||
+          showGroupModal ||
+          mapperModalNodeId ||
+          codeModalNodeId ||
+          showImportModal ||
+          showExportModal ||
+          showHistoryModal ||
+          showAutomationModal ||
+          pendingProdRun ||
+          (!activeWorkflowId && !editingComponent)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setContextMenuState(null);
+        const rect = canvasWrapRef.current?.getBoundingClientRect();
+        const ptr = lastPointerRef.current;
+        const screenPos =
+          rect &&
+          ptr &&
+          ptr.x >= rect.left &&
+          ptr.x <= rect.right &&
+          ptr.y >= rect.top &&
+          ptr.y <= rect.bottom
+            ? ptr
+            : rect
+              ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+              : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+        const flowPos = rfInstanceRef.current?.screenToFlowPosition(screenPos) ?? { x: 260, y: 180 };
+        setQuickAddState({ screenPos, flowPos });
+      } else if (e.shiftKey && !mod && k === 'l') {
         e.preventDefault();
         handleAutoLayout();
       } else if (mod && !e.shiftKey && k === 'z') {
@@ -747,15 +1138,26 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeWorkflowId,
+    codeModalNodeId,
+    editingComponent,
     effectiveLocked,
     handleAutoLayout,
     handleDuplicateNodeById,
     handleRedo,
     handleUndo,
+    mapperModalNodeId,
     pageTab,
+    pendingProdRun,
     pushUndoSnapshot,
+    quickAddState,
     selectedNodeId,
     setNodes,
+    showAutomationModal,
+    showExportModal,
+    showGroupModal,
+    showHistoryModal,
+    showImportModal,
     showToast,
   ]);
 
@@ -811,47 +1213,300 @@ export default function App() {
     );
   }, [nodeRuntime, effectiveLocked, setNodes]);
 
-  // Animate active edges & highlight completed paths in real time!
-  useEffect(() => {
-    setEdges((prev) =>
-      prev.map((e) => {
-        const isFlowingIn =
-          (activeNodeId !== null && e.target === activeNodeId) ||
-          nodeRuntime[e.target]?.status === 'running';
-        const srcStatus = nodeRuntime[e.source]?.status;
-        const tgtStatus = nodeRuntime[e.target]?.status;
-        const baseColor =
-          e.sourceHandle === 'true' || e.sourceHandle === 'done'
-            ? '#34d399'
-            : e.sourceHandle === 'false'
-              ? '#fb7185'
-              : e.sourceHandle === 'item'
-                ? '#fbbf24'
-                : '#64748b';
+  const handleOpenComponentSubgraph = useCallback(
+    (compId: string) => {
+      const comp = customNodes.find((c) => c.id === compId);
+      if (!comp || comp.kind !== 'composite') {
+        showToast('Component subgraph not found');
+        return;
+      }
+      if (componentStack.some((f) => f.component.id === comp.id)) {
+        showToast(`Already editing "${comp.name}"`);
+        return;
+      }
+      const savedParentGraph = reactFlowToGraph(nodesRef.current, edgesRef.current);
+      setComponentStack((prev) => [
+        ...prev,
+        { component: comp, savedParentGraph, parentNodeOutputs: nodeOutputs },
+      ]);
+      setPageTab('canvas');
+      setSelectedNodeId(null);
+      setNodeRuntime({});
+      setNodeOutputs({});
+      setDirty(false);
+      historyPastRef.current = [];
+      historyFutureRef.current = [];
+      setHistoryCounts({ past: 0, future: 0 });
 
-        const stroke = isFlowingIn
-          ? '#38bdf8'
-          : srcStatus === 'success' && tgtStatus === 'success'
-            ? '#10b981'
-            : tgtStatus === 'failed'
-              ? '#f43f5e'
-              : baseColor;
-
-        return {
-          ...e,
-          animated: isFlowingIn,
-          style: {
-            ...e.style,
-            stroke,
-            strokeWidth: isFlowingIn ? 3 : 2,
+      const subGraph: WorkflowGraph = comp.subGraph ?? {
+        nodes: [
+          {
+            id: 'cin_1',
+            type: 'component_input',
+            position: { x: 80, y: 160 },
+            data: {
+              label: 'Component Input',
+              config: { ports: comp.inputPorts, sampleInput: comp.sampleInput?.[0] ?? {} },
+            },
           },
-        };
-      })
-    );
-  }, [activeNodeId, nodeRuntime, setEdges]);
+          {
+            id: 'cout_1',
+            type: 'component_output',
+            position: { x: 520, y: 160 },
+            data: {
+              label: `Out: ${comp.outputPorts[0]?.label || 'Out'}`,
+              config: {
+                portId: comp.outputPorts[0]?.id ?? 'out',
+                portLabel: comp.outputPorts[0]?.label ?? 'Out',
+                color: comp.outputPorts[0]?.color ?? 'emerald',
+                outputExpression: '{{input}}',
+              },
+            },
+          },
+        ],
+        edges: [
+          {
+            id: 'ce_init',
+            source: 'cin_1',
+            sourceHandle: comp.inputPorts[0]?.id ?? 'in',
+            target: 'cout_1',
+          },
+        ],
+      };
+
+      const { rfNodes, rfEdges } = graphToReactFlow(
+        subGraph,
+        {},
+        effectiveLocked,
+        (id) => runHandlerRef.current(id),
+        (id) => openMapperRef.current(id),
+        (id) => openCodeRef.current(id),
+        (id, cfg) => inlineUpdateConfigRef.current(id, cfg),
+        (id) => deleteSelfRef.current(id)
+      );
+      setNodes(rfNodes);
+      setEdges(rfEdges);
+      setTimeout(() => {
+        rfInstanceRef.current?.fitView({ padding: 0.18, duration: 240 });
+      }, 45);
+    },
+    [componentStack, customNodes, effectiveLocked, nodeOutputs, setEdges, setNodes, showToast]
+  );
+
+  openComponentRef.current = handleOpenComponentSubgraph;
+
+  const handleSaveEditingComponent = useCallback(
+    async (silent = false): Promise<CustomNodeDefinition | null> => {
+      if (!editingComponent) return null;
+      setSaving(true);
+      try {
+        const subGraph = reactFlowToGraph(nodesRef.current, edgesRef.current);
+        // Auto-sync output ports from any `component_output` nodes present in the subgraph
+        const outPortMap = new Map(editingComponent.outputPorts.map((p) => [p.id, p]));
+        for (const n of subGraph.nodes) {
+          if (n.type === 'component_output') {
+            const cfg = n.data.config as { portId?: string; portLabel?: string; color?: string };
+            const pid = (cfg.portId ?? '').trim();
+            if (pid && !outPortMap.has(pid)) {
+              outPortMap.set(pid, {
+                id: pid,
+                label: cfg.portLabel || pid,
+                description: '',
+                color: cfg.color || 'emerald',
+              });
+            }
+          }
+        }
+        const syncedOutputPorts = Array.from(outPortMap.values());
+        const updated = await api.updateCustomNode(editingComponent.id, {
+          subGraph,
+          outputPorts: syncedOutputPorts,
+        });
+        setCustomNodes((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+        setComponentStack((prev) =>
+          prev.map((frame, i) =>
+            i === prev.length - 1 ? { ...frame, component: updated } : frame
+          )
+        );
+        setDirty(false);
+        if (!silent) showToast(`Component "${updated.name}" saved`);
+        return updated;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [editingComponent, showToast]
+  );
+
+  const handleTestEditingComponent = useCallback(
+    async (dryRun: boolean) => {
+      if (!editingComponent) return;
+      setTestingComponent(true);
+      try {
+        if (dirty) {
+          await handleSaveEditingComponent(true);
+        }
+        const testEnv: EnvType = activeEnv === 'PROD' ? 'DEV' : activeEnv;
+        const cinNode = nodesRef.current.find((n) => n.data.nodeType === 'component_input');
+        const cinSample = (cinNode?.data.config as { sampleInput?: unknown } | undefined)?.sampleInput;
+        const sampleInput =
+          cinSample && typeof cinSample === 'object' && Object.keys(cinSample as object).length > 0
+            ? [cinSample]
+            : editingComponent.sampleInput;
+
+        const res = await api.testCustomNode(editingComponent.id, {
+          sampleInput,
+          env: testEnv,
+          dryRun,
+        });
+
+        const nextOutputs: Record<string, unknown> = { ...(res.innerNodeOutputs ?? {}) };
+        const nextRuntime: Record<string, NodeRuntimeBadge> = {};
+        for (const n of nodesRef.current) {
+          if (n.id in nextOutputs) {
+            const out = nextOutputs[n.id] as { ok?: boolean; error?: string } | undefined;
+            const failed = out && typeof out === 'object' && out.ok === false;
+            nextRuntime[n.id] = {
+              status: failed ? 'failed' : 'success',
+              dataPreview: failed
+                ? String(out?.error ?? 'Failed')
+                : dryRun
+                  ? 'Dry-Run OK'
+                  : 'OK',
+              error: failed ? String(out?.error ?? '') : null,
+            };
+          }
+        }
+        setNodeOutputs(nextOutputs);
+        setNodeRuntime(nextRuntime);
+        showToast(
+          `${dryRun ? 'Dry-Run' : testEnv} Test OK (${res.durationMs}ms) → Active Ports: [${(res.activePorts ?? []).join(', ')}]`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Component test failed');
+      } finally {
+        setTestingComponent(false);
+      }
+    },
+    [activeEnv, dirty, editingComponent, handleSaveEditingComponent, showToast]
+  );
+
+  const handleExitComponentSubgraph = useCallback(
+    async (popCount = 1) => {
+      if (componentStack.length === 0) return;
+      if (dirty && !effectiveLocked) {
+        await handleSaveEditingComponent(true);
+      }
+      const targetIdx = Math.max(0, componentStack.length - popCount);
+      const restoreFrame = componentStack[targetIdx];
+      setComponentStack((prev) => prev.slice(0, targetIdx));
+      setSelectedNodeId(null);
+      setNodeRuntime({});
+      setNodeOutputs(restoreFrame.parentNodeOutputs);
+      setDirty(false);
+      historyPastRef.current = [];
+      historyFutureRef.current = [];
+      setHistoryCounts({ past: 0, future: 0 });
+
+      const { rfNodes, rfEdges } = graphToReactFlow(
+        restoreFrame.savedParentGraph,
+        {},
+        effectiveLocked,
+        (id) => runHandlerRef.current(id),
+        (id) => openMapperRef.current(id),
+        (id) => openCodeRef.current(id),
+        (id, cfg) => inlineUpdateConfigRef.current(id, cfg),
+        (id) => deleteSelfRef.current(id)
+      );
+      setNodes(rfNodes);
+      setEdges(rfEdges);
+      setTimeout(() => {
+        rfInstanceRef.current?.fitView({ padding: 0.18, duration: 240 });
+      }, 45);
+    },
+    [
+      componentStack,
+      dirty,
+      effectiveLocked,
+      handleSaveEditingComponent,
+      setEdges,
+      setNodes,
+    ]
+  );
+
+  const handleGroupCreated = useCallback(
+    (result: GroupComponentResult) => {
+      pushUndoSnapshot();
+      const selectedIdSet = new Set(selectedGroupableNodes.map((n) => n.id));
+      const newCompNodeId = `comp_${Date.now().toString(36).slice(-4)}`;
+      const defaultParams: Record<string, unknown> = {};
+      for (const p of result.componentDef.paramsSchema) {
+        if (p.defaultValue !== '') defaultParams[p.name] = p.defaultValue;
+      }
+
+      const compCanvasNode: Node<CanvasNodeData> = {
+        id: newCompNodeId,
+        type: 'workflowNode',
+        position: result.centerPos,
+        draggable: !effectiveLocked,
+        data: {
+          label: result.componentDef.name,
+          nodeType: 'custom_node',
+          config: {
+            customNodeId: result.componentDef.id,
+            customNodeName: result.componentDef.name,
+            kind: 'composite',
+            params: defaultParams,
+          },
+          isLocked: effectiveLocked,
+          onRunToNode: (nid) => runHandlerRef.current(nid),
+          onOpenMapper: (nid) => openMapperRef.current(nid),
+          onOpenCodeEditor: (nid) => openCodeRef.current(nid),
+          onOpenComponentSubgraph: (cid) => openComponentRef.current(cid),
+          onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
+          onDeleteSelf: (nid) => deleteSelfRef.current(nid),
+        },
+      };
+
+      setCustomNodes((prev) => [result.componentDef, ...prev.filter((c) => c.id !== result.componentDef.id)]);
+      setNodes((prev) => [
+        ...prev.filter((n) => !selectedIdSet.has(n.id)).map((n) => ({ ...n, selected: false })),
+        compCanvasNode,
+      ]);
+      setEdges((prev) => {
+        const kept = prev.filter((e) => !selectedIdSet.has(e.source) && !selectedIdSet.has(e.target));
+        const remappedIn: Edge[] = result.externalIncomingRemap.map(({ edge, targetPortId }, i) => ({
+          ...edge,
+          id: `e_gin_${Date.now().toString(36)}_${i}`,
+          target: newCompNodeId,
+          targetHandle: targetPortId,
+        }));
+        const remappedOut: Edge[] = result.externalOutgoingRemap.map(({ edge, sourcePortId }, i) => ({
+          ...edge,
+          id: `e_gout_${Date.now().toString(36)}_${i}`,
+          source: newCompNodeId,
+          sourceHandle: sourcePortId,
+          label: sourcePortId,
+        }));
+        return [...kept, ...remappedIn, ...remappedOut];
+      });
+
+      setSelectedNodeId(newCompNodeId);
+      setShowGroupModal(false);
+      setDirty(true);
+      showToast(
+        `Grouped ${selectedGroupableNodes.length} nodes into "${result.componentDef.name}" — double-click to edit inside!`
+      );
+    },
+    [effectiveLocked, pushUndoSnapshot, selectedGroupableNodes, setEdges, setNodes, showToast]
+  );
 
   const handleSaveWorkflow = useCallback(
     async (silent = false): Promise<Workflow | null> => {
+      if (editingComponent) {
+        await handleSaveEditingComponent(silent);
+        return null;
+      }
       if (!activeWorkflowId) return null;
       setSaving(true);
       try {
@@ -870,7 +1525,17 @@ export default function App() {
         setSaving(false);
       }
     },
-    [activeEnv, activeWorkflowId, edges, isLocked, nodes, showToast, workflowName]
+    [
+      activeEnv,
+      activeWorkflowId,
+      edges,
+      editingComponent,
+      handleSaveEditingComponent,
+      isLocked,
+      nodes,
+      showToast,
+      workflowName,
+    ]
   );
 
   const attachToExecution = useCallback((summary: ExecutionSummary) => {
@@ -1354,126 +2019,373 @@ export default function App() {
   const handleConnect = useCallback(
     (connection: RFConnection) => {
       if (effectiveLocked) return;
+      connectSucceededRef.current = true;
       pushUndoSnapshot();
-      const label =
-        connection.sourceHandle === 'item'
-          ? 'Each Item'
-          : connection.sourceHandle === 'done'
-            ? 'Done'
-            : connection.sourceHandle === 'true'
-              ? 'True'
-              : connection.sourceHandle === 'false'
-                ? 'False'
-                : connection.sourceHandle === 'default'
-                  ? 'Default'
-                  : connection.sourceHandle?.startsWith('case_')
-                    ? connection.sourceHandle
-                    : undefined;
+      const srcNode = nodesRef.current.find((n) => n.id === connection.source);
+      const label = resolveEdgePortLabel(connection.sourceHandle, srcNode, customNodeById);
+      const stroke = resolveEdgeSemanticColor(
+        { sourceHandle: connection.sourceHandle },
+        srcNode,
+        customNodeById
+      );
 
       setEdges((eds) =>
         addEdge(
           {
             ...connection,
             label,
-            markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
-            style: {
-              stroke:
-                connection.sourceHandle === 'true' || connection.sourceHandle === 'done'
-                  ? '#34d399'
-                  : connection.sourceHandle === 'false'
-                    ? '#fb7185'
-                    : connection.sourceHandle === 'item' || connection.sourceHandle?.startsWith('case_')
-                      ? '#fbbf24'
-                      : '#64748b',
-              strokeWidth: 2,
-            },
+            markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
+            style: { stroke, strokeWidth: 2 },
           },
           eds
         )
       );
       setDirty(true);
     },
-    [effectiveLocked, pushUndoSnapshot, setEdges]
+    [customNodeById, effectiveLocked, pushUndoSnapshot, setEdges]
   );
 
-  const handleAddNode = (type: NodeType) => {
-    if (effectiveLocked) return;
-    pushUndoSnapshot();
-    const count = nodes.filter((n) => n.data.nodeType === type).length + 1;
-    const id = `${type.split('_')[0]}_${Date.now().toString(36).slice(-4)}`;
-    const nextNum =
-      type === 'sticky_note'
-        ? undefined
-        : getNextNodeNumber(nodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
-    const newNode: Node<CanvasNodeData> = {
-      id,
-      type: type === 'sticky_note' ? 'stickyNote' : 'workflowNode',
-      position: { x: 160 + (nodes.length % 5) * 140, y: 120 + Math.floor(nodes.length / 5) * 160 },
-      draggable: !effectiveLocked,
-      data: {
-        label: type === 'sticky_note' ? `Note ${count}` : `${NODE_META[type].title} ${count}`,
-        nodeNumber: nextNum,
-        nodeType: type,
-        config: createDefaultNodeConfig(type),
-        isLocked: effectiveLocked,
-        onRunToNode: (nid) => runHandlerRef.current(nid),
-        onOpenMapper: (nid) => openMapperRef.current(nid),
-        onOpenCodeEditor: (nid) => openCodeRef.current(nid),
-        onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
-        onDeleteSelf: (nid) => deleteSelfRef.current(nid),
-      },
-    };
-    setNodes((prev) => [...prev, newNode]);
-    setSelectedNodeId(id);
-    setDirty(true);
-  };
-
-  const handleAddCustomNode = (def: CustomNodeDefinition) => {
-    if (effectiveLocked || !activeWorkflowId) return;
-    pushUndoSnapshot();
-    const id = `cnode_${Date.now().toString(36).slice(-4)}`;
-    const nextNum = getNextNodeNumber(nodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
-    const defaultParams: Record<string, unknown> = {};
-    for (const p of def.paramsSchema) {
-      if (p.defaultValue !== '') defaultParams[p.name] = p.defaultValue;
-    }
-    const newNode: Node<CanvasNodeData> = {
-      id,
-      type: 'workflowNode',
-      position: { x: 180 + (nodes.length % 5) * 140, y: 140 + Math.floor(nodes.length / 5) * 160 },
-      draggable: !effectiveLocked,
-      data: {
-        label: def.name,
-        nodeNumber: nextNum,
-        nodeType: 'custom_node',
-        config: {
-          customNodeId: def.id,
-          customNodeName: def.name,
-          params: defaultParams,
+  const handleAddNode = useCallback(
+    (
+      type: NodeType,
+      customPosition?: { x: number; y: number },
+      opts?: { skipUndo?: boolean }
+    ): Node<CanvasNodeData> | null => {
+      if (effectiveLocked) return null;
+      if (!opts?.skipUndo) pushUndoSnapshot();
+      const curNodes = nodesRef.current;
+      const count = curNodes.filter((n) => n.data.nodeType === type).length + 1;
+      const id = `${type.split('_')[0]}_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+      const nextNum =
+        type === 'sticky_note'
+          ? undefined
+          : getNextNodeNumber(curNodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
+      const newNode: Node<CanvasNodeData> = {
+        id,
+        type: type === 'sticky_note' ? 'stickyNote' : 'workflowNode',
+        position: customPosition ?? {
+          x: 160 + (curNodes.length % 5) * 140,
+          y: 120 + Math.floor(curNodes.length / 5) * 160,
         },
-        isLocked: effectiveLocked,
-        onRunToNode: (nid) => runHandlerRef.current(nid),
-        onOpenMapper: (nid) => openMapperRef.current(nid),
-        onOpenCodeEditor: (nid) => openCodeRef.current(nid),
-        onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
-        onDeleteSelf: (nid) => deleteSelfRef.current(nid),
-      },
-    };
-    setNodes((prev) => [...prev, newNode]);
-    setSelectedNodeId(id);
-    setDirty(true);
-  };
+        draggable: !effectiveLocked,
+        data: {
+          label: type === 'sticky_note' ? `Note ${count}` : `${NODE_META[type].title} ${count}`,
+          nodeNumber: nextNum,
+          nodeType: type,
+          config: createDefaultNodeConfig(type),
+          isLocked: effectiveLocked,
+          onRunToNode: (nid) => runHandlerRef.current(nid),
+          onOpenMapper: (nid) => openMapperRef.current(nid),
+          onOpenCodeEditor: (nid) => openCodeRef.current(nid),
+          onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
+          onDeleteSelf: (nid) => deleteSelfRef.current(nid),
+        },
+      };
+      setNodes((prev) => [...prev, newNode]);
+      setSelectedNodeId(id);
+      setDirty(true);
+      return newNode;
+    },
+    [effectiveLocked, pushUndoSnapshot, setNodes]
+  );
 
-  const handleCreateWorkflow = async () => {
-    const name = prompt('New Workflow Name:', 'New API Pipeline');
-    if (!name?.trim()) return;
-    const created = await api.createWorkflow({
-      name: name.trim(),
-      defaultEnv: activeEnv,
-      graph: { nodes: [], edges: [] },
-    });
-    setWorkflows((prev) => [created, ...prev]);
-    loadWorkflowIntoCanvas(created);
+  const handleAddCustomNode = useCallback(
+    (
+      def: CustomNodeDefinition,
+      customPosition?: { x: number; y: number },
+      opts?: { skipUndo?: boolean }
+    ): Node<CanvasNodeData> | null => {
+      if (effectiveLocked || (!activeWorkflowId && !editingComponent)) return null;
+      if (editingComponent && def.id === editingComponent.id) {
+        showToast('Cannot nest a Component directly inside itself');
+        return null;
+      }
+      if (!opts?.skipUndo) pushUndoSnapshot();
+      const curNodes = nodesRef.current;
+      const id = `${def.kind === 'composite' ? 'comp' : 'cnode'}_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+      const nextNum = getNextNodeNumber(curNodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
+      const defaultParams: Record<string, unknown> = {};
+      for (const p of def.paramsSchema) {
+        if (p.defaultValue !== '') defaultParams[p.name] = p.defaultValue;
+      }
+      const newNode: Node<CanvasNodeData> = {
+        id,
+        type: 'workflowNode',
+        position: customPosition ?? {
+          x: 180 + (curNodes.length % 5) * 140,
+          y: 140 + Math.floor(curNodes.length / 5) * 160,
+        },
+        draggable: !effectiveLocked,
+        data: {
+          label: def.name,
+          nodeNumber: nextNum,
+          nodeType: 'custom_node',
+          customNodeDef: def,
+          config: {
+            customNodeId: def.id,
+            customNodeName: def.name,
+            kind: def.kind ?? 'code',
+            params: defaultParams,
+          },
+          isLocked: effectiveLocked,
+          onRunToNode: (nid) => runHandlerRef.current(nid),
+          onOpenMapper: (nid) => openMapperRef.current(nid),
+          onOpenCodeEditor: (nid) => openCodeRef.current(nid),
+          onOpenComponentSubgraph: (cid) => openComponentRef.current(cid),
+          onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
+          onDeleteSelf: (nid) => deleteSelfRef.current(nid),
+        },
+      };
+      setNodes((prev) => [...prev, newNode]);
+      setSelectedNodeId(id);
+      setDirty(true);
+      return newNode;
+    },
+    [activeWorkflowId, editingComponent, effectiveLocked, pushUndoSnapshot, setNodes, showToast]
+  );
+
+  const wireNewNodeFromQuickAdd = useCallback(
+    (
+      newNode: Node<CanvasNodeData>,
+      customDef: CustomNodeDefinition | null,
+      pendingWire: PendingWireContext | null | undefined,
+      insertOnEdge: InsertOnEdgeContext | null | undefined
+    ) => {
+      const targetHandle = getDefaultTargetHandle(newNode.data.nodeType, customDef);
+      const sourceHandle = getDefaultSourceHandle(
+        newNode.data.nodeType,
+        customDef,
+        newNode.data.config
+      );
+
+      if (insertOnEdge) {
+        const origEdge = edgesRef.current.find((e) => e.id === insertOnEdge.edgeId);
+        if (!origEdge) return;
+        setEdges((eds) => {
+          const withoutOrig = eds.filter((e) => e.id !== origEdge.id);
+          const next = [...withoutOrig];
+          if (targetHandle !== null) {
+            next.push({
+              id: `e_${origEdge.source}_${newNode.id}_${Date.now().toString(36).slice(-3)}`,
+              source: origEdge.source,
+              sourceHandle: origEdge.sourceHandle ?? undefined,
+              target: newNode.id,
+              targetHandle: targetHandle ?? undefined,
+              label: origEdge.label,
+              markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
+              style: { strokeWidth: 2 },
+            });
+          }
+          if (sourceHandle !== null) {
+            const outLabel = resolveEdgePortLabel(sourceHandle, newNode, customNodeById);
+            next.push({
+              id: `e_${newNode.id}_${origEdge.target}_${Date.now().toString(36).slice(-3)}`,
+              source: newNode.id,
+              sourceHandle: sourceHandle ?? undefined,
+              target: origEdge.target,
+              targetHandle: origEdge.targetHandle ?? undefined,
+              label: outLabel,
+              markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
+              style: { strokeWidth: 2 },
+            });
+          }
+          return next;
+        });
+        setDirty(true);
+        return;
+      }
+
+      if (pendingWire) {
+        if (pendingWire.handleType === 'source' && targetHandle !== null) {
+          const srcNode = nodesRef.current.find((n) => n.id === pendingWire.nodeId);
+          const label = resolveEdgePortLabel(pendingWire.handleId, srcNode, customNodeById);
+          setEdges((eds) =>
+            addEdge(
+              {
+                source: pendingWire.nodeId,
+                sourceHandle: pendingWire.handleId ?? null,
+                target: newNode.id,
+                targetHandle: targetHandle ?? null,
+                label,
+                markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
+                style: { strokeWidth: 2 },
+              },
+              eds
+            )
+          );
+          setDirty(true);
+        } else if (pendingWire.handleType === 'target' && sourceHandle !== null) {
+          const label = resolveEdgePortLabel(sourceHandle, newNode, customNodeById);
+          setEdges((eds) =>
+            addEdge(
+              {
+                source: newNode.id,
+                sourceHandle: sourceHandle ?? null,
+                target: pendingWire.nodeId,
+                targetHandle: pendingWire.handleId ?? null,
+                label,
+                markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' },
+                style: { strokeWidth: 2 },
+              },
+              eds
+            )
+          );
+          setDirty(true);
+        }
+      }
+    },
+    [customNodeById, setEdges]
+  );
+
+  const handleQuickAddSelectBuiltin = useCallback(
+    (type: NodeType) => {
+      if (!quickAddState) return;
+      const { flowPos, pendingWire, insertOnEdge } = quickAddState;
+      pushUndoSnapshot();
+      const placedPos =
+        pendingWire?.handleType === 'source'
+          ? { x: flowPos.x, y: flowPos.y - 45 }
+          : pendingWire?.handleType === 'target'
+            ? { x: flowPos.x - 260, y: flowPos.y - 45 }
+            : { x: flowPos.x - 128, y: flowPos.y - 45 };
+      const created = handleAddNode(type, placedPos, { skipUndo: true });
+      if (created) {
+        wireNewNodeFromQuickAdd(created, null, pendingWire, insertOnEdge);
+      }
+      setQuickAddState(null);
+    },
+    [handleAddNode, pushUndoSnapshot, quickAddState, wireNewNodeFromQuickAdd]
+  );
+
+  const handleQuickAddSelectCustom = useCallback(
+    (def: CustomNodeDefinition) => {
+      if (!quickAddState) return;
+      const { flowPos, pendingWire, insertOnEdge } = quickAddState;
+      pushUndoSnapshot();
+      const placedPos =
+        pendingWire?.handleType === 'source'
+          ? { x: flowPos.x, y: flowPos.y - 50 }
+          : pendingWire?.handleType === 'target'
+            ? { x: flowPos.x - 280, y: flowPos.y - 50 }
+            : { x: flowPos.x - 135, y: flowPos.y - 50 };
+      const created = handleAddCustomNode(def, placedPos, { skipUndo: true });
+      if (created) {
+        wireNewNodeFromQuickAdd(created, def, pendingWire, insertOnEdge);
+      }
+      setQuickAddState(null);
+    },
+    [handleAddCustomNode, pushUndoSnapshot, quickAddState, wireNewNodeFromQuickAdd]
+  );
+
+  const handlePasteAtPos = useCallback(
+    (flowPos: { x: number; y: number }) => {
+      if (effectiveLocked || !copiedNodeRef.current) return;
+      const src = copiedNodeRef.current;
+      pushUndoSnapshot();
+      const newId = `${src.data.nodeType.split('_')[0]}_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+      const pasted: Node<CanvasNodeData> = {
+        ...src,
+        id: newId,
+        selected: false,
+        position: { x: flowPos.x - 128, y: flowPos.y - 45 },
+        data: {
+          ...src.data,
+          label: `${src.data.label} (Copy)`,
+          config: structuredClone(src.data.config),
+          pinnedOutput:
+            src.data.pinnedOutput !== undefined
+              ? structuredClone(src.data.pinnedOutput)
+              : undefined,
+          runtime: undefined,
+        },
+      };
+      setNodes((prev) => [...prev, pasted]);
+      setSelectedNodeId(newId);
+      setDirty(true);
+      showToast(`Pasted "${src.data.label}"`);
+    },
+    [effectiveLocked, pushUndoSnapshot, setNodes, showToast]
+  );
+
+  const handleToggleMuteNode = useCallback(
+    (nodeId: string) => {
+      if (effectiveLocked) return;
+      pushUndoSnapshot();
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === nodeId ? { ...n, data: { ...n.data, disabled: !n.data.disabled } } : n
+        )
+      );
+      setDirty(true);
+    },
+    [effectiveLocked, pushUndoSnapshot, setNodes]
+  );
+
+  const handleDeleteNodesByIds = useCallback(
+    (nodeIds: string[]) => {
+      if (effectiveLocked || nodeIds.length === 0) return;
+      const idSet = new Set(nodeIds);
+      pushUndoSnapshot();
+      setNodes((prev) => prev.filter((n) => !idSet.has(n.id)));
+      setEdges((prev) => prev.filter((e) => !idSet.has(e.source) && !idSet.has(e.target)));
+      if (selectedNodeId && idSet.has(selectedNodeId)) setSelectedNodeId(null);
+      setDirty(true);
+    },
+    [effectiveLocked, pushUndoSnapshot, selectedNodeId, setEdges, setNodes]
+  );
+
+  const handleCanvasDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      setIsDraggingFromPalette(false);
+      const raw = e.dataTransfer.getData(PALETTE_DND_MIME);
+      if (!raw || effectiveLocked || (!activeWorkflowId && !editingComponent)) return;
+      e.preventDefault();
+      try {
+        const payload = JSON.parse(raw) as
+          | { kind: 'builtin'; nodeType: NodeType }
+          | { kind: 'custom'; customNodeId: string };
+        const flowPos = rfInstanceRef.current?.screenToFlowPosition({
+          x: e.clientX,
+          y: e.clientY,
+        }) ?? { x: 240, y: 180 };
+        const centered = { x: flowPos.x - 128, y: flowPos.y - 45 };
+        if (payload.kind === 'builtin') {
+          handleAddNode(payload.nodeType, centered);
+        } else if (payload.kind === 'custom') {
+          const def = customNodeById.get(payload.customNodeId);
+          if (def) handleAddCustomNode(def, centered);
+        }
+      } catch {
+        // ignore invalid drag payload
+      }
+    },
+    [
+      activeWorkflowId,
+      customNodeById,
+      editingComponent,
+      effectiveLocked,
+      handleAddCustomNode,
+      handleAddNode,
+    ]
+  );
+
+  const handleSubmitCreateWorkflow = async (rawName?: string) => {
+    const cleanName = (rawName ?? newWorkflowNameInput).trim();
+    if (!cleanName) return;
+    try {
+      const created = await api.createWorkflow({
+        name: cleanName,
+        defaultEnv: activeEnv,
+        graph: { nodes: [], edges: [] },
+      });
+      setWorkflows((prev) => [created, ...prev]);
+      loadWorkflowIntoCanvas(created);
+      setCreatingWorkflowInline(false);
+      setNewWorkflowNameInput('New API Pipeline');
+      showToast(`Created workflow "${created.name}"`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to create workflow', 'error');
+    }
   };
 
   const handleDuplicateWorkflow = async (id: string) => {
@@ -1484,17 +2396,22 @@ export default function App() {
   };
 
   const handleDeleteWorkflow = async (id: string) => {
-    if (!confirm('Delete this workflow?')) return;
-    await api.deleteWorkflow(id);
-    const remaining = workflows.filter((w) => w.id !== id);
-    setWorkflows(remaining);
-    if (activeWorkflowId === id) {
-      if (remaining[0]) loadWorkflowIntoCanvas(remaining[0]);
-      else {
-        setActiveWorkflowId(null);
-        setNodes([]);
-        setEdges([]);
+    try {
+      await api.deleteWorkflow(id);
+      setConfirmDeleteWorkflowId(null);
+      const remaining = workflows.filter((w) => w.id !== id);
+      setWorkflows(remaining);
+      if (activeWorkflowId === id) {
+        if (remaining[0]) loadWorkflowIntoCanvas(remaining[0]);
+        else {
+          setActiveWorkflowId(null);
+          setNodes([]);
+          setEdges([]);
+        }
       }
+      showToast('Workflow deleted');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete workflow failed');
     }
   };
 
@@ -1646,9 +2563,21 @@ export default function App() {
         graphNodesForAnalysis,
         graphEdgesForAnalysis,
         selectedNodeId,
-        nodeOutputs
+        nodeOutputs,
+        editingComponent
+          ? {
+              componentParamsSchema: editingComponent.paramsSchema,
+              componentInputPorts: editingComponent.inputPorts,
+            }
+          : undefined
       ),
-    [graphEdgesForAnalysis, graphNodesForAnalysis, nodeOutputs, selectedNodeId]
+    [
+      editingComponent,
+      graphEdgesForAnalysis,
+      graphNodesForAnalysis,
+      nodeOutputs,
+      selectedNodeId,
+    ]
   );
 
   const codeUpstreamAnalysis = useMemo(
@@ -1658,10 +2587,22 @@ export default function App() {
             graphNodesForAnalysis,
             graphEdgesForAnalysis,
             codeModalNodeId,
-            nodeOutputs
+            nodeOutputs,
+            editingComponent
+              ? {
+                  componentParamsSchema: editingComponent.paramsSchema,
+                  componentInputPorts: editingComponent.inputPorts,
+                }
+              : undefined
           )
         : undefined,
-    [codeModalNodeId, graphEdgesForAnalysis, graphNodesForAnalysis, nodeOutputs]
+    [
+      codeModalNodeId,
+      editingComponent,
+      graphEdgesForAnalysis,
+      graphNodesForAnalysis,
+      nodeOutputs,
+    ]
   );
 
   const handleToggleLock = async () => {
@@ -1862,47 +2803,15 @@ export default function App() {
             ))}
           </div>
 
-          {pageTab === 'canvas' && activeWorkflowId && (
+          {pageTab === 'canvas' && editingComponent && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-200">
+              <Blocks className="h-3.5 w-3.5 text-emerald-400" />
+              Subgraph Mode
+            </span>
+          )}
+
+          {pageTab === 'canvas' && activeWorkflowId && !editingComponent && (
             <>
-              <button
-                type="button"
-                onClick={() => setShowHistoryModal(true)}
-                title="Version History, Diff & Rollback"
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white"
-              >
-                <GitBranch className="h-3.5 w-3.5 text-indigo-400" />
-                Versions
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowAutomationModal(true)}
-                title="Cron Schedule, Incoming Webhook & Notifications"
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
-                  activeWorkflowObj?.scheduleEnabled || activeWorkflowObj?.webhookEnabled
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white'
-                }`}
-              >
-                <Clock className="h-3.5 w-3.5 text-amber-400" />
-                Triggers
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleToggleLock()}
-                disabled={authEnabled && currentUser?.role === 'operator'}
-                title={effectiveLocked ? 'Unlock Canvas (Builder Mode)' : 'Lock Canvas (Run-Only Mode)'}
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-[11px] font-medium transition disabled:opacity-60 ${
-                  effectiveLocked
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                {effectiveLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-                {effectiveLocked ? 'Run-Only' : 'Builder'}
-              </button>
-
               <button
                 type="button"
                 disabled={saving || effectiveLocked}
@@ -2087,10 +2996,31 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast */}
+      {/* Semantic Toast */}
       {toast && (
-        <div className="fixed bottom-6 right-6 z-50 rounded-xl border border-indigo-500/40 bg-slate-900 px-4 py-2.5 text-xs font-medium text-indigo-200 shadow-2xl">
-          {toast}
+        <div
+          className={`fixed bottom-6 right-6 z-50 flex max-w-md items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-2xl backdrop-blur-md ${
+            toast.tone === 'success'
+              ? 'border-emerald-500/50 bg-emerald-950/95 text-emerald-100'
+              : toast.tone === 'error'
+                ? 'border-rose-500/60 bg-rose-950/95 text-rose-100'
+                : toast.tone === 'warning'
+                  ? 'border-amber-500/55 bg-amber-950/95 text-amber-100'
+                  : 'border-indigo-500/45 bg-slate-900/95 text-indigo-100'
+          }`}
+        >
+          {toast.tone === 'success' && <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />}
+          {toast.tone === 'error' && <XCircle className="h-4 w-4 shrink-0 text-rose-400" />}
+          {toast.tone === 'warning' && <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />}
+          {toast.tone === 'info' && <Sparkles className="h-4 w-4 shrink-0 text-indigo-400" />}
+          <span className="min-w-0 flex-1">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="shrink-0 rounded p-0.5 opacity-60 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -2109,6 +3039,9 @@ export default function App() {
             onOpenWorkflowOnCanvas={(wf) => {
               loadWorkflowIntoCanvas(wf);
               setPageTab('canvas');
+            }}
+            onOpenComponentOnCanvas={(comp) => {
+              handleOpenComponentSubgraph(comp.id);
             }}
           />
         </Suspense>
@@ -2132,216 +3065,760 @@ export default function App() {
         </Suspense>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Left Sidebar: Saved Workflows + Node Palette */}
-          <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900/80">
-            {/* Workflows list */}
-            <div className="flex max-h-56 flex-col border-b border-slate-800 p-3">
-              <div className="mb-2 flex items-center justify-between gap-1">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  Workflows
-                </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    title="Import Workflow JSON"
-                    onClick={() => setShowImportModal(true)}
-                    className="rounded-md border border-slate-700 bg-slate-800 p-1 text-emerald-300 hover:bg-slate-700"
-                  >
-                    <FileUp className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!activeWorkflowId}
-                    title="Export Active Workflow JSON"
-                    onClick={async () => {
-                      if (dirty) await handleSaveWorkflow(true);
-                      setShowExportModal(true);
-                    }}
-                    className="rounded-md border border-slate-700 bg-slate-800 p-1 text-sky-300 hover:bg-slate-700 disabled:opacity-40"
-                  >
-                    <Download className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCreateWorkflow()}
-                    className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-600/30"
-                  >
-                    <Plus className="h-3 w-3" /> New
-                  </button>
-                </div>
-              </div>
-              {workflows.length > 5 && (
-                <input
-                  value={workflowSearch}
-                  onChange={(e) => setWorkflowSearch(e.target.value)}
-                  placeholder="Filter workflows..."
-                  className="mb-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 outline-none placeholder:text-slate-500 focus:border-indigo-500"
-                />
-              )}
-              <div className="space-y-1 overflow-y-auto">
-                {workflows
-                  .filter(
-                    (wf) =>
-                      !workflowSearch.trim() ||
-                      wf.name.toLowerCase().includes(workflowSearch.toLowerCase())
-                  )
-                  .map((wf) => (
-                  <div
-                    key={wf.id}
-                    onClick={() => loadWorkflowIntoCanvas(wf)}
-                    className={`group flex cursor-pointer items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs transition ${
-                      wf.id === activeWorkflowId
-                        ? 'border-indigo-500/60 bg-indigo-500/15 text-white'
-                        : 'border-transparent text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      {wf.reviewStatus === 'pending_review' && (
-                        <span
-                          title="AI Draft — Pending Human Review"
-                          className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
-                        />
-                      )}
-                      <span className="truncate font-medium">{wf.name}</span>
-                    </div>
-                    <div className="hidden shrink-0 items-center gap-1 group-hover:flex">
-                      <button
-                        type="button"
-                        title="Duplicate"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDuplicateWorkflow(wf.id);
-                        }}
-                        className="rounded p-0.5 text-slate-400 hover:text-white"
-                      >
-                        <Copy className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Delete"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDeleteWorkflow(wf.id);
-                        }}
-                        className="rounded p-0.5 text-slate-400 hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
+          {/* Left Sidebar: Saved Workflows + Searchable Grouped Node & Component Palette */}
+          {!sidebarCollapsed && (
+            <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900/80">
+              {/* Workflows list */}
+              <div className="flex max-h-44 flex-col border-b border-slate-800 p-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Workflows ({workflows.length})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewWorkflowNameInput('New API Pipeline');
+                        setCreatingWorkflowInline((v) => !v);
+                      }}
+                      className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-600/35"
+                    >
+                      <Plus className="h-3 w-3" /> New
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleSidebar}
+                      title="Collapse Sidebar"
+                      className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                    >
+                      <PanelLeftClose className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                ))}
-              </div>
-            </div>
+                </div>
 
-            {/* Active workflow name quick edit */}
-            {activeWorkflowId && (
-              <div className="border-b border-slate-800 px-3 py-2">
-                <label className="mb-1 block text-[10px] uppercase tracking-wider text-slate-500">
-                  Workflow Name
-                </label>
-                <input
-                  value={workflowName}
-                  disabled={effectiveLocked}
-                  onChange={(e) => {
-                    setWorkflowName(e.target.value);
-                    setDirty(true);
-                  }}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
-                />
-              </div>
-            )}
-
-            {/* Node Palette */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  Add Node
-                </span>
-                {effectiveLocked && (
-                  <span className="text-[10px] text-amber-400">Locked</span>
+                {creatingWorkflowInline && (
+                  <div className="mb-1.5 flex items-center gap-1 rounded-lg border border-indigo-500/50 bg-slate-950 p-1">
+                    <input
+                      autoFocus
+                      value={newWorkflowNameInput}
+                      onChange={(e) => setNewWorkflowNameInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSubmitCreateWorkflow();
+                        } else if (e.key === 'Escape') {
+                          setCreatingWorkflowInline(false);
+                        }
+                      }}
+                      placeholder="Workflow name..."
+                      className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmitCreateWorkflow()}
+                      className="rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-indigo-500"
+                    >
+                      Add
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingWorkflowInline(false)}
+                      className="rounded p-0.5 text-slate-400 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
                 )}
-              </div>
-              <div className="space-y-1.5">
-                {NODE_TYPES_LIST.map((type) => {
-                  const meta = NODE_META[type];
-                  const Icon = meta.icon;
-                  return (
-                    <button
-                      key={type}
-                      type="button"
-                      disabled={effectiveLocked || !activeWorkflowId}
-                      onClick={() => handleAddNode(type)}
-                      className="flex w-full items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-950/70 px-2.5 py-2 text-left transition hover:border-slate-600 hover:bg-slate-800/80 disabled:cursor-not-allowed disabled:opacity-45"
-                    >
+
+                {workflows.length > 5 && (
+                  <input
+                    value={workflowSearch}
+                    onChange={(e) => setWorkflowSearch(e.target.value)}
+                    placeholder="Filter workflows..."
+                    className="mb-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 outline-none placeholder:text-slate-500 focus:border-indigo-500"
+                  />
+                )}
+                <div className="space-y-0.5 overflow-y-auto">
+                  {workflows
+                    .filter(
+                      (wf) =>
+                        !workflowSearch.trim() ||
+                        wf.name.toLowerCase().includes(workflowSearch.toLowerCase())
+                    )
+                    .map((wf) => (
                       <div
-                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${meta.badgeBg}`}
+                        key={wf.id}
+                        onClick={() => loadWorkflowIntoCanvas(wf)}
+                        className={`group flex cursor-pointer items-center justify-between rounded-lg border px-2 py-1 text-xs transition ${
+                          wf.id === activeWorkflowId
+                            ? 'border-indigo-500/60 bg-indigo-500/15 text-white'
+                            : 'border-transparent text-slate-300 hover:bg-slate-800'
+                        }`}
                       >
-                        <Icon className="h-3.5 w-3.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-slate-100">
-                          {meta.title}
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {wf.reviewStatus === 'pending_review' && (
+                            <span
+                              title="AI Draft — Pending Human Review"
+                              className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+                            />
+                          )}
+                          <span className="truncate font-medium">{wf.name}</span>
                         </div>
-                        <div className="text-[10px] text-slate-500">{meta.category}</div>
+                        <div
+                          className={`shrink-0 items-center gap-1 ${
+                            confirmDeleteWorkflowId === wf.id ? 'flex' : 'hidden group-hover:flex'
+                          }`}
+                        >
+                          {confirmDeleteWorkflowId === wf.id ? (
+                            <>
+                              <button
+                                type="button"
+                                title="Confirm Delete"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteWorkflow(wf.id);
+                                }}
+                                className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+                              >
+                                Del?
+                              </button>
+                              <button
+                                type="button"
+                                title="Cancel"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteWorkflowId(null);
+                                }}
+                                className="rounded bg-slate-700 px-1 py-0.5 text-[10px] text-slate-200 hover:bg-slate-600"
+                              >
+                                ✕
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                title="Duplicate"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDuplicateWorkflow(wf.id);
+                                }}
+                                className="rounded p-0.5 text-slate-400 hover:text-white"
+                              >
+                                <Copy className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteWorkflowId(wf.id);
+                                }}
+                                className="rounded p-0.5 text-slate-400 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                    </button>
-                  );
-                })}
+                    ))}
+                </div>
               </div>
 
-              {/* Reusable Custom Nodes Palette */}
-              {customNodes.length > 0 && (
-                <div className="mt-4 border-t border-slate-800 pt-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-fuchsia-400">
-                      Custom Nodes ({customNodes.length})
-                    </span>
+              {/* Palette Search Box */}
+              <div className="border-b border-slate-800 px-2.5 py-2">
+                <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 focus-within:border-indigo-500">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                  <input
+                    value={paletteSearch}
+                    onChange={(e) => setPaletteSearch(e.target.value)}
+                    placeholder="Search nodes & components..."
+                    className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-100 outline-none placeholder:text-slate-500"
+                  />
+                  {paletteSearch && (
                     <button
                       type="button"
-                      onClick={() => setPageTab('custom_mcp')}
-                      className="text-[10px] text-slate-400 hover:text-fuchsia-300"
+                      onClick={() => setPaletteSearch('')}
+                      className="text-slate-500 hover:text-slate-200"
                     >
-                      Manage
+                      <X className="h-3 w-3" />
                     </button>
-                  </div>
-                  <div className="space-y-1.5">
-                    {customNodes
-                      .filter((c) => c.reviewStatus !== 'rejected')
-                      .map((cn) => (
-                        <button
-                          key={cn.id}
-                          type="button"
-                          disabled={effectiveLocked || !activeWorkflowId}
-                          onClick={() => handleAddCustomNode(cn)}
-                          className="flex w-full items-center gap-2 rounded-xl border border-fuchsia-500/30 bg-slate-950/70 px-2.5 py-2 text-left transition hover:border-fuchsia-400 hover:bg-slate-800/80 disabled:opacity-45"
-                        >
-                          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300">
-                            <Puzzle className="h-3.5 w-3.5" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-semibold text-slate-100">
-                              {cn.name}
-                            </div>
-                            <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
-                              <span>{cn.language === 'python' ? 'PY' : 'JS'}</span>
-                              {cn.reviewStatus === 'pending_review' && (
-                                <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">
-                                  Draft
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </button>
-                      ))}
-                  </div>
+                  )}
                 </div>
-              )}
-            </div>
-          </aside>
+              </div>
+
+              {/* Node & Component Palette */}
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-2.5">
+                {(() => {
+                  const q = paletteSearch.trim().toLowerCase();
+                  const comps = customNodes.filter(
+                    (c) =>
+                      (c.kind ?? 'code') === 'composite' &&
+                      c.reviewStatus !== 'rejected' &&
+                      (!q ||
+                        c.name.toLowerCase().includes(q) ||
+                        c.description.toLowerCase().includes(q) ||
+                        'component'.includes(q))
+                  );
+                  const codeCustoms = customNodes.filter(
+                    (c) =>
+                      (c.kind ?? 'code') !== 'composite' &&
+                      c.reviewStatus !== 'rejected' &&
+                      (!q ||
+                        c.name.toLowerCase().includes(q) ||
+                        c.description.toLowerCase().includes(q) ||
+                        c.language.toLowerCase().includes(q))
+                  );
+                  const toggleCat = (id: string) =>
+                    setCollapsedPaletteCats((prev) => ({ ...prev, [id]: !prev[id] }));
+
+                  return (
+                    <>
+                      {/* Subgraph Boundary Nodes when editing inside a Component */}
+                      {editingComponent && (
+                        <div>
+                          <div className="mb-1.5 flex items-center justify-between">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                              Subgraph Ports
+                            </span>
+                          </div>
+                          <div className="space-y-1">
+                            {COMPONENT_BOUNDARY_TYPES.filter(
+                              (t) => !q || NODE_META[t].title.toLowerCase().includes(q) || t.includes(q)
+                            ).map((type) => {
+                              const meta = NODE_META[type];
+                              const Icon = meta.icon;
+                              return (
+                                <button
+                                  key={type}
+                                  type="button"
+                                  disabled={effectiveLocked}
+                                  draggable={!effectiveLocked}
+                                  onDragStart={(e) => {
+                                    e.dataTransfer.setData(
+                                      PALETTE_DND_MIME,
+                                      JSON.stringify({ kind: 'builtin', nodeType: type })
+                                    );
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onClick={() => handleAddNode(type)}
+                                  title="Click to add or drag onto canvas"
+                                  className="flex w-full cursor-grab items-center gap-2 rounded-lg border border-cyan-500/35 bg-cyan-950/25 px-2 py-1.5 text-left transition hover:border-cyan-400 hover:bg-slate-800/80 active:cursor-grabbing disabled:opacity-45"
+                                >
+                                  <div
+                                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${meta.badgeBg}`}
+                                  >
+                                    <Icon className="h-3.5 w-3.5" />
+                                  </div>
+                                  <span className="truncate text-xs font-semibold text-cyan-100">
+                                    {meta.title}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* ComfyUI-Style Reusable Components — Pinned Prominently at Top */}
+                      <div>
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <button
+                            type="button"
+                            onClick={() => toggleCat('components')}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-400 hover:text-emerald-300"
+                          >
+                            {collapsedPaletteCats.components && !q ? (
+                              <ChevronRight className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                            <Blocks className="h-3 w-3" /> Components ({comps.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPageTab('custom_mcp')}
+                            className="text-[10px] text-slate-400 hover:text-emerald-300"
+                          >
+                            + Manage
+                          </button>
+                        </div>
+                        {(!collapsedPaletteCats.components || Boolean(q)) && (
+                          <div className="space-y-1">
+                            {comps.length === 0 ? (
+                              <div className="rounded-lg border border-dashed border-slate-800 px-2.5 py-2 text-[10px] text-slate-500">
+                                {q
+                                  ? 'No matching components'
+                                  : 'Select nodes (Shift+Drag) → Group into Component'}
+                              </div>
+                            ) : (
+                              comps.map((cn) => (
+                                <div
+                                  key={cn.id}
+                                  draggable={!effectiveLocked && Boolean(activeWorkflowId || editingComponent)}
+                                  onDragStart={(e) => {
+                                    if (effectiveLocked || (!activeWorkflowId && !editingComponent)) return;
+                                    e.dataTransfer.setData(
+                                      PALETTE_DND_MIME,
+                                      JSON.stringify({ kind: 'custom', customNodeId: cn.id })
+                                    );
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onClick={() => {
+                                    if (!effectiveLocked && (activeWorkflowId || editingComponent)) {
+                                      handleAddCustomNode(cn);
+                                    }
+                                  }}
+                                  title="Click to add or drag onto canvas"
+                                  className={`group flex w-full items-center gap-2 rounded-lg border border-emerald-500/35 bg-slate-950/85 px-2 py-1.5 text-left transition ${
+                                    effectiveLocked || (!activeWorkflowId && !editingComponent)
+                                      ? 'cursor-not-allowed opacity-45'
+                                      : 'cursor-grab hover:border-emerald-400 hover:bg-slate-800/85 active:cursor-grabbing'
+                                  }`}
+                                >
+                                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
+                                    <Blocks className="h-3.5 w-3.5" />
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[11px] font-semibold text-slate-100">
+                                      {cn.name}
+                                    </div>
+                                    <div className="flex items-center gap-1 text-[9px] text-slate-400">
+                                      <span>{cn.subGraph?.nodes.length ?? 0}n</span>
+                                      <span>·</span>
+                                      <span className="text-emerald-300/90">
+                                        {cn.inputPorts?.length ?? 1}→{cn.outputPorts?.length ?? 1}p
+                                      </span>
+                                      {cn.reviewStatus === 'pending_review' && (
+                                        <span className="rounded bg-amber-500/20 px-1 text-[8px] text-amber-300">
+                                          Draft
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                                    <button
+                                      type="button"
+                                      title="Edit Subgraph Inside"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleOpenComponentSubgraph(cn.id);
+                                      }}
+                                      className="rounded p-1 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-100"
+                                    >
+                                      <Blocks className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Component Settings & Delete"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setInspectCustomNodeId(cn.id);
+                                        setPageTab('custom_mcp');
+                                      }}
+                                      className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"
+                                    >
+                                      <Settings className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Collapsible Built-in Node Category Groups */}
+                      {PALETTE_GROUPS.map((grp) => {
+                        const visibleTypes = grp.types.filter((t) => {
+                          if (!q) return true;
+                          const meta = NODE_META[t];
+                          return (
+                            meta.title.toLowerCase().includes(q) ||
+                            t.toLowerCase().includes(q) ||
+                            meta.category.toLowerCase().includes(q)
+                          );
+                        });
+                        if (visibleTypes.length === 0) return null;
+                        const isCollapsed = Boolean(collapsedPaletteCats[grp.id]) && !q;
+                        return (
+                          <div key={grp.id}>
+                            <button
+                              type="button"
+                              onClick={() => toggleCat(grp.id)}
+                              className="mb-1.5 flex w-full items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-200"
+                            >
+                              <span className="inline-flex items-center gap-1">
+                                {isCollapsed ? (
+                                  <ChevronRight className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                                {grp.label}
+                              </span>
+                              <span className="font-mono text-[9px] text-slate-600">
+                                {visibleTypes.length}
+                              </span>
+                            </button>
+                            {!isCollapsed && (
+                              <div className="space-y-1">
+                                {visibleTypes.map((type) => {
+                                  const meta = NODE_META[type];
+                                  const Icon = meta.icon;
+                                  return (
+                                    <button
+                                      key={type}
+                                      type="button"
+                                      disabled={effectiveLocked || (!activeWorkflowId && !editingComponent)}
+                                      draggable={!effectiveLocked && Boolean(activeWorkflowId || editingComponent)}
+                                      onDragStart={(e) => {
+                                        e.dataTransfer.setData(
+                                          PALETTE_DND_MIME,
+                                          JSON.stringify({ kind: 'builtin', nodeType: type })
+                                        );
+                                        e.dataTransfer.effectAllowed = 'move';
+                                      }}
+                                      onClick={() => handleAddNode(type)}
+                                      title="Click to add or drag onto canvas"
+                                      className="flex w-full cursor-grab items-center gap-2 rounded-lg border border-slate-800/90 bg-slate-950/70 px-2 py-1.5 text-left transition hover:border-slate-600 hover:bg-slate-800/80 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-45"
+                                    >
+                                      <div
+                                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${meta.badgeBg}`}
+                                      >
+                                        <Icon className="h-3.5 w-3.5" />
+                                      </div>
+                                      <span className="truncate text-[11px] font-semibold text-slate-100">
+                                        {meta.title}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {/* Code Custom Nodes */}
+                      {codeCustoms.length > 0 && (
+                        <div>
+                          <div className="mb-1.5 flex items-center justify-between">
+                            <button
+                              type="button"
+                              onClick={() => toggleCat('code_nodes')}
+                              className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-fuchsia-400 hover:text-fuchsia-300"
+                            >
+                              {collapsedPaletteCats.code_nodes && !q ? (
+                                <ChevronRight className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                              Code Nodes ({codeCustoms.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPageTab('custom_mcp')}
+                              className="text-[10px] text-slate-400 hover:text-fuchsia-300"
+                            >
+                              Manage
+                            </button>
+                          </div>
+                          {(!collapsedPaletteCats.code_nodes || Boolean(q)) && (
+                            <div className="space-y-1">
+                              {codeCustoms.map((cn) => (
+                                <div
+                                  key={cn.id}
+                                  draggable={!effectiveLocked && Boolean(activeWorkflowId || editingComponent)}
+                                  onDragStart={(e) => {
+                                    if (effectiveLocked || (!activeWorkflowId && !editingComponent)) return;
+                                    e.dataTransfer.setData(
+                                      PALETTE_DND_MIME,
+                                      JSON.stringify({ kind: 'custom', customNodeId: cn.id })
+                                    );
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onClick={() => {
+                                    if (!effectiveLocked && (activeWorkflowId || editingComponent)) {
+                                      handleAddCustomNode(cn);
+                                    }
+                                  }}
+                                  title="Click to add or drag onto canvas"
+                                  className={`group flex w-full items-center gap-2 rounded-lg border border-fuchsia-500/30 bg-slate-950/70 px-2 py-1.5 text-left transition ${
+                                    effectiveLocked || (!activeWorkflowId && !editingComponent)
+                                      ? 'cursor-not-allowed opacity-45'
+                                      : 'cursor-grab hover:border-fuchsia-400 hover:bg-slate-800/80 active:cursor-grabbing'
+                                  }`}
+                                >
+                                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300">
+                                    <Puzzle className="h-3.5 w-3.5" />
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[11px] font-semibold text-slate-100">
+                                      {cn.name}
+                                    </div>
+                                    <div className="flex items-center gap-1 text-[9px] text-slate-400">
+                                      <span>{cn.language === 'python' ? 'PY' : 'JS'}</span>
+                                      {cn.reviewStatus === 'pending_review' && (
+                                        <span className="rounded bg-amber-500/20 px-1 text-[8px] text-amber-300">
+                                          Draft
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    title="Edit Code Node"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setInspectCustomNodeId(cn.id);
+                                      setPageTab('custom_mcp');
+                                    }}
+                                    className="hidden shrink-0 rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white group-hover:flex"
+                                  >
+                                    <Settings className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </aside>
+          )}
 
           {/* Center Canvas + Bottom Live Execution Drawer */}
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <div className="relative min-h-0 flex-1">
+            {/* Tier-2 Context Header: Subgraph Breadcrumb Bar OR Slim Workflow Header Bar */}
+            {editingComponent ? (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-emerald-500/40 bg-gradient-to-r from-emerald-950/90 via-slate-900 to-cyan-950/80 px-3 py-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {sidebarCollapsed && (
+                    <button
+                      type="button"
+                      onClick={toggleSidebar}
+                      title="Expand Sidebar"
+                      className="rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                    >
+                      <PanelLeftOpen className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleExitComponentSubgraph(componentStack.length)}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-500 hover:text-white"
+                  >
+                    <ArrowLeft className="h-3 w-3" /> {workflowName || 'Workflow'}
+                  </button>
+                  {componentStack.map((frame, idx) => {
+                    const isLast = idx === componentStack.length - 1;
+                    return (
+                      <div key={frame.component.id} className="flex items-center gap-1">
+                        <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                        <button
+                          type="button"
+                          disabled={isLast}
+                          onClick={() =>
+                            void handleExitComponentSubgraph(componentStack.length - 1 - idx)
+                          }
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-bold ${
+                            isLast
+                              ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                          }`}
+                        >
+                          <Blocks className="h-3 w-3 text-emerald-400" />
+                          {frame.component.name}
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <span className="ml-2 hidden text-[10px] text-slate-400 xl:inline">
+                    Subgraph Editor · ลากวางโหนดย่อยและเชื่อมเข้า Component Output ได้เลย
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={testingComponent}
+                    onClick={() => void handleTestEditingComponent(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+                  >
+                    <Eye className="h-3 w-3" /> Dry-Run
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingComponent}
+                    onClick={() => void handleTestEditingComponent(false)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    {testingComponent ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    Test ({activeEnv === 'PROD' ? 'DEV' : activeEnv})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || effectiveLocked}
+                    onClick={() => void handleSaveEditingComponent(false)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    <Save className="h-3 w-3" /> Save Component
+                    {dirty && <span className="h-1.5 w-1.5 rounded-full bg-amber-300" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExitComponentSubgraph(1)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
+                  >
+                    ← Back
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/60 px-3 text-xs">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {sidebarCollapsed && (
+                    <button
+                      type="button"
+                      onClick={toggleSidebar}
+                      title="Expand Sidebar"
+                      className="rounded-md border border-slate-700 bg-slate-800/90 p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                    >
+                      <PanelLeftOpen className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {activeWorkflowId ? (
+                    <>
+                      <input
+                        value={workflowName}
+                        disabled={effectiveLocked}
+                        onChange={(e) => {
+                          setWorkflowName(e.target.value);
+                          setDirty(true);
+                        }}
+                        title="Click to rename workflow"
+                        className="min-w-[140px] max-w-sm flex-1 truncate rounded-md border border-transparent bg-transparent px-2 py-0.5 text-xs font-bold text-white outline-none transition hover:border-slate-700 hover:bg-slate-950/60 focus:border-indigo-500 focus:bg-slate-950 disabled:cursor-default disabled:hover:border-transparent"
+                      />
+                      <span className="hidden shrink-0 rounded-full border border-slate-800 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
+                        {nodes.length} nodes
+                      </span>
+                      {dirty && (
+                        <span className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                          Unsaved
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-slate-500">Select or create a workflow</span>
+                  )}
+                </div>
+
+                {activeWorkflowId && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowHistoryModal(true)}
+                      title="Version History, Diff & Rollback"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white"
+                    >
+                      <GitBranch className="h-3 w-3 text-indigo-400" />
+                      Versions
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAutomationModal(true)}
+                      title="Cron Schedule, Incoming Webhook & Notifications"
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                        activeWorkflowObj?.scheduleEnabled || activeWorkflowObj?.webhookEnabled
+                          ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                      }`}
+                    >
+                      <Clock className="h-3 w-3 text-amber-400" />
+                      Triggers
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleLock()}
+                      disabled={authEnabled && currentUser?.role === 'operator'}
+                      title={effectiveLocked ? 'Unlock Canvas (Builder Mode)' : 'Lock Canvas (Run-Only Mode)'}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
+                        effectiveLocked
+                          ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800'
+                      }`}
+                    >
+                      {effectiveLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                      {effectiveLocked ? 'Run-Only' : 'Builder'}
+                    </button>
+                    <div className="mx-0.5 h-4 w-px bg-slate-800" />
+                    <button
+                      type="button"
+                      title="Import Workflow JSON"
+                      onClick={() => setShowImportModal(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-emerald-300 hover:border-slate-700 hover:bg-slate-800"
+                    >
+                      <FileUp className="h-3 w-3" />
+                      <span className="hidden xl:inline">Import</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="Export Workflow JSON"
+                      onClick={async () => {
+                        if (dirty) await handleSaveWorkflow(true);
+                        setShowExportModal(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-sky-300 hover:border-slate-700 hover:bg-slate-800"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span className="hidden xl:inline">Export</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div
+              ref={canvasWrapRef}
+              onMouseMove={(e) => {
+                lastPointerRef.current = { x: e.clientX, y: e.clientY };
+              }}
+              onDragOver={(e) => {
+                if (
+                  !effectiveLocked &&
+                  (activeWorkflowId || editingComponent) &&
+                  e.dataTransfer.types.includes(PALETTE_DND_MIME)
+                ) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (!isDraggingFromPalette) setIsDraggingFromPalette(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null)) {
+                  setIsDraggingFromPalette(false);
+                }
+              }}
+              onDrop={handleCanvasDrop}
+              className={`relative min-h-0 flex-1 transition-shadow ${
+                isDraggingFromPalette ? 'ring-2 ring-inset ring-indigo-500/70' : ''
+              }`}
+            >
+              {isDraggingFromPalette && (
+                <div className="pointer-events-none absolute inset-x-0 top-14 z-30 flex justify-center">
+                  <span className="rounded-full border border-indigo-400/60 bg-indigo-950/90 px-3.5 py-1 text-xs font-semibold text-indigo-200 shadow-lg backdrop-blur">
+                    Drop anywhere on canvas to place node
+                  </span>
+                </div>
+              )}
               {/* Floating Live Execution HUD Pill */}
               {activeHud && (
                 <div
@@ -2395,7 +3872,7 @@ export default function App() {
 
               <ReactFlow
                 nodes={renderedNodes}
-                edges={edges}
+                edges={renderedEdges}
                 nodeTypes={nodeTypes}
                 onInit={(inst) => {
                   rfInstanceRef.current = inst;
@@ -2411,6 +3888,8 @@ export default function App() {
                   }
                 }}
                 onNodeDragStart={() => {
+                  setContextMenuState(null);
+                  setQuickAddState(null);
                   if (!effectiveLocked) pushUndoSnapshot();
                 }}
                 onEdgesChange={(changes) => {
@@ -2419,9 +3898,130 @@ export default function App() {
                   onEdgesChange(changes);
                   if (changes.some((c) => c.type === 'remove')) setDirty(true);
                 }}
+                onConnectStart={(_event, params: OnConnectStartParams) => {
+                  connectSucceededRef.current = false;
+                  if (params.nodeId && params.handleType) {
+                    pendingConnectRef.current = {
+                      nodeId: params.nodeId,
+                      handleId: params.handleId,
+                      handleType: params.handleType,
+                    };
+                  }
+                }}
                 onConnect={handleConnect}
-                onNodeClick={(_e, node) => setSelectedNodeId(node.id)}
-                onPaneClick={() => setSelectedNodeId(null)}
+                onConnectEnd={(event, connectionState) => {
+                  const pending = pendingConnectRef.current;
+                  pendingConnectRef.current = null;
+                  if (
+                    effectiveLocked ||
+                    connectSucceededRef.current ||
+                    connectionState?.isValid ||
+                    !pending ||
+                    (!activeWorkflowId && !editingComponent)
+                  ) {
+                    return;
+                  }
+                  const targetEl = event.target as HTMLElement | null;
+                  // Trigger quick-add when dropping a wire on empty canvas space
+                  if (targetEl && !targetEl.closest('.react-flow__pane')) {
+                    return;
+                  }
+                  const pt =
+                    'changedTouches' in event && event.changedTouches.length > 0
+                      ? event.changedTouches[0]
+                      : (event as MouseEvent);
+                  const screenPos = { x: pt.clientX, y: pt.clientY };
+                  const flowPos =
+                    rfInstanceRef.current?.screenToFlowPosition(screenPos) ?? { x: 300, y: 200 };
+                  const srcNode = nodesRef.current.find((n) => n.id === pending.nodeId);
+                  setContextMenuState(null);
+                  setQuickAddState({
+                    screenPos,
+                    flowPos,
+                    pendingWire: {
+                      nodeId: pending.nodeId,
+                      nodeLabel: srcNode?.data.label ?? pending.nodeId,
+                      handleId: pending.handleId,
+                      handleType: pending.handleType,
+                    },
+                  });
+                }}
+                onNodeClick={(_e, node) => {
+                  setContextMenuState(null);
+                  setQuickAddState(null);
+                  setSelectedNodeId(node.id);
+                }}
+                onNodeDoubleClick={(_e, node) => {
+                  if (node.data.nodeType === 'custom_node') {
+                    const cnId = String(
+                      (node.data.config as { customNodeId?: string })?.customNodeId ?? ''
+                    );
+                    const def = customNodeById.get(cnId);
+                    if (def?.kind === 'composite') {
+                      handleOpenComponentSubgraph(def.id);
+                    }
+                  }
+                }}
+                onPaneClick={(e) => {
+                  setContextMenuState(null);
+                  setQuickAddState(null);
+                  setSelectedNodeId(null);
+                  if (effectiveLocked || (!activeWorkflowId && !editingComponent)) return;
+                  const now = Date.now();
+                  const prev = lastPaneClickRef.current;
+                  const dist = Math.hypot(e.clientX - prev.x, e.clientY - prev.y);
+                  if (now - prev.time < 320 && dist < 14) {
+                    lastPaneClickRef.current = { time: 0, x: 0, y: 0 };
+                    const screenPos = { x: e.clientX, y: e.clientY };
+                    const flowPos =
+                      rfInstanceRef.current?.screenToFlowPosition(screenPos) ?? { x: 260, y: 180 };
+                    setQuickAddState({ screenPos, flowPos });
+                  } else {
+                    lastPaneClickRef.current = { time: now, x: e.clientX, y: e.clientY };
+                  }
+                }}
+                onPaneContextMenu={(e) => {
+                  e.preventDefault();
+                  setQuickAddState(null);
+                  const screenPos = { x: e.clientX, y: e.clientY };
+                  const flowPos =
+                    rfInstanceRef.current?.screenToFlowPosition(screenPos) ?? { x: 240, y: 180 };
+                  setContextMenuState({
+                    screenPos,
+                    target: { kind: 'pane', flowPos },
+                  });
+                }}
+                onNodeContextMenu={(e, node) => {
+                  e.preventDefault();
+                  setQuickAddState(null);
+                  setSelectedNodeId(node.id);
+                  setContextMenuState({
+                    screenPos: { x: e.clientX, y: e.clientY },
+                    target: { kind: 'node', nodeId: node.id },
+                  });
+                }}
+                onSelectionContextMenu={(e, selNodes) => {
+                  e.preventDefault();
+                  setQuickAddState(null);
+                  setContextMenuState({
+                    screenPos: { x: e.clientX, y: e.clientY },
+                    target: { kind: 'selection', nodeIds: selNodes.map((n) => n.id) },
+                  });
+                }}
+                onEdgeContextMenu={(e, edge) => {
+                  e.preventDefault();
+                  setQuickAddState(null);
+                  const screenPos = { x: e.clientX, y: e.clientY };
+                  const flowPos =
+                    rfInstanceRef.current?.screenToFlowPosition(screenPos) ?? { x: 260, y: 180 };
+                  setContextMenuState({
+                    screenPos,
+                    target: { kind: 'edge', edgeId: edge.id, flowPos },
+                  });
+                }}
+                onMoveStart={() => {
+                  setContextMenuState(null);
+                }}
                 deleteKeyCode={effectiveLocked ? null : ['Delete', 'Backspace']}
                 minZoom={0.15}
                 maxZoom={1.75}
@@ -2436,6 +4036,31 @@ export default function App() {
                   visible={showLoopBoundaries}
                 />
                 <Panel position="top-left" className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={effectiveLocked || (!activeWorkflowId && !editingComponent)}
+                    onClick={() => {
+                      const rect = canvasWrapRef.current?.getBoundingClientRect();
+                      const screenPos = rect
+                        ? { x: rect.left + Math.min(340, rect.width / 2), y: rect.top + 80 }
+                        : { x: 360, y: 140 };
+                      const flowPos =
+                        rfInstanceRef.current?.screenToFlowPosition({
+                          x: rect ? rect.left + rect.width / 2 : 600,
+                          y: rect ? rect.top + rect.height / 2 : 340,
+                        }) ?? { x: 260, y: 180 };
+                      setContextMenuState(null);
+                      setQuickAddState({ screenPos, flowPos });
+                    }}
+                    title="Quick-Add Node or Component (Space or Double-Click Canvas)"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-600/20 px-2.5 py-1.5 text-xs font-semibold text-emerald-200 shadow-lg backdrop-blur transition hover:border-emerald-400 hover:bg-emerald-600/35 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add
+                    <span className="rounded bg-slate-900/80 px-1 py-0.2 font-mono text-[9px] text-emerald-300/90">
+                      Space
+                    </span>
+                  </button>
                   <button
                     type="button"
                     disabled={effectiveLocked || historyCounts.past === 0}
@@ -2488,6 +4113,17 @@ export default function App() {
                       Loop Box ({loopScopes.length})
                     </button>
                   )}
+                  {selectedGroupableNodes.length >= 2 && !effectiveLocked && (
+                    <button
+                      type="button"
+                      onClick={() => setShowGroupModal(true)}
+                      title="รวมโหนดที่เลือก (Shift+Click / Box Select) เป็น Reusable Component แบบ ComfyUI"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/60 bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow-lg shadow-emerald-900/40 transition hover:bg-emerald-500"
+                    >
+                      <Blocks className="h-3.5 w-3.5" />
+                      Group into Component ({selectedGroupableNodes.length})
+                    </button>
+                  )}
                   {validationIssues.length > 0 && (
                     <button
                       type="button"
@@ -2511,6 +4147,28 @@ export default function App() {
                   )}
                 </Panel>
                 <Controls />
+                {!effectiveLocked && (activeWorkflowId || editingComponent) && (
+                  <Panel
+                    position="bottom-center"
+                    className="pointer-events-none hidden select-none items-center gap-2 rounded-full border border-slate-800/90 bg-slate-900/75 px-3 py-1 text-[10px] text-slate-400 backdrop-blur lg:flex"
+                  >
+                    <span>
+                      <strong className="text-slate-300">2x Click / Space</strong> Quick Add
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span>
+                      <strong className="text-slate-300">Drop Wire</strong> Auto-Connect
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span>
+                      <strong className="text-slate-300">Right-Click</strong> Menu
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span>
+                      <strong className="text-slate-300">Shift + Drag</strong> Group Component
+                    </span>
+                  </Panel>
+                )}
                 <MiniMap
                   nodeColor={(n) => {
                     const t = (n.data as CanvasNodeData)?.nodeType;
@@ -2520,6 +4178,8 @@ export default function App() {
                     if (t === 'custom_node') return '#e879f9';
                     if (t === 'loop' || t === 'if_condition' || t === 'switch' || t === 'sticky_note') return '#fbbf24';
                     if (t === 'http_request') return '#38bdf8';
+                    if (t === 'db_operation') return '#10b981';
+                    if (t === 'component_input' || t === 'component_output') return '#22d3ee';
                     return '#f472b6';
                   }}
                 />
@@ -2563,6 +4223,14 @@ export default function App() {
               connections={connections}
               customNodes={customNodes}
               upstreamAnalysis={upstreamAnalysis}
+              editingComponentPorts={
+                editingComponent
+                  ? {
+                      inputPorts: editingComponent.inputPorts,
+                      outputPorts: editingComponent.outputPorts,
+                    }
+                  : null
+              }
               isLocked={effectiveLocked}
               onChangeLabel={(label) => {
                 setNodes((prev) =>
@@ -2623,6 +4291,7 @@ export default function App() {
               onHoverNode={setHighlightedNodeId}
               onOpenMapper={() => setMapperModalNodeId(selectedNode.id)}
               onOpenCodeEditor={() => setCodeModalNodeId(selectedNode.id)}
+              onOpenComponentSubgraph={(compId) => handleOpenComponentSubgraph(compId)}
               onInspectCustomNodeDef={(cnId) => {
                 setInspectCustomNodeId(cnId);
                 setPageTab('custom_mcp');
@@ -2746,6 +4415,104 @@ export default function App() {
           });
         }}
       />
+
+      {/* Group Selected Nodes into ComfyUI-Style Reusable Component Modal */}
+      <GroupToComponentModal
+        open={showGroupModal}
+        selectedNodes={selectedGroupableNodes}
+        allEdges={edges}
+        onClose={() => setShowGroupModal(false)}
+        onCreated={handleGroupCreated}
+      />
+
+      {/* ComfyUI-Style Quick-Add Node / Component Search Menu */}
+      {quickAddState && pageTab === 'canvas' && (
+        <CanvasQuickAddMenu
+          screenPos={quickAddState.screenPos}
+          customNodes={customNodes}
+          isEditingComponent={Boolean(editingComponent)}
+          editingComponentId={editingComponent?.id ?? null}
+          pendingWire={quickAddState.pendingWire}
+          insertOnEdge={quickAddState.insertOnEdge}
+          onSelectBuiltin={handleQuickAddSelectBuiltin}
+          onSelectCustom={handleQuickAddSelectCustom}
+          onClose={() => setQuickAddState(null)}
+        />
+      )}
+
+      {/* Right-Click Context Menu (Pane / Node / Selection / Wire) */}
+      {contextMenuState && pageTab === 'canvas' && (() => {
+        const ctxTarget = contextMenuState.target;
+        const ctxNode =
+          ctxTarget.kind === 'node'
+            ? nodes.find((n) => n.id === ctxTarget.nodeId) ?? null
+            : null;
+        const ctxCnId =
+          ctxNode?.data.nodeType === 'custom_node'
+            ? String((ctxNode.data.config as { customNodeId?: string })?.customNodeId ?? '')
+            : '';
+        const ctxCnDef = ctxCnId ? customNodeById.get(ctxCnId) ?? null : null;
+        return (
+          <CanvasContextMenu
+            screenPos={contextMenuState.screenPos}
+            target={contextMenuState.target}
+            node={ctxNode}
+            customNodeDef={ctxCnDef}
+            groupableSelectedCount={selectedGroupableNodes.length}
+            hasCopiedNode={Boolean(copiedNodeRef.current)}
+            isLocked={effectiveLocked}
+            onAddNodeAtPos={(flowPos, screenPos) => {
+              setQuickAddState({ screenPos, flowPos });
+            }}
+            onAddStickyAtPos={(flowPos) => {
+              handleAddNode('sticky_note', { x: flowPos.x - 110, y: flowPos.y - 60 });
+            }}
+            onPasteAtPos={handlePasteAtPos}
+            onAutoLayout={handleAutoLayout}
+            onFitView={() => rfInstanceRef.current?.fitView({ padding: 0.16, duration: 300 })}
+            onRunToNode={(nid) => runHandlerRef.current(nid)}
+            onDuplicateNode={handleDuplicateNodeById}
+            onCopyNode={(nid) => {
+              const found = nodesRef.current.find((n) => n.id === nid);
+              if (found) {
+                copiedNodeRef.current = found;
+                showToast(`Copied "${found.data.label}"`);
+              }
+            }}
+            onToggleMuteNode={handleToggleMuteNode}
+            onDeleteNode={(nid) => handleDeleteNodesByIds([nid])}
+            onDeleteSelectedNodes={handleDeleteNodesByIds}
+            onGroupSelected={() => setShowGroupModal(true)}
+            onOpenMapper={(nid) => openMapperRef.current(nid)}
+            onOpenCodeEditor={(nid) => openCodeRef.current(nid)}
+            onOpenComponentSubgraph={(cid) => handleOpenComponentSubgraph(cid)}
+            onInspectComponentSettings={(cid) => {
+              setInspectCustomNodeId(cid);
+              setPageTab('custom_mcp');
+            }}
+            onInsertNodeOnEdge={(edgeId, flowPos, screenPos) => {
+              const edge = edgesRef.current.find((e) => e.id === edgeId);
+              if (!edge) return;
+              const srcLabel =
+                nodesRef.current.find((n) => n.id === edge.source)?.data.label ?? edge.source;
+              const tgtLabel =
+                nodesRef.current.find((n) => n.id === edge.target)?.data.label ?? edge.target;
+              setQuickAddState({
+                screenPos,
+                flowPos,
+                insertOnEdge: { edgeId, sourceLabel: srcLabel, targetLabel: tgtLabel },
+              });
+            }}
+            onDeleteEdge={(edgeId) => {
+              if (effectiveLocked) return;
+              pushUndoSnapshot();
+              setEdges((prev) => prev.filter((e) => e.id !== edgeId));
+              setDirty(true);
+            }}
+            onClose={() => setContextMenuState(null)}
+          />
+        );
+      })()}
 
       {/* PROD Confirmation Guard Modal */}
       <ProdConfirmModal

@@ -7,9 +7,10 @@ import { type Completion, type CompletionContext } from '@codemirror/autocomplet
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { json } from '@codemirror/lang-json';
+import { sql } from '@codemirror/lang-sql';
 import { oneDark } from '@codemirror/theme-one-dark';
 
-export type EditorLanguage = 'javascript' | 'python' | 'json';
+export type EditorLanguage = 'javascript' | 'python' | 'json' | 'sql';
 
 export interface SyntaxEditorHandle {
   insertAtCursor: (text: string) => void;
@@ -35,6 +36,8 @@ function getLanguageExtension(lang: EditorLanguage): Extension {
       return python();
     case 'json':
       return json();
+    case 'sql':
+      return sql();
     case 'javascript':
     default:
       return javascript({ jsx: false, typescript: false });

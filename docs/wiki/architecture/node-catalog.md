@@ -1,7 +1,7 @@
 ---
-title: Node Catalog (14 Built-in Types)
+title: Node Catalog (17 Built-in Types)
 type: architecture
-updated: 2026-11-27
+updated: 2026-11-28
 source_files:
   - packages/shared/src/types.ts
   - packages/shared/src/csvParser.ts
@@ -9,13 +9,15 @@ source_files:
   - packages/shared/src/schemaExtractor.ts
   - packages/shared/src/conditionEvaluator.ts
   - apps/backend/src/services/excelService.ts
+  - apps/backend/src/services/dbDriverService.ts
   - apps/backend/src/engine/executor.ts
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/StickyNoteNode.tsx
   - apps/frontend/src/components/NodeInspector.tsx
+  - apps/frontend/src/components/DbOperationInspectorSection.tsx
 ---
 
-# Node Catalog (14 Built-in Node Types)
+# Node Catalog (17 Built-in Node Types)
 
 Schema ของทุกโหนดนิยามด้วย Zod ใน `packages/shared/src/types.ts` และมี default factory `createDefaultNodeConfig(type)` ทุกโหนดรองรับ `data.disabled` (Mute/Bypass) และ `data.pinnedOutput` (Pin Sample Data บน DEV/UAT)
 
@@ -30,15 +32,18 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 | **Transform** | `field_mapper` | Field Mapper | In / Out | `schemaSource` (GET path, `dataPath`, `candidatePaths`, `sampleResponse`), `targetFields[]`, `mappings[]`, `presetId` | Top-level: `{ ...first, item, items, rows, originalRows, validationErrors }`<br>Loop: `{ ...mapped, item: mapped, items }` |
 | **Transform** | `set_fields` | Set / Edit Fields | In / Out | `keepExisting` (merge/replace), `fields[]` (`key` dot-path, `value` with expressions & pipe filters, `valueType`: `auto`/`string`/`number`/`boolean`/`json`) | Top-level: แปลงทุกแถวหากต้นน้ำเป็น array หรือแปลง object เดี่ยว<br>Loop: แปลง object ของรอบปัจจุบัน |
 | **Transform** | `code` | Code (JS / Python) | In / Out | `language` (`javascript`/`python`), `mode` (`all_items`/`per_item`), `timeoutMs`, `code` | Top-level: `{ items, rows, logs, durationMs, language }` (หรือ `{ ...obj, result, item, items }`)<br>Loop: `{ ...resObj, item, result, logs }` |
-| **Transform** | `custom_node` | Custom Node | In / Out | `customNodeId`, `customNodeName`, `params` (dynamic from `paramsSchema`) | เหมือน `code` + `customNodeName` (บังคับ `reviewStatus === 'approved'` บน PROD) |
+| **Transform / Action** | `custom_node` | Custom / Component | In / Out *(dynamic named ports when `kind === 'composite'`)* | `customNodeId`, `customNodeName`, `kind` (`code` \| `composite`), `params` (dynamic from `paramsSchema` with `{{...}}` support) | `code`: เหมือนโหนด `code` + `customNodeName`<br>`composite`: `{ ok, componentId, componentName, activePorts[], portOutputs{}, primaryOutput, item, items, steps[], durationMs }` — รองรับ multi-port routing และบังคับ `reviewStatus === 'approved'` แบบ recursive บน PROD |
 | **Control** | `loop` | Loop | In / Out: `item`, `done` | `sourceExpression`, `concurrency` (1–20), `delayMs`, `stopOnConsecutiveErrors`, `continueOnError` | Inside body (`loop` & `[loopId]`): `{ item, index, rowNumber, total, originalRow, depth }`<br>After `done`: `{ items, total, completed, successCount, failedCount, autoStoppedReason }` |
 | **Control** | `if_condition` | If Condition | In / Out: `true`, `false` | `combinator` (`AND`/`OR`), `conditions[]` (`left`, `operator`, `right`) | `{ passed, branch }` — **Pass-through `{{input}}`** จากโหนดก่อนหน้า |
 | **Control** | `switch` | Switch Router | In / Out: dynamic `case_*` + `default` | `valueExpression`, `cases[]` (`id`, `label`, `operator`, `value`) | `{ matchedHandle, matchedLabel, evaluatedValue }` — **Pass-through `{{input}}`**, ปิดขาอื่นทุกขา (first match wins) |
 | **Control** | `wait` | Wait / Delay | In / Out | `delayMs` (0–60,000), `note` | `{ waitedMs, note }` — **Pass-through `{{input}}`** (ข้ามการรอใน `dry_run`) |
 | **Control** | `merge` | Merge / Collect | In / Out | `mode` (`collect`/`combine`), `includeOriginalRow`, `extraFields[]` | Loop: `{ ...origRow, ...extra, status, httpStatus }`<br>Top-level: `{ ...extra, items, count, mode }` |
-| **Action** | `http_request` | HTTP Request | In / Out | `connectionId`, `method`, `path`, `queryParams[]`, `headers[]`, `bodyMode` (`mapped`/`json`/`none`), `bodyExpression` (default `{{input}}`), `rawBody`, `timeoutMs`, `retries`, `retryDelayMs` | `{ ok, status, body, headers, durationMs, url, method, error }` (Smart Retry เฉพาะ network/429/5xx + `Retry-After`) |
+| **Action** | `http_request` | HTTP Request | In / Out | `connectionId`, `method`, `path`, `queryParams[]`, `headers[]`, `bodyMode` (`mapped`/`json`/`multipart`/`none`), `bodyExpression` (default `{{input}}`), `rawBody`, `multipartFields[]`, `timeoutMs`, `retries`, `retryDelayMs` | `{ ok, status, body, headers, durationMs, url, method, error }` (Smart Retry เฉพาะ network/429/5xx + `Retry-After`) |
+| **Action** | `db_operation` | Database Operation | In / Out | `connectionId` (DB connection), `operation` (`select`/`insert`/`update`/`delete`/`raw_sql`), `table`, `selectColumns`, `columns[]`, `where[]`, `orderBy`, `limit`, `returning`, `allowBulkWithoutWhere`, `rawSql`, `rawParams[]`, `timeoutMs` | `{ ok, operation, dialect, table, sql, params, rows, items, item, rowCount, affectedRows, lastInsertId, durationMs, error }` — Parameterized query 100% รองรับ PostgreSQL / MySQL / SQLite / MSSQL + WHERE guard + PROD 409 guard |
 | **Output** | `export_excel` | Export Excel / CSV | In only | `format` (`xlsx`/`csv`), `fileName`, `includeOriginalFields`, `includeMetaColumns`, `extractResponseFields[]` | `{ fileName, downloadUrl, rowCount, format }` |
 | **Annotation** | `sticky_note` | Sticky Note | None | `title`, `text`, `color` (`amber`/`sky`/`emerald`/`rose`/`violet`), `width`, `height` | **ไม่รันใน Execution Engine และไม่นับเลข `#1..#N`** |
+| **Component** | `component_input` | Component Input | Out: dynamic `ports[]` | `ports[]` (`id`, `label`, `color`), `sampleInput` | ใช้ภายใน Composite Component `subGraph` — ส่งค่าเข้าผ่าน `{{input}}`, `{{ports.<id>}}` และ `{{params.<name>}}` |
+| **Component** | `component_output` | Component Output | In only | `portId`, `portLabel`, `color`, `outputExpression` (default `{{input}}`) | ใช้ภายใน Composite Component `subGraph` — ส่งค่าออกไปเปิดใช้งาน Output Port `portId` ของกล่อง Component ด้านนอก |
 
 ---
 

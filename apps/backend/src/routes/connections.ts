@@ -1,23 +1,40 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { EnvTypeSchema, HeaderEntrySchema } from '@api-ops/shared';
+import {
+  ConnectionKindSchema,
+  DbConnectionEnvConfigSchema,
+  EnvTypeSchema,
+  HeaderEntrySchema,
+} from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import {
   deleteConnection,
   fetchSchemaSampleViaGet,
   getConnectionById,
   listConnections,
+  resolveDbConnectionForExecution,
   saveConnection,
 } from '../services/connectionService.js';
+import {
+  introspectDatabaseSchema,
+  testDatabaseConnection,
+} from '../services/dbDriverService.js';
+
+const SaveConnectionEnvSchema = z.object({
+  baseUrl: z.string().default(''),
+  headers: z.array(HeaderEntrySchema).default([]),
+  dbConfig: DbConnectionEnvConfigSchema.optional(),
+});
 
 const SaveConnectionBodySchema = z.object({
   id: z.string().optional(),
   name: z.string().min(1),
   description: z.string().optional().default(''),
+  kind: ConnectionKindSchema.optional().default('http'),
   envs: z.object({
-    DEV: z.object({ baseUrl: z.string().default(''), headers: z.array(HeaderEntrySchema).default([]) }),
-    UAT: z.object({ baseUrl: z.string().default(''), headers: z.array(HeaderEntrySchema).default([]) }),
-    PROD: z.object({ baseUrl: z.string().default(''), headers: z.array(HeaderEntrySchema).default([]) }),
+    DEV: SaveConnectionEnvSchema,
+    UAT: SaveConnectionEnvSchema,
+    PROD: SaveConnectionEnvSchema,
   }),
 });
 
@@ -26,6 +43,15 @@ const FetchSampleBodySchema = z.object({
   env: EnvTypeSchema.default('DEV'),
   path: z.string().min(1),
   dataPath: z.string().optional(),
+});
+
+const TestDbBodySchema = z.object({
+  env: EnvTypeSchema.default('DEV'),
+});
+
+const InspectDbSchemaBodySchema = z.object({
+  env: EnvTypeSchema.default('DEV'),
+  table: z.string().optional(),
 });
 
 export function registerConnectionRoutes(app: FastifyInstance, ctx: DbContext) {
@@ -76,6 +102,38 @@ export function registerConnectionRoutes(app: FastifyInstance, ctx: DbContext) {
     try {
       const result = await fetchSchemaSampleViaGet(ctx, parsed.data);
       return result;
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // Test Database Connection (PostgreSQL / MySQL / SQLite / MS SQL Server)
+  app.post('/api/connections/:id/test-db', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = TestDbBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      const { dbConfig } = await resolveDbConnectionForExecution(ctx, id, parsed.data.env);
+      const res = await testDatabaseConnection(dbConfig, ctx.dataDir);
+      return res;
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // Introspect Database Tables & Columns
+  app.post('/api/connections/:id/db-schema', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = InspectDbSchemaBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      const { dbConfig } = await resolveDbConnectionForExecution(ctx, id, parsed.data.env);
+      const res = await introspectDatabaseSchema(dbConfig, ctx.dataDir, parsed.data.table);
+      return res;
     } catch (err) {
       return reply.code(400).send({
         error: err instanceof Error ? err.message : String(err),

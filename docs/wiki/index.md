@@ -1,7 +1,7 @@
 ---
 title: API Ops Flow — LLM Wiki Index
 type: meta
-updated: 2026-11-25
+updated: 2026-11-28
 ---
 
 # API Ops Flow — LLM Wiki Index
@@ -27,10 +27,10 @@ updated: 2026-11-25
 | Page | Summary | Primary Source Files |
 | :--- | :--- | :--- |
 | [System Overview & Deployment](./architecture/system-overview.md) | โครงสร้าง npm workspaces (`shared`/`backend`/`frontend`), Shared-First pattern, Local dev, Docker multi-stage build และ Mock Enterprise API (`:4100`) | `package.json`, `Dockerfile`, `docker-compose.yml`, `apps/backend/src/server.ts`, `apps/backend/src/mock-lowcode-server.ts` |
-| [Node Catalog (14 Built-in Types)](./architecture/node-catalog.md) | สเปก Config, Input/Output shape และ Flow behavior ของทั้ง 14 โหนด (รวม `switch`, `set_fields`, `wait`, `sticky_note`) + เช็กลิสต์เวลาเพิ่มโหนดใหม่ | `packages/shared/src/types.ts`, `packages/shared/src/fieldMapperEngine.ts`, `packages/shared/src/schemaExtractor.ts` |
-| [Database & Storage](./architecture/database-and-storage.md) | `node:sqlite` (WAL) + Drizzle `sqlite-proxy`, สคีมา 12 ตาราง (รวม `workflow_versions`, `users`, `sessions`), `sanitizeParams()` และ Idempotent boot migrations | `apps/backend/src/db/schema.ts`, `apps/backend/src/db/index.ts`, `apps/backend/src/db/seed.ts` |
-| [REST API & MCP Reference](./architecture/api-and-mcp-reference.md) | รายการ Endpoint REST ทั้งหมด (`/api/*`), Versioning/Diff/Rollback, Cron/Webhook/Notifications, Auth/Users RBAC, SSE Stream, 12 MCP Tools (`/mcp`) และ Portable Workflow Bundle | `apps/backend/src/routes/*.ts`, `apps/backend/src/services/versionService.ts`, `apps/backend/src/services/schedulerService.ts` |
-| [Frontend Canvas & UX](./architecture/frontend-canvas-and-ux.md) | React Flow canvas, Undo/Redo & Copy/Paste, Pre-Flight Validation Badges, Sticky Notes, Mute/Pin, Dry-Run Preview, Virtualized Tables (10,000+ rows), และ Vite Code-Splitting | `apps/frontend/src/App.tsx`, `apps/frontend/src/components/*.tsx`, `apps/frontend/vite.config.ts` |
+| [Node Catalog (17 Built-in Types)](./architecture/node-catalog.md) | สเปก Config, Input/Output shape และ Flow behavior ของทั้ง 17 โหนด (รวม `db_operation`, `component_input`, `component_output` และ ComfyUI-style Composite `custom_node`) + เช็กลิสต์เวลาเพิ่มโหนดใหม่ | `packages/shared/src/types.ts`, `packages/shared/src/fieldMapperEngine.ts`, `packages/shared/src/schemaExtractor.ts`, `apps/backend/src/services/dbDriverService.ts` |
+| [Database & Storage](./architecture/database-and-storage.md) | `node:sqlite` (WAL) + Drizzle `sqlite-proxy`, สคีมา 13 ตาราง (รวม `uploaded_files`, DB Connections `db_config_encrypted`, Composite `sub_graph_json`), `demo-ops.db` starter DB และ Idempotent boot migrations | `apps/backend/src/db/schema.ts`, `apps/backend/src/db/index.ts`, `apps/backend/src/db/seed.ts`, `apps/backend/src/services/dbDriverService.ts` |
+| [REST API & MCP Reference](./architecture/api-and-mcp-reference.md) | รายการ Endpoint REST ทั้งหมด (`/api/*`), DB Test/Schema Introspection, File Vault, Versioning/Diff/Rollback, Cron/Webhook/Notifications, Auth/Users RBAC, SSE Stream, 17 MCP Tools (`/mcp`) และ Portable Workflow Bundle | `apps/backend/src/routes/*.ts`, `apps/backend/src/services/versionService.ts`, `apps/backend/src/services/schedulerService.ts` |
+| [Frontend Canvas & UX](./architecture/frontend-canvas-and-ux.md) | React Flow canvas, ComfyUI Component Grouping & Subgraph Drill-Down, DB Connections & Query Inspector, Undo/Redo & Copy/Paste, Pre-Flight Validation Badges, Sticky Notes, Mute/Pin, Dry-Run Preview, Virtualized Tables, และ CodeMirror 6 (JS/PY/JSON/SQL) | `apps/frontend/src/App.tsx`, `apps/frontend/src/components/*.tsx`, `apps/frontend/vite.config.ts` |
 
 ---
 

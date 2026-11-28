@@ -1,5 +1,9 @@
 import type {
+  ComponentOutputConfig,
+  ComponentPort,
   CustomNodeInstanceConfig,
+  CustomNodeParam,
+  DbOperationConfig,
   FieldMapperConfig,
   HttpRequestConfig,
   IfConditionConfig,
@@ -24,7 +28,9 @@ export interface GraphValidationIssue {
     | 'missing_connection'
     | 'missing_loop_body'
     | 'unmapped_required'
-    | 'unbound_custom_node';
+    | 'unbound_custom_node'
+    | 'missing_table'
+    | 'unsafe_bulk_db';
   message: string;
   field?: string;
 }
@@ -112,6 +118,40 @@ function collectNodeExpressionFields(node: UpstreamGraphNode): Array<{ field: st
       }
       break;
     }
+    case 'db_operation': {
+      const c = cfg as Partial<DbOperationConfig>;
+      if (c.table && c.table.includes('{{')) {
+        list.push({ field: 'Table', value: c.table });
+      }
+      for (const col of c.columns ?? []) {
+        if (col.value && col.value.includes('{{')) {
+          list.push({ field: `Column "${col.column}"`, value: col.value });
+        }
+      }
+      for (const w of c.where ?? []) {
+        if (w.value && w.value.includes('{{')) {
+          list.push({ field: `WHERE "${w.column}"`, value: w.value });
+        }
+      }
+      if (c.operation === 'raw_sql') {
+        if (c.rawSql && c.rawSql.includes('{{')) {
+          list.push({ field: 'SQL Query', value: c.rawSql });
+        }
+        for (const p of c.rawParams ?? []) {
+          if (p.value && p.value.includes('{{')) {
+            list.push({ field: `SQL Param "${p.name}"`, value: p.value });
+          }
+        }
+      }
+      break;
+    }
+    case 'component_output': {
+      const c = cfg as Partial<ComponentOutputConfig>;
+      if (c.outputExpression && c.outputExpression.includes('{{')) {
+        list.push({ field: 'Output Expression', value: c.outputExpression });
+      }
+      break;
+    }
     default:
       break;
   }
@@ -127,7 +167,12 @@ function collectNodeExpressionFields(node: UpstreamGraphNode): Array<{ field: st
 export function validateWorkflowGraph(
   nodes: readonly UpstreamGraphNode[],
   edges: readonly UpstreamGraphEdge[],
-  options?: { connectionIds?: Set<string>; liveNodeOutputs?: Record<string, unknown> }
+  options?: {
+    connectionIds?: Set<string>;
+    liveNodeOutputs?: Record<string, unknown>;
+    componentParamsSchema?: CustomNodeParam[];
+    componentInputPorts?: ComponentPort[];
+  }
 ): GraphValidationIssue[] {
   const issues: GraphValidationIssue[] = [];
   const liveOutputs = options?.liveNodeOutputs ?? {};
@@ -139,7 +184,10 @@ export function validateWorkflowGraph(
     const exprFields = collectNodeExpressionFields(node);
     const hasTemplates = exprFields.some((f) => f.value.includes('{{'));
     if (hasTemplates) {
-      const analysis = analyzeUpstreamContext(nodes, edges, node.id, liveOutputs);
+      const analysis = analyzeUpstreamContext(nodes, edges, node.id, liveOutputs, {
+        componentParamsSchema: options?.componentParamsSchema,
+        componentInputPorts: options?.componentInputPorts,
+      });
       const seenRaw = new Set<string>();
       for (const ef of exprFields) {
         if (!ef.value.includes('{{')) continue;
@@ -243,8 +291,85 @@ export function validateWorkflowGraph(
           nodeLabel: node.label,
           severity: 'error',
           code: 'unbound_custom_node',
-          message: 'ยังไม่ได้เลือก Custom Node ที่ต้องการใช้งาน',
+          message: 'ยังไม่ได้เลือก Custom Node / Component ที่ต้องการใช้งาน',
         });
+      }
+    }
+
+    // 6. Database Operation checks
+    if (node.type === 'db_operation') {
+      const cfg = node.config as Partial<DbOperationConfig>;
+      const op = cfg.operation ?? 'select';
+      if (!cfg.connectionId) {
+        issues.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          severity: 'error',
+          code: 'missing_connection',
+          field: 'Database Connection',
+          message: 'ยังไม่ได้เลือก Database Connection',
+        });
+      } else if (
+        options?.connectionIds &&
+        options.connectionIds.size > 0 &&
+        !options.connectionIds.has(cfg.connectionId)
+      ) {
+        issues.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          severity: 'warning',
+          code: 'missing_connection',
+          field: 'Database Connection',
+          message: `Database Connection "${cfg.connectionId}" ไม่พบในระบบ`,
+        });
+      }
+
+      if (op === 'raw_sql') {
+        if (!String(cfg.rawSql ?? '').trim()) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'error',
+            code: 'missing_table',
+            field: 'SQL Query',
+            message: 'กรุณาระบุคำสั่ง SQL Query',
+          });
+        }
+      } else {
+        if (!String(cfg.table ?? '').trim()) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'error',
+            code: 'missing_table',
+            field: 'Table',
+            message: 'กรุณาระบุชื่อตาราง (Table Name)',
+          });
+        }
+        if ((op === 'insert' || op === 'update') && (cfg.columns ?? []).filter((c) => c.column.trim()).length === 0) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'warning',
+            code: 'unmapped_required',
+            field: 'Columns',
+            message: `โหมด ${op.toUpperCase()} ยังไม่ได้กำหนดคอลัมน์และค่าที่จะบันทึก`,
+          });
+        }
+        if (
+          (op === 'update' || op === 'delete') &&
+          !cfg.allowBulkWithoutWhere &&
+          (cfg.where ?? []).filter((w) => w.column.trim()).length === 0
+        ) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'error',
+            code: 'unsafe_bulk_db',
+            field: 'WHERE',
+            message: `เพื่อความปลอดภัย ${op.toUpperCase()} ต้องมีเงื่อนไข WHERE อย่างน้อย 1 ข้อ (หรือเปิด Allow Bulk)`,
+          });
+        }
       }
     }
   }

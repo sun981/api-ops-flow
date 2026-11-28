@@ -8,11 +8,14 @@ import { encryptText } from '../security/crypto.js';
 import { ensureDefaultAdmin } from '../services/authService.js';
 import { createWorkflowVersion } from '../services/versionService.js';
 import {
+  buildDemoCompositeComponents,
   buildDemoWorkflowGraph,
   DEMO_CONNECTION_ID,
+  DEMO_DB_CONNECTION_ID,
   DEMO_PRESET_ID,
   DEMO_WORKFLOW_ID,
 } from './seed.js';
+import { ensureDemoSqliteDatabase } from '../services/dbDriverService.js';
 
 export interface DbContext {
   sqlite: DatabaseSync;
@@ -78,6 +81,7 @@ function initTables(sqlite: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'http',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -88,6 +92,7 @@ function initTables(sqlite: DatabaseSync): void {
       env TEXT NOT NULL,
       base_url TEXT NOT NULL DEFAULT '',
       headers_encrypted TEXT NOT NULL,
+      db_config_encrypted TEXT,
       updated_at TEXT NOT NULL,
       UNIQUE(connection_id, env)
     );
@@ -127,13 +132,17 @@ function initTables(sqlite: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'code',
       category TEXT NOT NULL DEFAULT 'Transform',
       color TEXT NOT NULL DEFAULT 'fuchsia',
       language TEXT NOT NULL DEFAULT 'javascript',
       mode TEXT NOT NULL DEFAULT 'all_items',
       timeout_ms INTEGER NOT NULL DEFAULT 10000,
       params_schema_json TEXT NOT NULL DEFAULT '[]',
-      code TEXT NOT NULL,
+      code TEXT NOT NULL DEFAULT '',
+      input_ports_json TEXT NOT NULL DEFAULT '[]',
+      output_ports_json TEXT NOT NULL DEFAULT '[]',
+      sub_graph_json TEXT,
       sample_input_json TEXT NOT NULL DEFAULT '[]',
       last_test_output_json TEXT,
       review_status TEXT NOT NULL DEFAULT 'pending_review',
@@ -266,6 +275,13 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'executions', 'triggered_by', 'TEXT');
   ensureColumn(sqlite, 'executions', 'trigger_type', "TEXT NOT NULL DEFAULT 'manual'");
 
+  ensureColumn(sqlite, 'connections', 'kind', "TEXT NOT NULL DEFAULT 'http'");
+  ensureColumn(sqlite, 'connection_envs', 'db_config_encrypted', 'TEXT');
+  ensureColumn(sqlite, 'custom_nodes', 'kind', "TEXT NOT NULL DEFAULT 'code'");
+  ensureColumn(sqlite, 'custom_nodes', 'input_ports_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(sqlite, 'custom_nodes', 'output_ports_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(sqlite, 'custom_nodes', 'sub_graph_json', 'TEXT');
+
   ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
 }
 
@@ -355,7 +371,7 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
       .get();
 
     if (!existingPreset && mapperConfig) {
-      await ctx.db.insert(schema.mappingPresets).values({
+        await ctx.db.insert(schema.mappingPresets).values({
         id: DEMO_PRESET_ID,
         name: 'HR New Hires → Low-code User API',
         description: 'Preset จับคู่ไฟล์รายชื่อพนักงานใหม่จากฝ่าย HR เข้า User Schema (แยกชื่อ-นามสกุล + Lookup ตำแหน่ง/แผนก)',
@@ -365,5 +381,96 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
         updatedAt: now,
       });
     }
+  }
+
+  // Seed Demo SQLite Database Connection + Starter ComfyUI-Style DB Composite Components
+  ensureDemoSqliteDatabase(ctx.dataDir);
+  const existingDbConn = await ctx.db
+    .select()
+    .from(schema.connections)
+    .where(eq(schema.connections.id, DEMO_DB_CONNECTION_ID))
+    .get();
+
+  if (!existingDbConn) {
+    await ctx.db.insert(schema.connections).values({
+      id: DEMO_DB_CONNECTION_ID,
+      name: 'Demo SQLite Operations DB',
+      description:
+        'Bundled local SQLite database (demo-ops.db, table: demo_customers) for testing DB Operation nodes & DB Composite Components',
+      kind: 'database',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const sqliteDbCfg = JSON.stringify({
+      dialect: 'sqlite',
+      host: '',
+      database: 'demo-ops.db',
+      username: '',
+      password: '',
+      ssl: false,
+      connectionString: '',
+    });
+
+    for (const env of ['DEV', 'UAT', 'PROD'] as const) {
+      await ctx.db.insert(schema.connectionEnvs).values({
+        id: `${DEMO_DB_CONNECTION_ID}_${env.toLowerCase()}`,
+        connectionId: DEMO_DB_CONNECTION_ID,
+        env,
+        baseUrl: '',
+        headersEncrypted: encryptText('[]', ctx.dataDir),
+        dbConfigEncrypted: encryptText(sqliteDbCfg, ctx.dataDir),
+        updatedAt: now,
+      });
+    }
+  }
+
+  const seededCompFlag = await ctx.db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, 'starter_db_components_seeded'))
+    .get();
+
+  if (!seededCompFlag) {
+    for (const comp of buildDemoCompositeComponents()) {
+      const existingComp = await ctx.db
+        .select()
+        .from(schema.customNodes)
+        .where(eq(schema.customNodes.id, comp.id))
+        .get();
+      if (!existingComp) {
+        await ctx.db.insert(schema.customNodes).values({
+          id: comp.id,
+          name: comp.name,
+          description: comp.description,
+          kind: comp.kind,
+          category: comp.category,
+          color: comp.color,
+          language: 'javascript',
+          mode: 'per_item',
+          timeoutMs: 15000,
+          paramsSchemaJson: JSON.stringify(comp.paramsSchema),
+          code: '',
+          inputPortsJson: JSON.stringify(comp.inputPorts),
+          outputPortsJson: JSON.stringify(comp.outputPorts),
+          subGraphJson: JSON.stringify(comp.subGraph),
+          sampleInputJson: JSON.stringify(comp.sampleInput),
+          lastTestOutputJson: null,
+          reviewStatus: 'approved',
+          createdBy: 'system',
+          reviewNote: 'Starter DB Composite Component',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    await ctx.db
+      .insert(schema.appSettings)
+      .values({
+        key: 'starter_db_components_seeded',
+        value: '1',
+        updatedAt: now,
+      })
+      .onConflictDoNothing();
   }
 }

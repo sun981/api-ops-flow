@@ -460,10 +460,14 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const referencedConnIds = new Set<string>();
     const referencedCustomNodeIds = new Set<string>();
 
-    const sanitizedGraph: WorkflowGraph = {
-      nodes: graph.nodes.map((n) => {
-        const cfg = structuredClone(n.data.config);
-        if (n.type === 'http_request' && typeof cfg.connectionId === 'string' && cfg.connectionId) {
+    const collectGraphRefs = (g: WorkflowGraph) => {
+      for (const n of g.nodes) {
+        const cfg = n.data.config;
+        if (
+          (n.type === 'http_request' || n.type === 'db_operation') &&
+          typeof cfg.connectionId === 'string' &&
+          cfg.connectionId
+        ) {
           referencedConnIds.add(cfg.connectionId);
         }
         if (n.type === 'field_mapper') {
@@ -473,6 +477,12 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         if (n.type === 'custom_node' && typeof cfg.customNodeId === 'string' && cfg.customNodeId) {
           referencedCustomNodeIds.add(cfg.customNodeId);
         }
+      }
+    };
+
+    const sanitizedGraph: WorkflowGraph = {
+      nodes: graph.nodes.map((n) => {
+        const cfg = structuredClone(n.data.config);
         if (stripRows && n.type === 'excel_input') {
           cfg.rows = [];
         }
@@ -483,6 +493,29 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       }),
       edges: graph.edges,
     };
+    collectGraphRefs(sanitizedGraph);
+
+    // Recursively resolve bundled Custom Nodes (including nested Composite Components & their DB/HTTP connections)
+    const bundledCustomNodes: CustomNodeDefinition[] = [];
+    const visitedCustomIds = new Set<string>();
+    const queue = Array.from(referencedCustomNodeIds);
+    while (queue.length > 0) {
+      const cnId = queue.shift()!;
+      if (visitedCustomIds.has(cnId)) continue;
+      visitedCustomIds.add(cnId);
+      const def = await getCustomNodeById(ctx, cnId);
+      if (!def) continue;
+      bundledCustomNodes.push(def);
+      if (def.kind === 'composite' && def.subGraph) {
+        const prevCount = referencedCustomNodeIds.size;
+        collectGraphRefs(def.subGraph);
+        if (referencedCustomNodeIds.size > prevCount) {
+          for (const nextId of referencedCustomNodeIds) {
+            if (!visitedCustomIds.has(nextId)) queue.push(nextId);
+          }
+        }
+      }
+    }
 
     const allConns = await listConnections(ctx, true);
     const connectionRefs: ConnectionRef[] = allConns
@@ -491,7 +524,12 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         id: c.id,
         name: c.name,
         description: c.description,
-        // Export ONLY header key names — NEVER secret values!
+        kind: c.kind ?? 'http',
+        dialect:
+          c.kind === 'database'
+            ? c.envs.DEV.dbConfig?.dialect ?? c.envs.UAT.dbConfig?.dialect ?? c.envs.PROD.dbConfig?.dialect
+            : undefined,
+        // Export ONLY header key names — NEVER secret values or DB passwords!
         headerKeys: Array.from(
           new Set([
             ...c.envs.DEV.headers.map((h) => h.key),
@@ -500,12 +538,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
           ])
         ).filter(Boolean),
       }));
-
-    const bundledCustomNodes: CustomNodeDefinition[] = [];
-    for (const cnId of referencedCustomNodeIds) {
-      const def = await getCustomNodeById(ctx, cnId);
-      if (def) bundledCustomNodes.push(def);
-    }
 
     const bundle: WorkflowExportBundle = {
       schemaVersion: '1.0',
@@ -552,38 +584,13 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const customNodeIdMap = new Map<string, string>();
     const importedCustomNodes: CustomNodeDefinition[] = [];
 
-    for (const cn of bundle.customNodes) {
-      const existing = existingCustomNodes.find((e) => e.id === cn.id);
-      if (existing) {
-        customNodeIdMap.set(cn.id, existing.id);
-      } else {
-        const createdCn = await createCustomNode(ctx, {
-          id: cn.id,
-          name: cn.name,
-          description: cn.description,
-          category: cn.category,
-          color: cn.color,
-          language: cn.language,
-          mode: cn.mode,
-          timeoutMs: cn.timeoutMs,
-          paramsSchema: cn.paramsSchema,
-          code: cn.code,
-          sampleInput: cn.sampleInput,
-          reviewStatus: importCustomNodesAsApproved ? 'approved' : 'pending_review',
-          createdBy: 'imported',
-          reviewNote: importCustomNodesAsApproved
-            ? 'Imported & approved'
-            : 'Imported from workflow JSON — please review code before PROD use',
-        });
-        customNodeIdMap.set(cn.id, createdCn.id);
-        importedCustomNodes.push(createdCn);
-      }
-    }
-
-    const remappedGraph: WorkflowGraph = {
-      nodes: bundle.workflow.graph.nodes.map((n) => {
+    const remapGraphRefs = (g: WorkflowGraph): WorkflowGraph => ({
+      nodes: g.nodes.map((n) => {
         const cfg = structuredClone(n.data.config);
-        if (n.type === 'http_request' && typeof cfg.connectionId === 'string') {
+        if (
+          (n.type === 'http_request' || n.type === 'db_operation') &&
+          typeof cfg.connectionId === 'string'
+        ) {
           const mapped = effectiveConnMap.get(cfg.connectionId);
           if (mapped) cfg.connectionId = mapped;
         }
@@ -599,8 +606,42 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         }
         return { ...n, data: { ...n.data, config: cfg } };
       }),
-      edges: bundle.workflow.graph.edges,
-    };
+      edges: g.edges,
+    });
+
+    for (const cn of bundle.customNodes) {
+      const existing = existingCustomNodes.find((e) => e.id === cn.id);
+      if (existing) {
+        customNodeIdMap.set(cn.id, existing.id);
+      } else {
+        const createdCn = await createCustomNode(ctx, {
+          id: cn.id,
+          name: cn.name,
+          description: cn.description,
+          kind: cn.kind ?? 'code',
+          category: cn.category,
+          color: cn.color,
+          language: cn.language,
+          mode: cn.mode,
+          timeoutMs: cn.timeoutMs,
+          paramsSchema: cn.paramsSchema,
+          code: cn.code,
+          inputPorts: cn.inputPorts,
+          outputPorts: cn.outputPorts,
+          subGraph: cn.subGraph ? remapGraphRefs(cn.subGraph) : undefined,
+          sampleInput: cn.sampleInput,
+          reviewStatus: importCustomNodesAsApproved ? 'approved' : 'pending_review',
+          createdBy: 'imported',
+          reviewNote: importCustomNodesAsApproved
+            ? 'Imported & approved'
+            : 'Imported from workflow JSON — please review before PROD use',
+        });
+        customNodeIdMap.set(cn.id, createdCn.id);
+        importedCustomNodes.push(createdCn);
+      }
+    }
+
+    const remappedGraph = remapGraphRefs(bundle.workflow.graph);
 
     const now = new Date().toISOString();
     const id = `wf_${nanoid(10)}`;
