@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   Download,
   Edit3,
@@ -14,17 +15,25 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ExecutionDetail, ExecutionItemLog, ExecutionSummary, Project } from '@api-ops/shared';
+import type {
+  ExecutionDetail,
+  ExecutionItemLog,
+  ExecutionSummary,
+  Project,
+  WikiHttpMethod,
+} from '@api-ops/shared';
 import { api } from '../api/client';
 import { getProjectColorStyle } from '../components/ProjectManagerModal';
 import { SyntaxEditor } from '../components/SyntaxEditor';
 import { VirtualTable } from '../components/VirtualTable';
+import type { SaveToWikiPrefill } from '../components/WikiQuickModal';
 
 interface AuditLogsPageProps {
   projects?: Project[];
   initialProjectFilter?: string;
   onRetryFailedFromAudit: (execution: ExecutionDetail) => void;
   onResumeIncompleteFromAudit?: (execution: ExecutionDetail) => void;
+  onSaveItemToWiki?: (prefill: SaveToWikiPrefill) => void;
 }
 
 export function AuditLogsPage({
@@ -32,6 +41,7 @@ export function AuditLogsPage({
   initialProjectFilter = '',
   onRetryFailedFromAudit,
   onResumeIncompleteFromAudit,
+  onSaveItemToWiki,
 }: AuditLogsPageProps) {
   const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -447,9 +457,75 @@ export function AuditLogsPage({
                   ? `${activeStep.nodeLabel} (${activeStep.httpMethod} ${activeStep.requestUrl})`
                   : `${inspectItem.httpMethod} ${inspectItem.requestUrl}`}
               </span>
-              <button type="button" onClick={() => setInspectItem(null)}>
-                <X className="h-4 w-4 text-slate-400" />
-              </button>
+              <div className="flex items-center gap-2">
+                {onSaveItemToWiki && (activeStep?.httpMethod || inspectItem.httpMethod) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const method = ((activeStep?.httpMethod ??
+                        inspectItem.httpMethod ??
+                        'POST') as string).toUpperCase() as WikiHttpMethod;
+                      const rawUrl = activeStep?.requestUrl ?? inspectItem.requestUrl ?? '/';
+                      let cleanPath = rawUrl;
+                      const queryParams: Array<{
+                        key: string;
+                        required: boolean;
+                        type: 'string';
+                        description: string;
+                        sampleValue: string;
+                      }> = [];
+                      try {
+                        const u = new URL(rawUrl);
+                        cleanPath = u.pathname || '/';
+                        for (const [k, v] of u.searchParams.entries()) {
+                          queryParams.push({
+                            key: k,
+                            required: false,
+                            type: 'string',
+                            description: '',
+                            sampleValue: v,
+                          });
+                        }
+                      } catch {
+                        // relative path
+                      }
+                      const hdrsObj =
+                        activeStep?.maskedHeaders ?? inspectItem.maskedHeaders ?? {};
+                      const requiredHeaders = Object.entries(hdrsObj).map(([k, v]) => ({
+                        key: k,
+                        required: true,
+                        description: 'Captured from Audit Log',
+                        sampleValue: String(v ?? ''),
+                      }));
+                      const reqBody = activeStep?.requestBody ?? inspectItem.requestBody;
+                      const resBody = activeStep?.responseBody ?? inspectItem.responseBody;
+                      onSaveItemToWiki({
+                        title: activeStep?.nodeLabel || `${method} ${cleanPath}`,
+                        method,
+                        path: cleanPath,
+                        queryParams,
+                        requiredHeaders,
+                        requestSampleJson:
+                          reqBody !== undefined && reqBody !== null
+                            ? JSON.stringify(reqBody, null, 2)
+                            : '',
+                        responseSampleJson:
+                          resBody !== undefined && resBody !== null
+                            ? JSON.stringify(resBody, null, 2)
+                            : '',
+                        source: 'network_capture',
+                        content: `Captured from Audit Log (${detail?.workflowName ?? ''}, HTTP ${(activeStep ? activeStep.httpStatus : inspectItem.httpStatus) ?? 'ERR'})`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <BookOpen className="h-3 w-3" /> Save to Wiki
+                  </button>
+                )}
+                <button type="button" onClick={() => setInspectItem(null)}>
+                  <X className="h-4 w-4 text-slate-400" />
+                </button>
+              </div>
             </div>
 
             {inspectItem.steps && inspectItem.steps.length > 1 && (

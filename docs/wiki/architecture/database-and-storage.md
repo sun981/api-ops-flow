@@ -37,7 +37,7 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (14 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (18 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
@@ -55,6 +55,10 @@ data/ (Docker: /app/data — volume api_ops_data)
 | `users` | `id` | Opt-in Multi-User accounts (`username` unique, `display_name`, `password_hash` scrypt+salt, `role`: `admin`/`builder`/`operator`, `is_active`) — seed default `admin` / `admin1234` เมื่อตารางว่าง |
 | `sessions` | `id` | Active login sessions (`user_id` FK cascade, `token_hash` SHA-256, `expires_at` 7-day TTL) |
 | `uploaded_files` | `id` | Metadata ของไฟล์ใน `data/uploads/` (`original_name`, `stored_name`, `mime_type`, `size_bytes`, `uploaded_by`, `created_at`) สำหรับ HTTP `multipart/form-data` และ MCP `upload_file` |
+| `wiki_shelves` | `id` | ชั้นหนังสือ API Wiki แยกตามระบบ/ผู้ให้บริการ (`name` unique, `slug`, `description`, `color`, `icon`, `connection_id` nullable FK → `connections.id` ON DELETE SET NULL, `overview_notes`, `created_by`) — seed Starter Shelf `Mock Enterprise API (:4100)` ผ่าน `app_settings.starter_wiki_seeded` |
+| `wiki_pages` | `id` | หน้าเอกสาร Guide หรือ Endpoint Spec (`shelf_id` FK cascade, `title`, `section`, `page_type`: `guide`\|`endpoint`, `source`: `official_docs`\|`network_capture`\|`agent_discovered`\|`other`, `http_method`, `path`, `query_params_json`, `required_headers_json` [auto-masked secrets], `request_sample_json`, `response_sample_json`, `tags_json`, `content` Markdown, `verification_status`: `verified`\|`ai_draft`\|`updated_by_ai`, `last_verified_at`, `verified_by`, `created_by`, `updated_by`) |
+| `wiki_page_revisions` | `id` | Snapshot ประวัติก่อนการแก้ไขหน้า Wiki (`page_id` FK cascade, `revision_number`, `snapshot_json`, `change_summary`, `author`, `author_type`: `human`\|`agent`, `created_at`) สำหรับตรวจสอบและ Revert เมื่อคนหรือ AI อัปเดต |
+| `workflow_node_comments` | `id` | Threaded Comments ของแต่ละโหนดใน Workflow (`workflow_id` FK cascade, `node_id`, `author`, `author_type`: `human`\|`agent`, `body`, `pinned`, `resolved`, `resolved_by`, `resolved_at`) — แยกตารางจาก `workflows.graph_json` เพื่อให้คอมเมนต์ได้แม้ Flow ถูกล็อกหรือ Approved สำหรับ PROD แล้ว |
 
 ### Related Pages
 - [Security & Production Guardrails](../concepts/security-and-guardrails.md)

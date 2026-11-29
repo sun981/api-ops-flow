@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Activity,
+  BookOpen,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -21,10 +22,11 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ExecutionItemLog, ExecutionSummary, NodeType } from '@api-ops/shared';
+import type { ExecutionItemLog, ExecutionSummary, NodeType, WikiHttpMethod } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from './SyntaxEditor';
 import { VirtualTable } from './VirtualTable';
+import type { SaveToWikiPrefill } from './WikiQuickModal';
 
 export interface LiveTraceEvent {
   id: string;
@@ -50,6 +52,7 @@ interface ExecutionDrawerProps {
   onRetryFailed: (executionId: string) => void;
   onResumeIncomplete?: (executionId: string) => void;
   onItemEdited: (itemId: string, newPayload: unknown) => void;
+  onSaveItemToWiki?: (prefill: SaveToWikiPrefill) => void;
 }
 
 export function ExecutionDrawer({
@@ -63,6 +66,7 @@ export function ExecutionDrawer({
   onRetryFailed,
   onResumeIncomplete,
   onItemEdited,
+  onSaveItemToWiki,
 }: ExecutionDrawerProps) {
   const [expanded, setExpanded] = useState(true);
   const [drawerTab, setDrawerTab] = useState<'items' | 'trace'>('items');
@@ -507,13 +511,83 @@ export function ExecutionDrawer({
                 (HTTP{' '}
                 {(activeInspectStep ? activeInspectStep.httpStatus : inspectItem.httpStatus) ?? 'ERR'})
               </div>
-              <button
-                type="button"
-                onClick={() => setInspectItem(null)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {onSaveItemToWiki &&
+                  (activeInspectStep?.httpMethod || inspectItem.httpMethod) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const method = ((activeInspectStep?.httpMethod ??
+                          inspectItem.httpMethod ??
+                          'POST') as string).toUpperCase() as WikiHttpMethod;
+                        const rawUrl =
+                          activeInspectStep?.requestUrl ?? inspectItem.requestUrl ?? '/';
+                        let cleanPath = rawUrl;
+                        const queryParams: Array<{
+                          key: string;
+                          required: boolean;
+                          type: 'string';
+                          description: string;
+                          sampleValue: string;
+                        }> = [];
+                        try {
+                          const u = new URL(rawUrl);
+                          cleanPath = u.pathname || '/';
+                          for (const [k, v] of u.searchParams.entries()) {
+                            queryParams.push({
+                              key: k,
+                              required: false,
+                              type: 'string',
+                              description: '',
+                              sampleValue: v,
+                            });
+                          }
+                        } catch {
+                          // keep relative path
+                        }
+                        const hdrsObj =
+                          activeInspectStep?.maskedHeaders ?? inspectItem.maskedHeaders ?? {};
+                        const requiredHeaders = Object.entries(hdrsObj).map(([k, v]) => ({
+                          key: k,
+                          required: true,
+                          description: 'Captured from Execution Log',
+                          sampleValue: String(v ?? ''),
+                        }));
+                        const reqBody =
+                          activeInspectStep?.requestBody ?? inspectItem.requestBody;
+                        const resBody =
+                          activeInspectStep?.responseBody ?? inspectItem.responseBody;
+                        onSaveItemToWiki({
+                          title: activeInspectStep?.nodeLabel || `${method} ${cleanPath}`,
+                          method,
+                          path: cleanPath,
+                          queryParams,
+                          requiredHeaders,
+                          requestSampleJson:
+                            reqBody !== undefined && reqBody !== null
+                              ? JSON.stringify(reqBody, null, 2)
+                              : '',
+                          responseSampleJson:
+                            resBody !== undefined && resBody !== null
+                              ? JSON.stringify(resBody, null, 2)
+                              : '',
+                          source: 'network_capture',
+                          content: `Captured from Execution #${execution?.id ?? ''} (HTTP ${(activeInspectStep ? activeInspectStep.httpStatus : inspectItem.httpStatus) ?? 'ERR'})`,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <BookOpen className="h-3 w-3" /> Save to Wiki
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setInspectItem(null)}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             {/* Multi-Step Timeline Selector when a loop iteration executed 2+ HTTP steps */}

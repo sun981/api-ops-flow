@@ -7,6 +7,8 @@ export const DEMO_PRESET_ID = 'preset_hr_users';
 export const DEMO_COMP_ADD_CUSTOMER_ID = 'comp_demo_add_customer';
 export const DEMO_COMP_DELETE_CUSTOMER_ID = 'comp_demo_delete_customer';
 export const STARTER_LOCAL_FILE_MATCHER_ID = 'cnode_local_file_matcher';
+export const DEMO_WIKI_SHELF_ID = 'wiki_shelf_demo_enterprise';
+export const DEMO_WIKI_PAGE_CREATE_USER_ID = 'wiki_page_demo_create_user';
 
 export function buildDemoCompositeComponents(): Array<{
   id: string;
@@ -1049,4 +1051,212 @@ export function buildStarterCustomNodes(): Array<{
       ],
     },
   ];
+}
+
+export function buildStarterWikiData() {
+  return {
+    shelf: {
+      id: DEMO_WIKI_SHELF_ID,
+      name: 'Mock Enterprise API (:4100)',
+      slug: 'mock-enterprise-api',
+      description:
+        'ชั้นหนังสือตัวอย่างสำหรับ Mock Low-code / Enterprise API (:4100) รวมทั้งเอกสารทางการและข้อควรระวังที่ได้จากการแกะ Network Tab',
+      color: 'sky' as const,
+      icon: 'book',
+      connectionId: DEMO_CONNECTION_ID,
+      overviewNotes:
+        'ทุก Endpoint ต้องส่ง Header `X-API-Key` และ `X-Platform-Tenant` (ตั้งค่าไว้แล้วใน Connection "Demo Low-code Platform") — ระวัง Optimistic Lock (`_version`) เวลาทำ PUT อัปเดตข้อมูล',
+    },
+    pages: [
+      {
+        id: 'wiki_page_demo_auth_guide',
+        shelfId: DEMO_WIKI_SHELF_ID,
+        title: 'Authentication, Headers & Optimistic Lock Guide',
+        section: 'Overview',
+        pageType: 'guide' as const,
+        source: 'official_docs' as const,
+        httpMethod: null,
+        path: '',
+        queryParams: [],
+        requiredHeaders: [
+          {
+            key: 'X-API-Key',
+            required: true,
+            description: 'Secret API key configured inside Connection headers (never hardcode in Wiki)',
+            sampleValue: '<REDACTED_SECRET>',
+          },
+          {
+            key: 'X-Platform-Tenant',
+            required: true,
+            description: 'Tenant identifier, e.g. thai-hq',
+            sampleValue: 'thai-hq',
+          },
+        ],
+        requestSampleJson: '',
+        responseSampleJson: '',
+        tags: ['auth', 'headers', 'optimistic-lock', 'guide'],
+        content: [
+          '# Mock Enterprise API — Quick Guide',
+          '',
+          '## 1. Required Headers',
+          '- `X-API-Key`: จัดการผ่าน **Connections → Demo Low-code Platform** (เข้ารหัส AES-256-GCM)',
+          '- `X-Platform-Tenant`: ระบุรหัสสาขา/Tenant เช่น `thai-hq`',
+          '',
+          '## 2. Common Quirks & Gotchas',
+          '- **Optimistic Locking:** การเรียก `PUT /api/v1/users/:id` ต้องแนบ `_version` ล่าสุดจากการ `GET` มิฉะนั้นจะเจอ `409 Conflict`',
+          '- **Idempotent Retry:** หากส่งอีเมลซ้ำเข้า `POST /api/v1/users` จะคืน `409` — แนะนำให้เช็กด้วย `GET` ก่อน หรือใช้ Node `If Condition` ดัก',
+          '',
+          '## 3. Recommended Agent Workflow',
+          '1. อ่านหน้า Endpoint ในชั้นหนังสือนี้ก่อนสร้าง Workflow เสมอ',
+          '2. ผูก `config.wikiPageId` บนโหนด `http_request` เพื่อเชื่อมเอกสารกับกราฟ',
+          '3. รันทดสอบบน `DEV` ด้วย `run_workflow_dev` ก่อนส่งให้คนตรวจ',
+        ].join('\n'),
+        verificationStatus: 'verified' as const,
+      },
+      {
+        id: 'wiki_page_demo_list_users',
+        shelfId: DEMO_WIKI_SHELF_ID,
+        title: 'List Users (Pagination & Search)',
+        section: 'Users',
+        pageType: 'endpoint' as const,
+        source: 'official_docs' as const,
+        httpMethod: 'GET' as const,
+        path: '/api/v1/users',
+        queryParams: [
+          { key: 'limit', required: false, type: 'number' as const, description: 'Max rows per page (default 20)', sampleValue: '10' },
+          { key: 'search', required: false, type: 'string' as const, description: 'Filter by email or name', sampleValue: 'somchai' },
+        ],
+        requiredHeaders: [
+          { key: 'X-API-Key', required: true, description: 'Injected by Connection', sampleValue: '<REDACTED_SECRET>' },
+          { key: 'X-Platform-Tenant', required: true, description: 'Tenant code', sampleValue: 'thai-hq' },
+        ],
+        requestSampleJson: '',
+        responseSampleJson: JSON.stringify(
+          {
+            data: {
+              items: [
+                {
+                  id: 'usr_1001',
+                  email: 'somchai@company.co.th',
+                  profile: { firstName: 'Somchai', lastName: 'Jaidee', department: 'DEPT_IT' },
+                  role: 'MEMBER',
+                  status: 'ACTIVE',
+                  _version: 1,
+                },
+              ],
+              total: 1,
+            },
+          },
+          null,
+          2
+        ),
+        tags: ['users', 'get', 'schema-discovery'],
+        content: [
+          'ใช้ดึงรายชื่อผู้ใช้งานทั้งหมด หรือใช้กับ **Field Mapper → GET Schema Discovery** (`dataPath: "data.items[0]"`)',
+          '',
+          '> 💡 Tip: ส่ง `?limit=1` เพื่อให้ Response เบาและดึงโครงสร้างฟิลด์ได้เร็วขึ้น',
+        ].join('\n'),
+        verificationStatus: 'verified' as const,
+      },
+      {
+        id: DEMO_WIKI_PAGE_CREATE_USER_ID,
+        shelfId: DEMO_WIKI_SHELF_ID,
+        title: 'Create User Account',
+        section: 'Users',
+        pageType: 'endpoint' as const,
+        source: 'official_docs' as const,
+        httpMethod: 'POST' as const,
+        path: '/api/v1/users',
+        queryParams: [],
+        requiredHeaders: [
+          { key: 'Content-Type', required: true, description: 'Must be application/json', sampleValue: 'application/json' },
+          { key: 'X-API-Key', required: true, description: 'Injected by Connection', sampleValue: '<REDACTED_SECRET>' },
+        ],
+        requestSampleJson: JSON.stringify(
+          {
+            email: 'new.hire@company.co.th',
+            profile: {
+              firstName: 'Nattapong',
+              lastName: 'Srisuk',
+              department: 'DEPT_IT',
+              phone: '081-234-5678',
+            },
+            role: 'MEMBER',
+            status: 'ACTIVE',
+          },
+          null,
+          2
+        ),
+        responseSampleJson: JSON.stringify(
+          {
+            id: 'usr_2042',
+            email: 'new.hire@company.co.th',
+            status: 'ACTIVE',
+            _version: 1,
+            createdAt: '2026-11-29T10:00:00.000Z',
+          },
+          null,
+          2
+        ),
+        tags: ['users', 'post', 'bulk-create'],
+        content: [
+          'สร้างผู้ใช้งานใหม่ทีละรายการภายใน Loop',
+          '',
+          '### ข้อควรระวัง',
+          '- ฟิลด์ `email` ต้องเป็นตัวพิมพ์เล็กและไม่ซ้ำ (หากซ้ำจะคืน `409 Conflict`)',
+          '- ค่า `role` ที่รองรับ: `ADMIN`, `MANAGER`, `MEMBER`, `VIEWER`',
+        ].join('\n'),
+        verificationStatus: 'verified' as const,
+      },
+      {
+        id: 'wiki_page_demo_update_user_quirk',
+        shelfId: DEMO_WIKI_SHELF_ID,
+        title: 'Update User (Optimistic Lock — Network Capture)',
+        section: 'Users',
+        pageType: 'endpoint' as const,
+        source: 'network_capture' as const,
+        httpMethod: 'PUT' as const,
+        path: '/api/v1/users/{{input.id}}',
+        queryParams: [],
+        requiredHeaders: [
+          { key: 'Content-Type', required: true, description: 'JSON payload', sampleValue: 'application/json' },
+          { key: 'X-API-Key', required: true, description: 'Injected by Connection', sampleValue: '<REDACTED_SECRET>' },
+        ],
+        requestSampleJson: JSON.stringify(
+          {
+            email: 'somchai@company.co.th',
+            profile: {
+              firstName: 'Somchai',
+              lastName: 'Jaidee',
+              department: 'DEPT_FIN',
+            },
+            role: 'MANAGER',
+            status: 'ACTIVE',
+            _version: 1,
+          },
+          null,
+          2
+        ),
+        responseSampleJson: JSON.stringify(
+          {
+            id: 'usr_1001',
+            _version: 2,
+            updatedAt: '2026-11-29T10:05:00.000Z',
+          },
+          null,
+          2
+        ),
+        tags: ['users', 'put', 'network-capture', 'optimistic-lock'],
+        content: [
+          '### แกะมาจาก Browser DevTools Network Tab',
+          'เอกสารทางการไม่ได้บอกไว้ แต่หน้า Admin Portal ส่งฟิลด์ `_version` ไปด้วยทุกครั้ง:',
+          '',
+          '1. ต้องยิง `GET /api/v1/users` หรือ `GET /api/v1/users/:id` ก่อนเพื่อเอาค่า `_version` ล่าสุด',
+          '2. หากไม่ส่ง `_version` หรือเลข version เก่ากว่าในระบบ จะโดนดีด `409 Conflict` ทันที',
+          '3. หากต้องการแก้แค่บางฟิลด์โดยไม่เขียนทับทั้งก้อน ให้ใช้ `PATCH /api/v1/users/:id` แทน',
+        ].join('\n'),
+        verificationStatus: 'verified' as const,
+      },
+    ],
+  };
 }

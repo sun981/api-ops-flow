@@ -518,6 +518,7 @@ export interface UploadedFileMeta {
 
 export const HttpRequestConfigSchema = z.object({
   connectionId: z.string().optional(),
+  wikiPageId: z.string().optional(),
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('POST'),
   path: z.string().default('/api/v1/users'),
   queryParams: z.array(KeyValuePairSchema).default([]),
@@ -680,6 +681,8 @@ export const WorkflowNodeSchema = z.object({
     nodeNumber: z.number().int().positive().optional(),
     disabled: z.boolean().optional(),
     pinnedOutput: z.unknown().optional(),
+    note: z.string().optional(),
+    showNoteOnCanvas: z.boolean().optional(),
     config: z.record(z.unknown()),
   }),
 });
@@ -819,6 +822,235 @@ export interface UserAccount {
   updatedAt: string;
 }
 
+// API Wiki (Knowledge Bookshelf) & Node Comments
+export const WikiPageTypeSchema = z.enum(['guide', 'endpoint']);
+export type WikiPageType = z.infer<typeof WikiPageTypeSchema>;
+
+export const WikiSourceSchema = z.enum([
+  'official_docs',
+  'network_capture',
+  'agent_discovered',
+  'other',
+]);
+export type WikiSource = z.infer<typeof WikiSourceSchema>;
+
+export const WikiVerificationStatusSchema = z.enum([
+  'verified',
+  'ai_draft',
+  'updated_by_ai',
+]);
+export type WikiVerificationStatus = z.infer<typeof WikiVerificationStatusSchema>;
+
+export const WikiHttpMethodSchema = z.enum([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+]);
+export type WikiHttpMethod = z.infer<typeof WikiHttpMethodSchema>;
+
+export const WikiHeaderSpecSchema = z.object({
+  key: z.string().min(1),
+  required: z.boolean().default(false),
+  description: z.string().default(''),
+  sampleValue: z.string().default(''),
+});
+export type WikiHeaderSpec = z.infer<typeof WikiHeaderSpecSchema>;
+
+export const WikiQueryParamSpecSchema = z.object({
+  key: z.string().min(1),
+  required: z.boolean().default(false),
+  type: z.enum(['string', 'number', 'boolean', 'array', 'json']).default('string'),
+  description: z.string().default(''),
+  sampleValue: z.string().default(''),
+});
+export type WikiQueryParamSpec = z.infer<typeof WikiQueryParamSpecSchema>;
+
+export const WikiShelfSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  slug: z.string().min(1),
+  description: z.string().default(''),
+  color: ProjectColorSchema.default('indigo'),
+  icon: z.string().default('book'),
+  connectionId: z.string().nullable().optional().default(null),
+  connectionName: z.string().nullable().optional(),
+  overviewNotes: z.string().default(''),
+  pageCount: z.number().int().nonnegative().optional(),
+  unverifiedCount: z.number().int().nonnegative().optional(),
+  createdBy: z.string().default('human'),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WikiShelf = z.infer<typeof WikiShelfSchema>;
+
+export const WikiWorkflowUsageSchema = z.object({
+  workflowId: z.string(),
+  workflowName: z.string(),
+  nodeId: z.string(),
+  nodeLabel: z.string(),
+  matchType: z.enum(['linked', 'path_match']).default('linked'),
+});
+export type WikiWorkflowUsage = z.infer<typeof WikiWorkflowUsageSchema>;
+
+export const WikiPageSchema = z.object({
+  id: z.string(),
+  shelfId: z.string(),
+  shelfName: z.string().optional(),
+  title: z.string().min(1),
+  section: z.string().default(''),
+  pageType: WikiPageTypeSchema.default('endpoint'),
+  source: WikiSourceSchema.default('official_docs'),
+  httpMethod: WikiHttpMethodSchema.nullable().optional().default(null),
+  path: z.string().default(''),
+  queryParams: z.array(WikiQueryParamSpecSchema).default([]),
+  requiredHeaders: z.array(WikiHeaderSpecSchema).default([]),
+  requestSampleJson: z.string().default(''),
+  responseSampleJson: z.string().default(''),
+  tags: z.array(z.string()).default([]),
+  content: z.string().default(''),
+  verificationStatus: WikiVerificationStatusSchema.default('verified'),
+  lastVerifiedAt: z.string().nullable().optional().default(null),
+  verifiedBy: z.string().nullable().optional().default(null),
+  createdBy: z.string().default('human'),
+  updatedBy: z.string().default('human'),
+  revisionCount: z.number().int().nonnegative().optional(),
+  usages: z.array(WikiWorkflowUsageSchema).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WikiPage = z.infer<typeof WikiPageSchema>;
+
+export interface WikiPageSummary {
+  id: string;
+  shelfId: string;
+  shelfName?: string;
+  title: string;
+  section: string;
+  pageType: WikiPageType;
+  source: WikiSource;
+  httpMethod: WikiHttpMethod | null;
+  path: string;
+  tags: string[];
+  summary: string;
+  verificationStatus: WikiVerificationStatus;
+  lastVerifiedAt: string | null;
+  createdBy: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export const WikiPageRevisionSnapshotSchema = z.object({
+  title: z.string(),
+  section: z.string().default(''),
+  pageType: WikiPageTypeSchema.default('endpoint'),
+  source: WikiSourceSchema.default('official_docs'),
+  httpMethod: WikiHttpMethodSchema.nullable().optional().default(null),
+  path: z.string().default(''),
+  queryParams: z.array(WikiQueryParamSpecSchema).default([]),
+  requiredHeaders: z.array(WikiHeaderSpecSchema).default([]),
+  requestSampleJson: z.string().default(''),
+  responseSampleJson: z.string().default(''),
+  tags: z.array(z.string()).default([]),
+  content: z.string().default(''),
+});
+export type WikiPageRevisionSnapshot = z.infer<typeof WikiPageRevisionSnapshotSchema>;
+
+export const WikiPageRevisionSchema = z.object({
+  id: z.string(),
+  pageId: z.string(),
+  revisionNumber: z.number().int().positive(),
+  snapshot: WikiPageRevisionSnapshotSchema,
+  changeSummary: z.string().default(''),
+  author: z.string().default('human'),
+  authorType: z.enum(['human', 'agent']).default('human'),
+  createdAt: z.string(),
+});
+export type WikiPageRevision = z.infer<typeof WikiPageRevisionSchema>;
+
+export const WikiExportPageSchema = z.object({
+  title: z.string().min(1),
+  section: z.string().default(''),
+  pageType: WikiPageTypeSchema.default('endpoint'),
+  source: WikiSourceSchema.default('official_docs'),
+  httpMethod: WikiHttpMethodSchema.nullable().optional().default(null),
+  path: z.string().default(''),
+  queryParams: z.array(WikiQueryParamSpecSchema).default([]),
+  requiredHeaders: z.array(WikiHeaderSpecSchema).default([]),
+  requestSampleJson: z.string().default(''),
+  responseSampleJson: z.string().default(''),
+  tags: z.array(z.string()).default([]),
+  content: z.string().default(''),
+  verificationStatus: WikiVerificationStatusSchema.default('verified'),
+  lastVerifiedAt: z.string().nullable().optional().default(null),
+});
+export type WikiExportPage = z.infer<typeof WikiExportPageSchema>;
+
+export const WikiExportShelfSchema = z.object({
+  name: z.string().min(1),
+  slug: z.string().optional(),
+  description: z.string().default(''),
+  color: ProjectColorSchema.default('indigo'),
+  icon: z.string().default('book'),
+  connectionName: z.string().nullable().optional(),
+  overviewNotes: z.string().default(''),
+  pages: z.array(WikiExportPageSchema).default([]),
+});
+export type WikiExportShelf = z.infer<typeof WikiExportShelfSchema>;
+
+export const WikiExportBundleSchema = z.object({
+  schemaVersion: z.literal('1.0').default('1.0'),
+  exportedAt: z.string().optional(),
+  shelves: z.array(WikiExportShelfSchema).default([]),
+});
+export type WikiExportBundle = z.infer<typeof WikiExportBundleSchema>;
+
+export const NodeCommentAuthorTypeSchema = z.enum(['human', 'agent']);
+export type NodeCommentAuthorType = z.infer<typeof NodeCommentAuthorTypeSchema>;
+
+export const WorkflowNodeCommentSchema = z.object({
+  id: z.string(),
+  workflowId: z.string(),
+  nodeId: z.string(),
+  author: z.string().default('human'),
+  authorType: NodeCommentAuthorTypeSchema.default('human'),
+  body: z.string().min(1),
+  pinned: z.boolean().default(false),
+  resolved: z.boolean().default(false),
+  resolvedBy: z.string().nullable().optional().default(null),
+  resolvedAt: z.string().nullable().optional().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WorkflowNodeComment = z.infer<typeof WorkflowNodeCommentSchema>;
+
+export const WorkflowExportNodeCommentSchema = z.object({
+  nodeId: z.string(),
+  author: z.string().default('human'),
+  authorType: NodeCommentAuthorTypeSchema.default('human'),
+  body: z.string().min(1),
+  pinned: z.boolean().default(false),
+  resolved: z.boolean().default(false),
+  createdAt: z.string().optional(),
+});
+export type WorkflowExportNodeComment = z.infer<typeof WorkflowExportNodeCommentSchema>;
+
+export interface NodeCommentSummary {
+  total: number;
+  unresolved: number;
+  pinnedCount: number;
+  latestComment?: {
+    author: string;
+    authorType: NodeCommentAuthorType;
+    body: string;
+    createdAt: string;
+    pinned: boolean;
+  } | null;
+}
+
 export const ConnectionRefSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -842,6 +1074,7 @@ export const WorkflowExportBundleSchema = z.object({
   }),
   customNodes: z.array(CustomNodeDefinitionSchema).default([]),
   connectionRefs: z.array(ConnectionRefSchema).default([]),
+  nodeComments: z.array(WorkflowExportNodeCommentSchema).default([]),
 });
 export type WorkflowExportBundle = z.infer<typeof WorkflowExportBundleSchema>;
 

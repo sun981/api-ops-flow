@@ -195,3 +195,73 @@ export const uploadedFiles = sqliteTable('uploaded_files', {
   uploadedBy: text('uploaded_by').notNull().default('human'),
   createdAt: text('created_at').notNull(),
 });
+
+export const wikiShelves = sqliteTable('wiki_shelves', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull().unique(),
+  slug: text('slug').notNull(),
+  description: text('description').notNull().default(''),
+  color: text('color').notNull().default('indigo'),
+  icon: text('icon').notNull().default('book'),
+  connectionId: text('connection_id').references(() => connections.id, { onDelete: 'set null' }),
+  overviewNotes: text('overview_notes').notNull().default(''),
+  createdBy: text('created_by').notNull().default('human'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const wikiPages = sqliteTable('wiki_pages', {
+  id: text('id').primaryKey(),
+  shelfId: text('shelf_id')
+    .notNull()
+    .references(() => wikiShelves.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  section: text('section').notNull().default(''),
+  pageType: text('page_type').notNull().default('endpoint'), // 'guide' | 'endpoint'
+  source: text('source').notNull().default('official_docs'), // 'official_docs' | 'network_capture' | 'agent_discovered' | 'other'
+  httpMethod: text('http_method'),
+  path: text('path').notNull().default(''),
+  queryParamsJson: text('query_params_json').notNull().default('[]'),
+  requiredHeadersJson: text('required_headers_json').notNull().default('[]'),
+  requestSampleJson: text('request_sample_json').notNull().default(''),
+  responseSampleJson: text('response_sample_json').notNull().default(''),
+  tagsJson: text('tags_json').notNull().default('[]'),
+  content: text('content').notNull().default(''),
+  verificationStatus: text('verification_status').notNull().default('verified'), // 'verified' | 'ai_draft' | 'updated_by_ai'
+  lastVerifiedAt: text('last_verified_at'),
+  verifiedBy: text('verified_by'),
+  createdBy: text('created_by').notNull().default('human'),
+  updatedBy: text('updated_by').notNull().default('human'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const wikiPageRevisions = sqliteTable('wiki_page_revisions', {
+  id: text('id').primaryKey(),
+  pageId: text('page_id')
+    .notNull()
+    .references(() => wikiPages.id, { onDelete: 'cascade' }),
+  revisionNumber: integer('revision_number').notNull(),
+  snapshotJson: text('snapshot_json').notNull(),
+  changeSummary: text('change_summary').notNull().default(''),
+  author: text('author').notNull().default('human'),
+  authorType: text('author_type').notNull().default('human'), // 'human' | 'agent'
+  createdAt: text('created_at').notNull(),
+});
+
+export const workflowNodeComments = sqliteTable('workflow_node_comments', {
+  id: text('id').primaryKey(),
+  workflowId: text('workflow_id')
+    .notNull()
+    .references(() => workflows.id, { onDelete: 'cascade' }),
+  nodeId: text('node_id').notNull(),
+  author: text('author').notNull().default('human'),
+  authorType: text('author_type').notNull().default('human'), // 'human' | 'agent'
+  body: text('body').notNull(),
+  pinned: integer('pinned', { mode: 'boolean' }).notNull().default(false),
+  resolved: integer('resolved', { mode: 'boolean' }).notNull().default(false),
+  resolvedBy: text('resolved_by'),
+  resolvedAt: text('resolved_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

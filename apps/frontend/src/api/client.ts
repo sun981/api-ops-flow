@@ -22,7 +22,9 @@ import type {
   HeaderEntry,
   LocalFileRootsConfig,
   MappingPreset,
+  NodeCommentSummary,
   NotifyOn,
+  ParsedDevToolsSnippet,
   Project,
   ProjectColor,
   ReviewStatus,
@@ -30,10 +32,22 @@ import type {
   UploadedFileMeta,
   UserAccount,
   UserRole,
+  WikiExportBundle,
+  WikiHeaderSpec,
+  WikiHttpMethod,
+  WikiPage,
+  WikiPageRevision,
+  WikiPageSummary,
+  WikiPageType,
+  WikiQueryParamSpec,
+  WikiShelf,
+  WikiSource,
+  WikiVerificationStatus,
   Workflow,
   WorkflowAutomationSettings,
   WorkflowExportBundle,
   WorkflowGraph,
+  WorkflowNodeComment,
   WorkflowVersion,
   WorkflowVersionDiff,
 } from '@api-ops/shared';
@@ -796,5 +810,312 @@ export const api = {
 
   async deleteUser(id: string): Promise<void> {
     await apiFetch(`/api/users/${id}`, { method: 'DELETE' });
+  },
+
+  // API Wiki (Knowledge Bookshelf)
+  async listWikiShelves(): Promise<WikiShelf[]> {
+    const res = await apiFetch<{ items: WikiShelf[] }>('/api/wiki/shelves');
+    return res.items;
+  },
+
+  async createWikiShelf(input: {
+    name: string;
+    description?: string;
+    color?: ProjectColor;
+    icon?: string;
+    connectionId?: string | null;
+    overviewNotes?: string;
+  }): Promise<WikiShelf> {
+    const res = await apiFetch<{ item: WikiShelf }>('/api/wiki/shelves', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async updateWikiShelf(
+    id: string,
+    input: {
+      name?: string;
+      description?: string;
+      color?: ProjectColor;
+      icon?: string;
+      connectionId?: string | null;
+      overviewNotes?: string;
+    }
+  ): Promise<WikiShelf> {
+    const res = await apiFetch<{ item: WikiShelf }>(`/api/wiki/shelves/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async deleteWikiShelf(id: string): Promise<void> {
+    await apiFetch(`/api/wiki/shelves/${id}`, { method: 'DELETE' });
+  },
+
+  async listWikiPages(filters?: {
+    shelfId?: string;
+    section?: string;
+    pageType?: WikiPageType;
+    source?: WikiSource;
+    verificationStatus?: WikiVerificationStatus;
+    method?: WikiHttpMethod;
+    tag?: string;
+    q?: string;
+  }): Promise<WikiPageSummary[]> {
+    const params = new URLSearchParams();
+    if (filters?.shelfId) params.set('shelfId', filters.shelfId);
+    if (filters?.section) params.set('section', filters.section);
+    if (filters?.pageType) params.set('pageType', filters.pageType);
+    if (filters?.source) params.set('source', filters.source);
+    if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.method) params.set('method', filters.method);
+    if (filters?.tag) params.set('tag', filters.tag);
+    if (filters?.q) params.set('q', filters.q);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await apiFetch<{ items: WikiPageSummary[] }>(`/api/wiki/pages${qs}`);
+    return res.items;
+  },
+
+  async getWikiPage(id: string): Promise<WikiPage> {
+    const res = await apiFetch<{ item: WikiPage }>(`/api/wiki/pages/${id}`);
+    return res.item;
+  },
+
+  async createWikiPage(input: {
+    shelfId: string;
+    title: string;
+    section?: string;
+    pageType?: WikiPageType;
+    source?: WikiSource;
+    httpMethod?: WikiHttpMethod | null;
+    path?: string;
+    queryParams?: WikiQueryParamSpec[];
+    requiredHeaders?: WikiHeaderSpec[];
+    requestSampleJson?: string;
+    responseSampleJson?: string;
+    tags?: string[];
+    content?: string;
+  }): Promise<{ item: WikiPage; redactedHeaders: string[] }> {
+    return apiFetch('/api/wiki/pages', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async updateWikiPage(
+    id: string,
+    input: {
+      shelfId?: string;
+      title?: string;
+      section?: string;
+      pageType?: WikiPageType;
+      source?: WikiSource;
+      httpMethod?: WikiHttpMethod | null;
+      path?: string;
+      queryParams?: WikiQueryParamSpec[];
+      requiredHeaders?: WikiHeaderSpec[];
+      requestSampleJson?: string;
+      responseSampleJson?: string;
+      tags?: string[];
+      content?: string;
+      changeSummary?: string;
+    }
+  ): Promise<{ item: WikiPage; redactedHeaders: string[] }> {
+    return apiFetch(`/api/wiki/pages/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async verifyWikiPage(id: string): Promise<WikiPage> {
+    const res = await apiFetch<{ item: WikiPage }>(`/api/wiki/pages/${id}/verify`, {
+      method: 'POST',
+    });
+    return res.item;
+  },
+
+  async deleteWikiPage(id: string): Promise<void> {
+    await apiFetch(`/api/wiki/pages/${id}`, { method: 'DELETE' });
+  },
+
+  async listWikiPageRevisions(id: string): Promise<WikiPageRevision[]> {
+    const res = await apiFetch<{ items: WikiPageRevision[] }>(`/api/wiki/pages/${id}/revisions`);
+    return res.items;
+  },
+
+  async revertWikiPageRevision(pageId: string, revisionId: string): Promise<WikiPage> {
+    const res = await apiFetch<{ item: WikiPage }>(
+      `/api/wiki/pages/${pageId}/revert/${revisionId}`,
+      { method: 'POST' }
+    );
+    return res.item;
+  },
+
+  async parseDevToolsSnippet(snippet: string): Promise<ParsedDevToolsSnippet> {
+    const res = await apiFetch<{ parsed: ParsedDevToolsSnippet }>('/api/wiki/parse-snippet', {
+      method: 'POST',
+      body: JSON.stringify({ snippet }),
+    });
+    return res.parsed;
+  },
+
+  async exportWikiBundle(shelfId?: string): Promise<WikiExportBundle> {
+    const qs = shelfId ? `?shelfId=${encodeURIComponent(shelfId)}` : '';
+    return apiFetch(`/api/wiki/export${qs}`);
+  },
+
+  async importWikiBundle(
+    bundle: WikiExportBundle,
+    overwriteExistingPages = false
+  ): Promise<{
+    createdShelves: number;
+    mergedShelves: number;
+    createdPages: number;
+    updatedPages: number;
+    skippedPages: number;
+  }> {
+    return apiFetch('/api/wiki/import', {
+      method: 'POST',
+      body: JSON.stringify({ bundle, overwriteExistingPages }),
+    });
+  },
+
+  async getWikiMdSyncSettings(): Promise<{
+    enabled: boolean;
+    dirPath: string;
+    resolvedDir: string;
+    exists: boolean;
+    fileCount: number;
+    lastSyncedAt: string | null;
+  }> {
+    const res = await apiFetch<{
+      settings: {
+        enabled: boolean;
+        dirPath: string;
+        resolvedDir: string;
+        exists: boolean;
+        fileCount: number;
+        lastSyncedAt: string | null;
+      };
+    }>('/api/wiki/md-sync/settings');
+    return res.settings;
+  },
+
+  async updateWikiMdSyncSettings(patch: {
+    enabled?: boolean;
+    dirPath?: string;
+  }): Promise<{
+    enabled: boolean;
+    dirPath: string;
+    resolvedDir: string;
+    exists: boolean;
+    fileCount: number;
+    lastSyncedAt: string | null;
+  }> {
+    const res = await apiFetch<{
+      settings: {
+        enabled: boolean;
+        dirPath: string;
+        resolvedDir: string;
+        exists: boolean;
+        fileCount: number;
+        lastSyncedAt: string | null;
+      };
+    }>('/api/wiki/md-sync/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    return res.settings;
+  },
+
+  async pushWikiToMarkdown(): Promise<{
+    resolvedDir: string;
+    writtenCount: number;
+    removedCount: number;
+    settings: {
+      enabled: boolean;
+      dirPath: string;
+      resolvedDir: string;
+      exists: boolean;
+      fileCount: number;
+      lastSyncedAt: string | null;
+    };
+  }> {
+    return apiFetch('/api/wiki/md-sync/push', { method: 'POST' });
+  },
+
+  async pullWikiFromMarkdown(): Promise<{
+    createdShelves: number;
+    updatedShelves: number;
+    createdPages: number;
+    updatedPages: number;
+    unchangedPages: number;
+    errors: string[];
+    settings: {
+      enabled: boolean;
+      dirPath: string;
+      resolvedDir: string;
+      exists: boolean;
+      fileCount: number;
+      lastSyncedAt: string | null;
+    };
+  }> {
+    return apiFetch('/api/wiki/md-sync/pull', { method: 'POST' });
+  },
+
+  getWikiMarkdownZipUrl(shelfId?: string): string {
+    return shelfId
+      ? `/api/wiki/export-md?shelfId=${encodeURIComponent(shelfId)}`
+      : '/api/wiki/export-md';
+  },
+
+  // Workflow Node Comments
+  async listWorkflowComments(
+    workflowId: string,
+    nodeId?: string
+  ): Promise<{
+    items: WorkflowNodeComment[];
+    summaryByNode: Record<string, NodeCommentSummary>;
+  }> {
+    const qs = nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : '';
+    return apiFetch(`/api/workflows/${workflowId}/comments${qs}`);
+  },
+
+  async createWorkflowNodeComment(
+    workflowId: string,
+    input: { nodeId: string; body: string; pinned?: boolean }
+  ): Promise<WorkflowNodeComment> {
+    const res = await apiFetch<{ item: WorkflowNodeComment }>(
+      `/api/workflows/${workflowId}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    );
+    return res.item;
+  },
+
+  async updateWorkflowNodeComment(
+    workflowId: string,
+    commentId: string,
+    input: { body?: string; pinned?: boolean; resolved?: boolean }
+  ): Promise<WorkflowNodeComment> {
+    const res = await apiFetch<{ item: WorkflowNodeComment }>(
+      `/api/workflows/${workflowId}/comments/${commentId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      }
+    );
+    return res.item;
+  },
+
+  async deleteWorkflowNodeComment(workflowId: string, commentId: string): Promise<void> {
+    await apiFetch(`/api/workflows/${workflowId}/comments/${commentId}`, {
+      method: 'DELETE',
+    });
   },
 };

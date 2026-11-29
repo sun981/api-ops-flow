@@ -90,3 +90,13 @@ updated: 2026-11-28
   1. เพิ่มตาราง `projects` + `workflows.project_id` (nullable, `ON DELETE SET NULL`) โดยคง Connections, Custom Components และ Mapping Presets เป็น Global Shared และลบ Project จะย้าย workflows กลับเป็น `Unassigned` อย่างปลอดภัยเสมอ
   2. ขยาย `field_mapper` เดิมด้วย optional `inputPorts`, `primaryPortId`, `primaryKeyColumn`, `failOnOrphanChildRows`, `arrayMappings` (และ `itemType`/`itemFields` บน `TargetField`) + shared `applyMultiTableFieldMappings()` ที่ pre-group แต่ละตารางลูกด้วย text key (`normalizeJoinKey` รักษาเลขศูนย์นำหน้า `00127`) ก่อนประกอบ payload เพื่อป้องกัน Cartesian product, รองรับ child reuse + row filter, `[]`/`omit`, และ strict runtime error เมื่อคีย์หลักว่างหรือซ้ำ
 - **Consequences:** Workflow เดิมทำงานเหมือนเดิม 100%, ต่อหลาย CSV เข้า `field_mapper` ผ่านขาพอร์ตที่มีชื่อหรือขา `+ CSV` ได้ทันที, Preview ฝั่ง Frontend กับ Runtime ฝั่ง Backend ใช้ shared engine เดียวกันตรง 100%, และพร้อมต่อ `sql_query` เข้าหลัง/หน้าได้ในเฟส 2.
+
+---
+
+## ADR-010: API Wiki Bookshelf Governance & Hybrid Node Note vs Comment Table Separation
+- **Status:** Accepted (2026-11-29)
+- **Context:** ทีมงานต้องทำงานกับ Undocumented/Shadow API ที่แงะจาก Browser DevTools Network Tab (เช่น Kissflow internal endpoints) และต้องการให้ AI Agent อ่าน-เขียนเอกสาร API และอ่าน-คอมเมนต์บนแต่ละโหนดได้โดยไม่ทำลาย PROD security guardrails หรือทำให้ Workflow ที่ `approved` / `isLocked` หลุดสถานะ
+- **Decision:**
+  1. **API Wiki (`wiki_shelves`, `wiki_pages`, `wiki_page_revisions`):** แยกเอกสารตาม Bookshelf (ผูก `connectionId` ได้), รองรับ Hybrid `guide` + `endpoint` spec + DevTools `Copy as cURL/fetch` parser พร้อม auto-mask secrets (`curlParser.ts`), ให้ Agent สร้าง/อัปเดตได้ทันทีผ่าน MCP (ห้ามลบผ่าน MCP) โดยติดป้าย `ai_draft` / `updated_by_ai` และเก็บ revision snapshot อัตโนมัติก่อนทับทุกครั้งเพื่อให้คนกด Verify หรือ Revert ได้
+  2. **Hybrid Node Documentation (`node.data.note` vs `workflow_node_comments`):** เก็บ `note` + `showNoteOnCanvas` ไว้ใน `WorkflowNode.data` (`graphJson`) เพื่อให้ติดไปกับ Version Diff/Copy/Paste และอ่านพร้อมกราฟ ส่วน Comment Thread แยกเก็บในตาราง `workflow_node_comments` เพื่อให้คน (`operator`/`builder`/`admin`) และ AI Agent (`add_node_comment`) คอมเมนต์บน Workflow ที่ Lock หรือ PROD Approved แล้วได้โดยไม่แก้ `graphJson` และไม่ invalidate `reviewStatus` (และแนบกลับเข้าไปใน MCP `get_workflow` และ `.workflow.json` Export/Import อัตโนมัติ)
+- **Consequences:** Agent ค้นสเปก API ลับได้แม่นยำขึ้นแบบประหยัด token (Progressive Disclosure), เอกสารไม่รั่วไหล secret, และทีม/AI คุยกันบนโหนด PROD ได้อย่างปลอดภัยโดยไม่ทำลายสถานะการอนุมัติ.

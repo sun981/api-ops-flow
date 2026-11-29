@@ -59,8 +59,25 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET / PUT` | `/api/workflows/:id/automation` | ตั้งค่า Cron Schedule, Incoming Webhook Trigger และ Notification Webhook |
 | `POST` | `/api/workflows/:id/automation/rotate-webhook-token` | หมุนสร้าง `whk_...` Webhook token ใหม่ (เข้ารหัส AES-256-GCM) |
 | `POST` | `/api/hooks/:workflowId` | Public Incoming Webhook Trigger (ตรวจ `X-Webhook-Token` / `Bearer` / `?token=`, ผสาน JSON body เข้า `manual_form`) |
-| `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, `projectName`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
-| `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, กำหนด `projectId` ปลายทาง, นำเข้า Custom Nodes และ auto-remap Connections ตาม ID/ชื่อ |
+| `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, `projectName`, `nodeComments`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
+| `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, กำหนด `projectId` ปลายทาง, นำเข้า Custom Nodes, `nodeComments` และ auto-remap Connections ตาม ID/ชื่อ |
+| `GET / POST` | `/api/workflows/:id/comments` | อ่านรายการคอมเมนต์ของทุกโหนด (หรือ `?nodeId=`) พร้อม `summaryByNode` / โพสต์คอมเมนต์ใหม่ (ใช้งานได้แม้ Flow ถูกล็อก, อนุญาต `operator` ด้วย) |
+| `PATCH / DELETE` | `/api/workflows/:id/comments/:commentId` | แก้ข้อความ / ปักหมุด (`pinned`) / ปิดหรือเปิดใหม่ (`resolved`) / ลบคอมเมนต์ |
+
+### API Wiki (Knowledge Bookshelf)
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET / POST` | `/api/wiki/shelves` | แสดงรายการชั้นหนังสือพร้อม `pageCount`, `unverifiedCount`, `connectionName` / สร้างชั้นหนังสือใหม่ |
+| `GET / PUT / DELETE` | `/api/wiki/shelves/:id` | อ่าน / แก้ไข / ลบชั้นหนังสือ (cascade ลบหน้าข้างใน) |
+| `GET / POST` | `/api/wiki/pages` | ค้นหาหน้าเอกสาร (`?shelfId=&section=&pageType=&source=&verificationStatus=&method=&tag=&q=`) / สร้างหน้า Guide หรือ Endpoint (auto-mask secret headers) |
+| `GET / PUT / DELETE` | `/api/wiki/pages/:id` | อ่านรายละเอียดเต็มพร้อม `usages` (Workflow ที่ผูกใช้งาน) / แก้ไข (auto-snapshot revision เดิม) / ลบหน้า |
+| `POST` | `/api/wiki/pages/:id/verify` | กดรับรองหน้า `ai_draft` / `updated_by_ai` ให้เป็น `verified` พร้อมบันทึก `lastVerifiedAt` |
+| `GET / POST` | `/api/wiki/pages/:id/revisions` · `.../revert/:revisionId` | ดูประวัติ revision ทั้งหมด / ย้อนคืนหน้า Wiki กลับไปยัง revision ที่เลือก |
+| `POST` | `/api/wiki/parse-snippet` | Parse `Copy as cURL` (bash/cmd) หรือ `Copy as fetch` จาก Chrome DevTools พร้อม auto-mask secrets และตัด browser noise headers |
+| `GET / POST` | `/api/wiki/export` · `/api/wiki/import` | ส่งออก/นำเข้า `.wiki.json` (`schemaVersion: "1.0"`, secret-safe, รองรับ `?shelfId=`) |
+| `GET / PUT` | `/api/wiki/md-sync/settings` | ดู/ตั้งค่า Auto-Mirror โฟลเดอร์ Markdown (ค่าเริ่มต้น `<repo>/wiki-kb/`, ป้องกัน system/bare-root paths) |
+| `POST` | `/api/wiki/md-sync/push` · `/api/wiki/md-sync/pull` | สั่ง Mirror DB → `.md` ทันที / Pull การแก้ไขและไฟล์ `.md` ใหม่จากดิสก์กลับเข้า SQLite (พร้อม auto-mask secrets และเก็บ revision) |
+| `GET` | `/api/wiki/export-md` | ดาวน์โหลดไฟล์ `.md` ทั้งหมด (หรือ `?shelfId=`) เป็นไฟล์ `.zip` (PKZIP) |
 
 ### Multi-User Auth & RBAC (Opt-In)
 | Method | Path | Purpose |
@@ -105,7 +122,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (20 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (27 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -121,7 +138,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `list_projects` | ดูรายการ Workflow Projects พร้อม `color` และ `workflowCount` | Read-only |
 | `create_project` | สร้าง Workflow Project ใหม่ (`name`, `description`, `color`) | ตรวจชื่อซ้ำ (409 error) |
 | `list_workflows` | ดูรายการ Workflow (กรองตาม `projectId` ได้) | Read-only |
-| `get_workflow` | อ่าน Workflow Graph JSON เต็ม (พร้อม `projectId`) | Read-only |
+| `get_workflow` | อ่าน Workflow Graph JSON เต็ม (พร้อม `projectId`, `node.data.note` และ `nodeComments` จัดกลุ่มตาม `nodeId`) | Read-only |
 | `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph (กำหนด `projectId` และ Multi-CSV `field_mapper` ได้) | บังคับ `reviewStatus = 'pending_review'` |
 | `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`) พร้อม `diagnostics` (คีย์ว่าง/ซ้ำ, orphan) | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
@@ -131,3 +148,10 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
 | `list_active_executions` | ดูรายการงานที่กำลังรันและเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
 | `patch_execution_item` | แก้ payload แถวที่ failed ก่อน `retry_failed` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `list_wiki_shelves` | ดูรายชื่อชั้นหนังสือ API Wiki ทั้งหมดพร้อม `pageCount`, `unverifiedCount`, `connectionId` และ `overviewNotes` | Read-only (Progressive Disclosure) |
+| `create_wiki_shelf` | สร้างชั้นหนังสือใหม่ (เช่น `Kissflow API`) และผูก `connectionId` ได้ | ห้ามลบชั้นหนังสือผ่าน MCP |
+| `search_wiki_pages` | ค้นหาหน้า Wiki (กรองตาม `shelfId`, `query`, `section`, `pageType`, `source`, `method`, `tag`, `verificationStatus`) คืน index แบบประหยัด token | Read-only |
+| `get_wiki_page` | อ่านรายละเอียดเต็มของหน้า Wiki (Markdown, Sample Request/Response JSON, headers/params, `usages`) | Read-only |
+| `create_or_update_wiki_page` | สร้างหรืออัปเดตหน้า Guide/Endpoint (รองรับ `rawDevToolsSnippet` cURL/fetch ด้วย) | **ห้ามลบผ่าน MCP**, auto-mask secrets, บังคับ `ai_draft` / `updated_by_ai` + เก็บ revision เดิมอัตโนมัติ |
+| `list_node_comments` | อ่าน Comment Thread ของโหนดใน Workflow | Read-only |
+| `add_node_comment` | โพสต์คอมเมนต์ของ AI Agent (`authorType: 'agent'`) ลงบนโหนดใน Workflow | เขียนเฉพาะ `workflow_node_comments` (**ไม่แก้ `graphJson` และไม่ทำให้สถานะ `approved` ของ PROD หลุด**) |

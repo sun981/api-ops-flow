@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Blocks,
+  BookOpen,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -37,6 +38,7 @@ import {
   Lock,
   LogOut,
   Maximize2,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -77,15 +79,21 @@ import {
   type FieldMapperConfig,
   type FieldMapperInputPort,
   type GraphValidationIssue,
+  type HttpRequestConfig,
   type MapperTableInput,
   type MappingPreset,
+  type NodeCommentSummary,
   type NodeType,
   type Project,
   type StickyNoteConfig,
   type TriggerType,
   type UserAccount,
+  type WikiHttpMethod,
+  type WikiPage as WikiPageModel,
+  type WikiShelf,
   type Workflow,
   type WorkflowGraph,
+  type WorkflowNodeComment,
 } from '@api-ops/shared';
 import { api } from './api/client';
 import {
@@ -120,6 +128,12 @@ import {
   type GroupComponentResult,
 } from './components/GroupToComponentModal';
 import { LoginScreen } from './components/LoginScreen';
+import {
+  SaveToWikiModal,
+  WikiEndpointPickerModal,
+  WikiPeekModal,
+  type SaveToWikiPrefill,
+} from './components/WikiQuickModal';
 
 const FieldMapperModal = lazy(() =>
   import('./components/FieldMapperModal').then((m) => ({ default: m.FieldMapperModal }))
@@ -149,6 +163,9 @@ const CustomNodesAndMcpPage = lazy(() =>
 );
 const UsersAndRbacPage = lazy(() =>
   import('./pages/UsersAndRbacPage').then((m) => ({ default: m.UsersAndRbacPage }))
+);
+const WikiPage = lazy(() =>
+  import('./pages/WikiPage').then((m) => ({ default: m.WikiPage }))
 );
 
 const PALETTE_GROUPS: Array<{ id: string; label: string; types: NodeType[] }> = [
@@ -470,7 +487,7 @@ const nodeTypes = {
   stickyNote: StickyNoteNode,
 };
 
-type PageTab = 'canvas' | 'connections' | 'custom_mcp' | 'audit' | 'users';
+type PageTab = 'canvas' | 'wiki' | 'connections' | 'custom_mcp' | 'audit' | 'users';
 
 interface PendingProdRun {
   mode: ExecutionMode;
@@ -512,6 +529,8 @@ function graphToReactFlow(
       nodeType: n.type,
       disabled: n.data.disabled,
       pinnedOutput: n.data.pinnedOutput,
+      note: n.data.note,
+      showNoteOnCanvas: n.data.showNoteOnCanvas,
       config: n.data.config,
       runtime: runtimeByNode[n.id],
       isLocked,
@@ -572,6 +591,8 @@ function reactFlowToGraph(nodes: Node<CanvasNodeData>[], edges: Edge[]): Workflo
         nodeNumber: numMap[n.id],
         ...(n.data.disabled ? { disabled: true } : {}),
         ...(n.data.pinnedOutput !== undefined ? { pinnedOutput: n.data.pinnedOutput } : {}),
+        ...(n.data.note !== undefined && n.data.note.trim().length > 0 ? { note: n.data.note } : {}),
+        ...(n.data.showNoteOnCanvas ? { showNoteOnCanvas: true } : {}),
         config: n.data.config,
       },
     })),
@@ -635,6 +656,27 @@ export default function App() {
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [inspectCustomNodeId, setInspectCustomNodeId] = useState<string | null>(null);
   const [showGroupModal, setShowGroupModal] = useState(false);
+
+  // API Wiki & Node Comments state
+  const [workflowComments, setWorkflowComments] = useState<WorkflowNodeComment[]>([]);
+  const [commentSummaryByNode, setCommentSummaryByNode] = useState<
+    Record<string, NodeCommentSummary>
+  >({});
+  const [showAllNotesOnCanvas, setShowAllNotesOnCanvas] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('api_ops_show_all_notes') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [openNotesToken, setOpenNotesToken] = useState(0);
+  const [wikiPeekPageId, setWikiPeekPageId] = useState<string | null>(null);
+  const [wikiPickerNodeId, setWikiPickerNodeId] = useState<string | null>(null);
+  const [saveToWikiPrefill, setSaveToWikiPrefill] = useState<SaveToWikiPrefill | null>(null);
+  const [wikiInitialTarget, setWikiInitialTarget] = useState<{
+    shelfId?: string;
+    pageId?: string;
+  } | null>(null);
 
   // ComfyUI-style Component Subgraph Drill-Down Stack (supports nested Components!)
   const [componentStack, setComponentStack] = useState<
@@ -915,6 +957,25 @@ export default function App() {
     setCustomNodes(cns);
     setProjects(projRes.items);
   }, []);
+
+  const refreshWorkflowComments = useCallback(async (workflowId: string | null) => {
+    if (!workflowId) {
+      setWorkflowComments([]);
+      setCommentSummaryByNode({});
+      return;
+    }
+    try {
+      const res = await api.listWorkflowComments(workflowId);
+      setWorkflowComments(res.items);
+      setCommentSummaryByNode(res.summaryByNode);
+    } catch {
+      // ignore cleanly
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWorkflowComments(activeWorkflowId);
+  }, [activeWorkflowId, refreshWorkflowComments]);
 
   const loadWorkflowIntoCanvas = useCallback(
     (wf: Workflow, opts?: { skipHydration?: boolean }) => {
@@ -1388,10 +1449,18 @@ export default function App() {
           loopColorIndex: info?.colorIndex,
           isHighlighted,
           validationIssues: nodeIssues,
+          showAllNotesOnCanvas,
+          commentSummary: commentSummaryByNode[n.id],
+          onOpenNodeComments: (nid: string) => {
+            setSelectedNodeId(nid);
+            setOpenNotesToken((t) => t + 1);
+          },
+          onOpenWikiPeek: (pageId: string) => setWikiPeekPageId(pageId),
         },
       };
     });
   }, [
+    commentSummaryByNode,
     customNodeById,
     effectiveLocked,
     getNodeBoxForSection,
@@ -1403,6 +1472,7 @@ export default function App() {
     loopScopes,
     nodeNumberById,
     nodes,
+    showAllNotesOnCanvas,
     showLoopBoundaries,
     showToast,
   ]);
@@ -2638,6 +2708,119 @@ export default function App() {
     [effectiveLocked, pushUndoSnapshot, setNodes]
   );
 
+  const buildHttpConfigFromWikiPage = useCallback(
+    (page: WikiPageModel, shelf?: WikiShelf, existing?: Partial<HttpRequestConfig>) => {
+      const allowedMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+      const method = (
+        page.httpMethod && allowedMethods.includes(page.httpMethod) ? page.httpMethod : 'POST'
+      ) as HttpRequestConfig['method'];
+      const hasBody = method !== 'GET' && Boolean(page.requestSampleJson?.trim());
+      const nonSecretHeaders = page.requiredHeaders
+        .filter((h) => h.key && !h.sampleValue.includes('REDACTED'))
+        .map((h) => ({ key: h.key, value: h.sampleValue, enabled: true }));
+      const queryParams = page.queryParams
+        .filter((q) => q.key)
+        .map((q) => ({ key: q.key, value: q.sampleValue, enabled: true }));
+
+      return {
+        ...createDefaultNodeConfig('http_request'),
+        ...(existing ?? {}),
+        connectionId: shelf?.connectionId ?? existing?.connectionId ?? undefined,
+        wikiPageId: page.id,
+        method,
+        path: page.path || existing?.path || '/',
+        queryParams: queryParams.length > 0 ? queryParams : (existing?.queryParams ?? []),
+        headers: nonSecretHeaders.length > 0 ? nonSecretHeaders : (existing?.headers ?? []),
+        bodyMode: hasBody ? 'json' : method === 'GET' ? 'none' : (existing?.bodyMode ?? 'mapped'),
+        rawBody: hasBody ? page.requestSampleJson : (existing?.rawBody ?? '{}'),
+      };
+    },
+    []
+  );
+
+  const handleApplyWikiEndpointToNode = useCallback(
+    (nodeId: string, page: WikiPageModel, shelf?: WikiShelf) => {
+      if (effectiveLocked) return;
+      pushUndoSnapshot();
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          const nextCfg = buildHttpConfigFromWikiPage(
+            page,
+            shelf,
+            n.data.config as Partial<HttpRequestConfig>
+          );
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              label: page.title.slice(0, 60) || n.data.label,
+              config: nextCfg,
+            },
+          };
+        })
+      );
+      setDirty(true);
+      showToast(`Applied Wiki spec "${page.title}" to HTTP node`);
+    },
+    [buildHttpConfigFromWikiPage, effectiveLocked, pushUndoSnapshot, setNodes, showToast]
+  );
+
+  const handleUseWikiEndpointInWorkflow = useCallback(
+    (page: WikiPageModel, shelf?: WikiShelf) => {
+      setPageTab('canvas');
+      if (effectiveLocked) {
+        showToast('Canvas is locked — unlock workflow to insert node from Wiki', 'warning');
+        return;
+      }
+      if (!activeWorkflowId && !editingComponent) {
+        showToast('Please select or create a workflow first', 'warning');
+        return;
+      }
+      const cfg = buildHttpConfigFromWikiPage(page, shelf);
+      handleAddNode('http_request', undefined, {
+        labelOverride: page.title.slice(0, 60),
+        configOverride: cfg,
+      });
+      showToast(`Created HTTP node from Wiki: "${page.title}"`);
+    },
+    [
+      activeWorkflowId,
+      buildHttpConfigFromWikiPage,
+      editingComponent,
+      effectiveLocked,
+      handleAddNode,
+      showToast,
+    ]
+  );
+
+  const handleJumpToWorkflowNode = useCallback(
+    (workflowId: string, nodeId: string) => {
+      const targetWf = workflows.find((w) => w.id === workflowId);
+      if (!targetWf) {
+        showToast('Workflow not found', 'error');
+        return;
+      }
+      setPageTab('canvas');
+      if (activeWorkflowId !== targetWf.id) {
+        loadWorkflowIntoCanvas(targetWf);
+      }
+      setTimeout(() => {
+        setSelectedNodeId(nodeId);
+        setHighlightedNodeId(nodeId);
+        const targetNode = nodesRef.current.find((n) => n.id === nodeId);
+        if (targetNode && rfInstanceRef.current) {
+          void rfInstanceRef.current.setCenter(
+            targetNode.position.x + 130,
+            targetNode.position.y + 60,
+            { zoom: 1.05, duration: 320 }
+          );
+        }
+      }, 120);
+    },
+    [activeWorkflowId, loadWorkflowIntoCanvas, showToast, workflows]
+  );
+
   const handleAddCustomNode = useCallback(
     (
       def: CustomNodeDefinition,
@@ -3374,6 +3557,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setPageTab('wiki')}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition ${
+                pageTab === 'wiki'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" /> API Wiki
+            </button>
+            <button
+              type="button"
               onClick={() => setPageTab('connections')}
               className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition ${
                 pageTab === 'connections'
@@ -3683,7 +3877,19 @@ export default function App() {
       )}
 
       {/* Page Body */}
-      {pageTab === 'connections' ? (
+      {pageTab === 'wiki' ? (
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-slate-500">Loading API Wiki...</div>}>
+          <WikiPage
+            connections={connections}
+            canEdit={!authEnabled || currentUser?.role !== 'operator'}
+            initialTarget={wikiInitialTarget}
+            onConsumeInitialTarget={() => setWikiInitialTarget(null)}
+            onUseEndpointInWorkflow={handleUseWikiEndpointInWorkflow}
+            onJumpToWorkflowNode={handleJumpToWorkflowNode}
+            onNotify={(msg) => showToast(msg)}
+          />
+        </Suspense>
+      ) : pageTab === 'connections' ? (
         <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-slate-500">Loading Connections...</div>}>
           <ConnectionsPage connections={connections} onRefresh={refreshConnections} />
         </Suspense>
@@ -3710,6 +3916,7 @@ export default function App() {
             initialProjectFilter={selectedProjectFilter}
             onRetryFailedFromAudit={(ex) => void handleRetryFromAudit(ex)}
             onResumeIncompleteFromAudit={(ex) => void handleResumeFromAudit(ex)}
+            onSaveItemToWiki={(prefill) => setSaveToWikiPrefill(prefill)}
           />
         </Suspense>
       ) : pageTab === 'users' ? (
@@ -4528,6 +4735,29 @@ export default function App() {
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => {
+                        setShowAllNotesOnCanvas((prev) => {
+                          const next = !prev;
+                          try {
+                            localStorage.setItem('api_ops_show_all_notes', String(next));
+                          } catch {
+                            // ignore
+                          }
+                          return next;
+                        });
+                      }}
+                      title="Toggle Node Notes visibility across the entire canvas"
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                        showAllNotesOnCanvas
+                          ? 'border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                      }`}
+                    >
+                      <MessageSquare className="h-3 w-3 text-sky-400" />
+                      Notes
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setShowHistoryModal(true)}
                       title="Version History, Diff & Rollback"
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white"
@@ -5088,12 +5318,14 @@ export default function App() {
                 );
                 showToast('Row payload updated — click Retry Failed to re-run');
               }}
+              onSaveItemToWiki={(prefill) => setSaveToWikiPrefill(prefill)}
             />
           </main>
 
           {/* Right Node Inspector */}
           {selectedNode && (
             <NodeInspector
+              workflowId={editingComponent ? null : activeWorkflowId}
               nodeId={selectedNode.id}
               nodeNumber={nodeNumberById[selectedNode.id]}
               nodeType={selectedNode.data.nodeType}
@@ -5101,6 +5333,13 @@ export default function App() {
               activeEnv={activeEnv}
               disabled={selectedNode.data.disabled}
               pinnedOutput={selectedNode.data.pinnedOutput}
+              note={selectedNode.data.note ?? ''}
+              showNoteOnCanvas={Boolean(selectedNode.data.showNoteOnCanvas)}
+              nodeComments={workflowComments.filter((c) => c.nodeId === selectedNode.id)}
+              openNotesToken={openNotesToken}
+              canEditNote={!effectiveLocked}
+              canComment={true}
+              canDeleteComment={!authEnabled || currentUser?.role !== 'operator'}
               validationIssues={issuesByNodeId[selectedNode.id] ?? []}
               config={selectedNode.data.config}
               lastOutput={nodeOutputs[selectedNode.id]}
@@ -5133,6 +5372,61 @@ export default function App() {
                   )
                 );
                 setDirty(true);
+              }}
+              onChangeNote={(nextNote, nextShow) => {
+                setNodes((prev) =>
+                  prev.map((n) =>
+                    n.id === selectedNode.id
+                      ? { ...n, data: { ...n.data, note: nextNote, showNoteOnCanvas: nextShow } }
+                      : n
+                  )
+                );
+                setDirty(true);
+              }}
+              onCommentsChanged={() => void refreshWorkflowComments(activeWorkflowId)}
+              onOpenWikiPeek={(pageId) => setWikiPeekPageId(pageId)}
+              onOpenWikiPicker={() => setWikiPickerNodeId(selectedNode.id)}
+              onSaveHttpNodeToWiki={() => {
+                const cfg = selectedNode.data.config as Partial<HttpRequestConfig>;
+                const method = (cfg.method ?? 'POST') as WikiHttpMethod;
+                const reqSample =
+                  cfg.bodyMode === 'json' && cfg.rawBody
+                    ? cfg.rawBody
+                    : '';
+                const lastOut = nodeOutputs[selectedNode.id] as
+                  | { body?: unknown }
+                  | undefined;
+                const resSample =
+                  lastOut && lastOut.body !== undefined
+                    ? JSON.stringify(lastOut.body, null, 2)
+                    : '';
+                setSaveToWikiPrefill({
+                  title: selectedNode.data.label || `${method} ${cfg.path ?? '/'}`,
+                  method,
+                  path: cfg.path ?? '/',
+                  connectionId: cfg.connectionId,
+                  queryParams: (cfg.queryParams ?? [])
+                    .filter((q) => q.enabled && q.key)
+                    .map((q) => ({
+                      key: q.key,
+                      required: false,
+                      type: 'string',
+                      description: '',
+                      sampleValue: q.value,
+                    })),
+                  requiredHeaders: (cfg.headers ?? [])
+                    .filter((h) => h.enabled && h.key)
+                    .map((h) => ({
+                      key: h.key,
+                      required: true,
+                      description: '',
+                      sampleValue: h.value,
+                    })),
+                  requestSampleJson: reqSample,
+                  responseSampleJson: resSample,
+                  source: 'network_capture',
+                  content: selectedNode.data.note ?? '',
+                });
               }}
               onToggleDisabled={() => {
                 if (effectiveLocked) return;
@@ -5447,6 +5741,54 @@ export default function App() {
           />
         );
       })()}
+
+      {/* API Wiki Quick Modals (Peek / Pick / Save from Canvas & Audit Logs) */}
+      {wikiPeekPageId && (
+        <WikiPeekModal
+          pageId={wikiPeekPageId}
+          onClose={() => setWikiPeekPageId(null)}
+          onOpenInWiki={(shelfId, pageId) => {
+            setWikiInitialTarget({ shelfId, pageId });
+            setPageTab('wiki');
+          }}
+          onNotify={(msg) => showToast(msg)}
+        />
+      )}
+
+      {wikiPickerNodeId && (
+        <WikiEndpointPickerModal
+          onClose={() => setWikiPickerNodeId(null)}
+          onSelect={(page, shelf) => handleApplyWikiEndpointToNode(wikiPickerNodeId, page, shelf)}
+        />
+      )}
+
+      {saveToWikiPrefill && (
+        <SaveToWikiModal
+          prefill={saveToWikiPrefill}
+          connections={connections}
+          onClose={() => setSaveToWikiPrefill(null)}
+          onSaved={(savedPage) => {
+            // If saving from currently selected HTTP node, automatically link wikiPageId!
+            if (selectedNode && selectedNode.data.nodeType === 'http_request' && !effectiveLocked) {
+              setNodes((prev) =>
+                prev.map((n) =>
+                  n.id === selectedNode.id
+                    ? {
+                        ...n,
+                        data: {
+                          ...n.data,
+                          config: { ...n.data.config, wikiPageId: savedPage.id },
+                        },
+                      }
+                    : n
+                )
+              );
+              setDirty(true);
+            }
+            showToast(`Saved endpoint "${savedPage.title}" to API Wiki`);
+          }}
+        />
+      )}
 
       {/* PROD Confirmation Guard Modal */}
       <ProdConfirmModal

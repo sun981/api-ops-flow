@@ -12,3 +12,4 @@ coverage/
 !.env.example
 .DS_Store
 Thumbs.db
+.wiki-sync-manifest.json

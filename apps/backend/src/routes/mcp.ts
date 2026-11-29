@@ -14,7 +14,14 @@ import {
   FieldMapperConfigSchema,
   ManualFormConfigSchema,
   normalizeJoinKey,
+  parseDevToolsSnippet,
   ProjectColorSchema,
+  WikiHeaderSpecSchema,
+  WikiHttpMethodSchema,
+  WikiPageTypeSchema,
+  WikiQueryParamSpecSchema,
+  WikiSourceSchema,
+  WikiVerificationStatusSchema,
   WorkflowGraphSchema,
   type EnvType,
   type MapperTableInput,
@@ -53,6 +60,19 @@ import {
   testCompositeCustomNode,
 } from '../engine/executor.js';
 import { executionItemLogs } from '../db/schema.js';
+import {
+  createWikiPage,
+  createWikiShelf,
+  getWikiPageById,
+  listWikiShelves,
+  searchWikiPages,
+  updateWikiPage,
+} from '../services/wikiService.js';
+import { triggerAutoMirrorIfEnabled } from '../services/wikiMarkdownService.js';
+import {
+  createWorkflowNodeComment,
+  listWorkflowNodeComments,
+} from '../services/nodeCommentService.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -241,7 +261,8 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'get_workflow',
-    description: 'Get full Workflow Graph JSON (nodes & edges) for inspection or editing.',
+    description:
+      'Get full Workflow Graph JSON (nodes & edges, including per-node data.note) AND threaded nodeComments grouped by nodeId for full human/agent context.',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'string' } },
@@ -251,7 +272,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For pure mapping-to-file workflows (no API calls): wire field_mapper/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
+      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For pure mapping-to-file workflows (no API calls): wire field_mapper/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -412,6 +433,131 @@ export const MCP_TOOLS_CATALOG = [
       properties: {
         limit: { type: 'number', default: 50 },
       },
+    },
+  },
+  {
+    name: 'list_wiki_shelves',
+    description:
+      'List all API Wiki bookshelves (vendor/system categories such as "Kissflow API", "ERP Internal") with page counts, unverified counts, linked connectionId, and global overviewNotes. Call this FIRST to scope API documentation lookups without burning context tokens.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'create_wiki_shelf',
+    description:
+      'Create a new API Wiki bookshelf (vendor/system category) to isolate endpoints and guides for a specific API provider. Optionally link to an existing Connection ID. Deleting shelves via MCP is blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Unique shelf name, e.g. "Kissflow API"' },
+        description: { type: 'string' },
+        color: {
+          type: 'string',
+          enum: ['indigo', 'emerald', 'sky', 'amber', 'rose', 'violet', 'cyan', 'slate'],
+          default: 'indigo',
+        },
+        connectionId: {
+          type: ['string', 'null'],
+          description: 'Optional Connection ID from list_connections to link Base URL & headers',
+        },
+        overviewNotes: {
+          type: 'string',
+          description: 'Short high-level notes for this API vendor (auth, rate limits, global gotchas)',
+        },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'search_wiki_pages',
+    description:
+      'Search API Wiki pages (both official docs and reverse-engineered Network Capture endpoints) and return lightweight summaries (id, shelfId, title, section, method, path, source, verificationStatus, tags). Follow up with get_wiki_page(id) for full payload samples & Markdown notes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        shelfId: { type: 'string', description: 'Filter by bookshelf ID from list_wiki_shelves' },
+        query: { type: 'string', description: 'Keyword search across title, path, tags, and notes' },
+        section: { type: 'string', description: 'Optional section/subgroup name, e.g. "Process", "Users"' },
+        pageType: { type: 'string', enum: ['guide', 'endpoint'] },
+        source: { type: 'string', enum: ['official_docs', 'network_capture', 'agent_discovered', 'other'] },
+        method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] },
+        tag: { type: 'string' },
+        verificationStatus: { type: 'string', enum: ['verified', 'ai_draft', 'updated_by_ai'] },
+        limit: { type: 'number', default: 50 },
+      },
+    },
+  },
+  {
+    name: 'get_wiki_page',
+    description:
+      'Read the full API Wiki page including Markdown notes/gotchas, HTTP method, path, queryParams, requiredHeaders (secret-masked), requestSampleJson, responseSampleJson, and workflows using this endpoint.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Wiki page ID from search_wiki_pages' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'create_or_update_wiki_page',
+    description:
+      'Create a new API Wiki page (Guide or Endpoint Spec) or update an existing page (provide id). Immediately searchable with verificationStatus="ai_draft" (new) or "updated_by_ai" (edit, previous snapshot auto-saved for human review/revert). Sensitive credential headers are auto-masked. Deleting pages via MCP is blocked. Optionally pass rawDevToolsSnippet (Copy as cURL or Copy as fetch) to auto-extract method/path/headers/body.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional existing Wiki page ID to update' },
+        shelfId: { type: 'string', description: 'Required when creating a new page' },
+        title: { type: 'string', description: 'Page title (required when creating unless rawDevToolsSnippet is given)' },
+        section: { type: 'string', description: 'Optional subgroup inside shelf, e.g. "Process", "Users"' },
+        pageType: { type: 'string', enum: ['guide', 'endpoint'], default: 'endpoint' },
+        source: {
+          type: 'string',
+          enum: ['official_docs', 'network_capture', 'agent_discovered', 'other'],
+          default: 'agent_discovered',
+        },
+        httpMethod: { type: ['string', 'null'], enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', null] },
+        path: { type: 'string', description: 'Endpoint path, e.g. /api/v1/users/{{input.id}}' },
+        queryParams: { type: 'array', items: { type: 'object' } },
+        requiredHeaders: { type: 'array', items: { type: 'object' } },
+        requestSampleJson: { type: 'string', description: 'Pretty JSON string of sample request body' },
+        responseSampleJson: { type: 'string', description: 'Pretty JSON string of sample response body' },
+        tags: { type: 'array', items: { type: 'string' } },
+        content: { type: 'string', description: 'Markdown guide, gotchas, prerequisites, and field notes' },
+        rawDevToolsSnippet: {
+          type: 'string',
+          description: 'Optional Chrome DevTools "Copy as cURL" or "Copy as fetch" snippet to auto-parse (secrets auto-redacted)',
+        },
+        changeSummary: { type: 'string', description: 'Short explanation of what changed (recorded in revision history)' },
+      },
+    },
+  },
+  {
+    name: 'list_node_comments',
+    description:
+      'List threaded Human and AI Agent comments attached to nodes in a workflow (optionally filtered to a single nodeId).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string' },
+        nodeId: { type: 'string', description: 'Optional specific node ID to filter comments' },
+      },
+      required: ['workflowId'],
+    },
+  },
+  {
+    name: 'add_node_comment',
+    description:
+      'Post an AI Agent comment on a specific workflow node (explaining behavior, quirks, or DEV debugging findings). Stored in workflow_node_comments — does NOT modify executable graphJson and does NOT invalidate PROD approval status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string' },
+        nodeId: { type: 'string', description: 'Node ID inside the workflow graph' },
+        body: { type: 'string', description: 'Clear, concise comment explaining what the node does or important warnings' },
+        pinned: { type: 'boolean', default: false },
+        author: { type: 'string', default: 'AI Agent' },
+      },
+      required: ['workflowId', 'nodeId', 'body'],
     },
   },
 ];
@@ -691,6 +837,12 @@ async function executeMcpTool(
       const id = String(args.id ?? '');
       const row = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
       if (!row) throw new Error(`Workflow "${id}" not found`);
+      const comments = await listWorkflowNodeComments(ctx, id);
+      const nodeComments: Record<string, typeof comments> = {};
+      for (const c of comments) {
+        if (!nodeComments[c.nodeId]) nodeComments[c.nodeId] = [];
+        nodeComments[c.nodeId].push(c);
+      }
       return {
         id: row.id,
         name: row.name,
@@ -701,6 +853,7 @@ async function executeMcpTool(
         reviewNote: row.reviewNote,
         createdBy: row.createdBy,
         graph: JSON.parse(row.graphJson),
+        nodeComments,
       };
     }
 
@@ -1182,6 +1335,223 @@ async function executeMcpTool(
       return { items };
     }
 
+    case 'list_wiki_shelves': {
+      const shelves = await listWikiShelves(ctx);
+      return { shelves };
+    }
+
+    case 'create_wiki_shelf': {
+      const parsed = z
+        .object({
+          name: z.string().trim().min(1).max(100),
+          description: z.string().max(500).optional().default(''),
+          color: ProjectColorSchema.optional().default('indigo'),
+          connectionId: z.string().nullable().optional().default(null),
+          overviewNotes: z.string().max(10000).optional().default(''),
+        })
+        .parse(args);
+
+      const shelf = await createWikiShelf(ctx, {
+        ...parsed,
+        createdBy: 'mcp-agent',
+      });
+      await triggerAutoMirrorIfEnabled(ctx);
+      return { shelf };
+    }
+
+    case 'search_wiki_pages': {
+      const pageType = args.pageType ? WikiPageTypeSchema.safeParse(args.pageType) : null;
+      const source = args.source ? WikiSourceSchema.safeParse(args.source) : null;
+      const method =
+        typeof args.method === 'string' && args.method.trim()
+          ? WikiHttpMethodSchema.safeParse(args.method.trim().toUpperCase())
+          : null;
+      const verificationStatus = args.verificationStatus
+        ? WikiVerificationStatusSchema.safeParse(args.verificationStatus)
+        : null;
+
+      const items = await searchWikiPages(ctx, {
+        shelfId: typeof args.shelfId === 'string' && args.shelfId.trim() ? args.shelfId.trim() : undefined,
+        query: typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined,
+        section: typeof args.section === 'string' && args.section.trim() ? args.section.trim() : undefined,
+        pageType: pageType?.success ? pageType.data : undefined,
+        source: source?.success ? source.data : undefined,
+        method: method?.success ? method.data : undefined,
+        tag: typeof args.tag === 'string' && args.tag.trim() ? args.tag.trim() : undefined,
+        verificationStatus: verificationStatus?.success ? verificationStatus.data : undefined,
+        limit:
+          typeof args.limit === 'number' && Number.isFinite(args.limit)
+            ? Math.min(200, Math.max(1, args.limit))
+            : 50,
+      });
+      return { items, count: items.length };
+    }
+
+    case 'get_wiki_page': {
+      const id = String(args.id ?? '').trim();
+      if (!id) throw new Error('id is required');
+      const page = await getWikiPageById(ctx, id, { includeUsages: true });
+      if (!page) throw new Error(`Wiki page "${id}" not found`);
+      return { page };
+    }
+
+    case 'create_or_update_wiki_page': {
+      const rawSnippet =
+        typeof args.rawDevToolsSnippet === 'string' && args.rawDevToolsSnippet.trim()
+          ? parseDevToolsSnippet(args.rawDevToolsSnippet)
+          : null;
+
+      const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '';
+      const parsedHeaders = Array.isArray(args.requiredHeaders)
+        ? z.array(WikiHeaderSpecSchema).parse(args.requiredHeaders)
+        : rawSnippet
+          ? rawSnippet.headers
+          : undefined;
+      const parsedQueryParams = Array.isArray(args.queryParams)
+        ? z.array(WikiQueryParamSpecSchema).parse(args.queryParams)
+        : rawSnippet
+          ? rawSnippet.queryParams
+          : undefined;
+      const parsedTags = Array.isArray(args.tags)
+        ? args.tags.map((t) => String(t))
+        : undefined;
+      const parsedPageType = args.pageType ? WikiPageTypeSchema.parse(args.pageType) : undefined;
+      const parsedSource = args.source
+        ? WikiSourceSchema.parse(args.source)
+        : rawSnippet
+          ? 'network_capture'
+          : undefined;
+      const parsedMethod =
+        args.httpMethod === null
+          ? null
+          : typeof args.httpMethod === 'string' && args.httpMethod.trim()
+            ? WikiHttpMethodSchema.parse(args.httpMethod.trim().toUpperCase())
+            : rawSnippet
+              ? rawSnippet.method
+              : undefined;
+
+      if (id) {
+        const res = await updateWikiPage(ctx, id, {
+          shelfId: typeof args.shelfId === 'string' && args.shelfId.trim() ? args.shelfId.trim() : undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          section: typeof args.section === 'string' ? args.section : undefined,
+          pageType: parsedPageType,
+          source: parsedSource,
+          httpMethod: parsedMethod,
+          path: typeof args.path === 'string' ? args.path : rawSnippet?.path,
+          queryParams: parsedQueryParams,
+          requiredHeaders: parsedHeaders,
+          requestSampleJson:
+            typeof args.requestSampleJson === 'string'
+              ? args.requestSampleJson
+              : rawSnippet?.requestSampleJson,
+          responseSampleJson:
+            typeof args.responseSampleJson === 'string' ? args.responseSampleJson : undefined,
+          tags: parsedTags,
+          content: typeof args.content === 'string' ? args.content : undefined,
+          changeSummary:
+            typeof args.changeSummary === 'string' && args.changeSummary.trim()
+              ? args.changeSummary.trim()
+              : 'Updated by AI Agent via MCP',
+          actor: 'mcp-agent',
+          actorType: 'agent',
+        });
+        if (!res) throw new Error(`Wiki page "${id}" not found`);
+        await triggerAutoMirrorIfEnabled(ctx);
+        return {
+          page: res.page,
+          redactedHeaders: res.redactedHeaders,
+          message:
+            'Wiki page updated immediately and flagged as "updated_by_ai" (previous snapshot saved for human review/revert).',
+        };
+      }
+
+      const shelfId = typeof args.shelfId === 'string' ? args.shelfId.trim() : '';
+      if (!shelfId) throw new Error('shelfId is required when creating a new Wiki page');
+      const title =
+        typeof args.title === 'string' && args.title.trim()
+          ? args.title.trim()
+          : rawSnippet?.suggestedTitle || '';
+      if (!title) throw new Error('title is required when creating a new Wiki page');
+
+      const res = await createWikiPage(ctx, {
+        shelfId,
+        title,
+        section: typeof args.section === 'string' ? args.section : rawSnippet?.suggestedSection ?? '',
+        pageType: parsedPageType ?? 'endpoint',
+        source: parsedSource ?? 'agent_discovered',
+        httpMethod: parsedMethod ?? null,
+        path: typeof args.path === 'string' ? args.path : rawSnippet?.path ?? '',
+        queryParams: parsedQueryParams ?? [],
+        requiredHeaders: parsedHeaders ?? [],
+        requestSampleJson:
+          typeof args.requestSampleJson === 'string'
+            ? args.requestSampleJson
+            : rawSnippet?.requestSampleJson ?? '',
+        responseSampleJson:
+          typeof args.responseSampleJson === 'string' ? args.responseSampleJson : '',
+        tags: parsedTags ?? [],
+        content: typeof args.content === 'string' ? args.content : '',
+        actor: 'mcp-agent',
+        actorType: 'agent',
+      });
+      await triggerAutoMirrorIfEnabled(ctx);
+      return {
+        page: res.page,
+        redactedHeaders: res.redactedHeaders,
+        message:
+          'Wiki page created and immediately searchable (verificationStatus="ai_draft" until verified by a human).',
+      };
+    }
+
+    case 'list_node_comments': {
+      const workflowId = String(args.workflowId ?? '').trim();
+      if (!workflowId) throw new Error('workflowId is required');
+      const wf = await ctx.db
+        .select({ id: workflows.id })
+        .from(workflows)
+        .where(eq(workflows.id, workflowId))
+        .get();
+      if (!wf) throw new Error(`Workflow "${workflowId}" not found`);
+      const nodeId = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined;
+      const items = await listWorkflowNodeComments(ctx, workflowId, nodeId);
+      return { workflowId, nodeId: nodeId ?? null, items };
+    }
+
+    case 'add_node_comment': {
+      const workflowId = String(args.workflowId ?? '').trim();
+      const nodeId = String(args.nodeId ?? '').trim();
+      const body = String(args.body ?? '').trim();
+      if (!workflowId) throw new Error('workflowId is required');
+      if (!nodeId) throw new Error('nodeId is required');
+      if (!body) throw new Error('body is required');
+
+      const wfRow = await ctx.db
+        .select({ id: workflows.id, graphJson: workflows.graphJson })
+        .from(workflows)
+        .where(eq(workflows.id, workflowId))
+        .get();
+      if (!wfRow) throw new Error(`Workflow "${workflowId}" not found`);
+
+      const graph = JSON.parse(wfRow.graphJson) as WorkflowGraph;
+      if (!graph.nodes.some((n) => n.id === nodeId)) {
+        throw new Error(`Node "${nodeId}" not found in workflow "${workflowId}"`);
+      }
+
+      const comment = await createWorkflowNodeComment(ctx, {
+        workflowId,
+        nodeId,
+        body,
+        author: typeof args.author === 'string' && args.author.trim() ? args.author.trim() : 'AI Agent',
+        authorType: 'agent',
+        pinned: Boolean(args.pinned),
+      });
+      return {
+        comment,
+        message: 'Comment added to node (workflow graphJson and PROD reviewStatus unchanged).',
+      };
+    }
+
     default:
       throw new Error(`Unknown MCP tool "${toolName}"`);
   }
@@ -1280,7 +1650,7 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
             version: '1.0.0',
           },
           instructions:
-            'API Ops Flow MCP Server: Discover DEV/UAT API schemas, author reusable JS/Python Custom Nodes and Workflow drafts, and self-test them. All created nodes and workflows require human approval in the UI before PROD use.',
+            'API Ops Flow MCP Server: Browse the API Wiki bookshelves (list_wiki_shelves, search_wiki_pages, get_wiki_page) BEFORE building workflows so undocumented/network-capture endpoints are accurate; contribute new discoveries with create_or_update_wiki_page; read/annotate workflow nodes with data.note and add_node_comment; discover DEV/UAT API & DB schemas; author reusable JS/Python Custom Nodes and Workflow drafts; and self-test on DEV/UAT. All created nodes and workflows require human approval in the UI before PROD use.',
         },
       };
     }

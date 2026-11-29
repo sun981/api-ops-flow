@@ -365,7 +365,8 @@ export function checkRbacPermission(
   if (
     cleanPath.startsWith('/api/executions') ||
     cleanPath.startsWith('/api/excel') ||
-    (m === 'POST' && cleanPath === '/api/files')
+    (m === 'POST' && cleanPath === '/api/files') ||
+    ((m === 'POST' || m === 'PATCH') && /^\/api\/workflows\/[^/]+\/comments(\/[^/]+)?$/.test(cleanPath))
   ) {
     return null;
   }

@@ -3317,4 +3317,453 @@ describe('@api-ops/backend E2E integration', () => {
     expect(listed.some((f) => f.fileName === '.secret.key')).toBe(false);
     expect(listed.find((f) => f.fileName === 'R181100420_appendix.pdf')?.targetRoute).toBe('PDF_Only');
   });
+
+  it('supports API Wiki Bookshelves (Starter Shelf, DevTools cURL secret masking, MCP AI Draft + Revisions/Revert, Workflow Usages, and Secret-Safe Export/Import)', async () => {
+    const settingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = settingsRes.json().token as string;
+    const callMcp = async (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: Date.now(), method, params },
+      });
+
+    // 1. Starter Wiki Shelf should be auto-seeded on boot
+    const shelvesRes = await backend.app.inject({ method: 'GET', url: '/api/wiki/shelves' });
+    expect(shelvesRes.statusCode).toBe(200);
+    const starterShelves = shelvesRes.json().items as Array<{ id: string; name: string; pageCount: number }>;
+    const demoShelf = starterShelves.find((s) => s.name.includes('Mock Enterprise API'));
+    expect(demoShelf).toBeDefined();
+    expect(demoShelf!.pageCount).toBeGreaterThanOrEqual(4);
+
+    // 2. Verify all 7 new MCP Wiki & Comments tools are exposed (and NO wiki delete tool!)
+    const listToolsRes = await callMcp('tools/list');
+    const toolNames = (listToolsRes.json().result.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(toolNames).toEqual(
+      expect.arrayContaining([
+        'list_wiki_shelves',
+        'create_wiki_shelf',
+        'search_wiki_pages',
+        'get_wiki_page',
+        'create_or_update_wiki_page',
+        'list_node_comments',
+        'add_node_comment',
+      ])
+    );
+    expect(toolNames.some((n) => n.includes('delete_wiki'))).toBe(false);
+
+    // 3. Agent creates a dedicated vendor shelf ("Kissflow API") via MCP
+    const createShelfMcp = await callMcp('tools/call', {
+      name: 'create_wiki_shelf',
+      arguments: {
+        name: 'Kissflow API',
+        description: 'Kissflow official + reverse-engineered Network Tab endpoints',
+        color: 'amber',
+        overviewNotes: 'Requires X-Access-Key-Id + X-Access-Key-Secret headers.',
+      },
+    });
+    expect(createShelfMcp.json().result.isError).toBe(false);
+    const kfShelf = JSON.parse(createShelfMcp.json().result.content[0].text).shelf as {
+      id: string;
+      name: string;
+    };
+    expect(kfShelf.name).toBe('Kissflow API');
+
+    // 4. Agent creates an undocumented endpoint via MCP using rawDevToolsSnippet with a secret token
+    const createPageMcp = await callMcp('tools/call', {
+      name: 'create_or_update_wiki_page',
+      arguments: {
+        shelfId: kfShelf.id,
+        title: 'Approve PO Item (Internal Network API)',
+        section: 'Process',
+        tags: ['kissflow', 'po', 'network-capture'],
+        rawDevToolsSnippet: `curl 'https://app.kissflow.com/process/2/Ac123/admin/PO/item/approve?notify=true' -X POST -H 'Authorization: Bearer kf-super-secret-jwt-999' -H 'Content-Type: application/json' --data-raw '{"ItemId":"PO-001","Action":"Approve"}'`,
+        content: 'Undocumented endpoint discovered via Chrome DevTools Network Tab.',
+      },
+    });
+    expect(createPageMcp.json().result.isError).toBe(false);
+    const createdPageRes = JSON.parse(createPageMcp.json().result.content[0].text) as {
+      page: {
+        id: string;
+        verificationStatus: string;
+        source: string;
+        httpMethod: string;
+        path: string;
+        requiredHeaders: Array<{ key: string; sampleValue: string }>;
+      };
+      redactedHeaders: string[];
+    };
+    expect(createdPageRes.page.verificationStatus).toBe('ai_draft');
+    expect(createdPageRes.page.source).toBe('network_capture');
+    expect(createdPageRes.page.httpMethod).toBe('POST');
+    expect(createdPageRes.page.path).toBe('/process/2/Ac123/admin/PO/item/approve');
+    expect(JSON.stringify(createdPageRes.page)).not.toContain('kf-super-secret-jwt-999');
+
+    // 5. Immediately searchable by Agent via search_wiki_pages & readable via get_wiki_page
+    const searchMcp = await callMcp('tools/call', {
+      name: 'search_wiki_pages',
+      arguments: { shelfId: kfShelf.id, query: 'Approve PO' },
+    });
+    const searchBody = JSON.parse(searchMcp.json().result.content[0].text) as {
+      items: Array<{ id: string; verificationStatus: string }>;
+    };
+    expect(searchBody.items.some((p) => p.id === createdPageRes.page.id)).toBe(true);
+
+    // 6. Human verifies the AI Draft page
+    const verifyRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/wiki/pages/${createdPageRes.page.id}/verify`,
+    });
+    expect(verifyRes.statusCode).toBe(200);
+    expect(verifyRes.json().item.verificationStatus).toBe('verified');
+
+    // 7. Agent updates the verified page -> status becomes updated_by_ai & previous snapshot saved in revisions!
+    const updatePageMcp = await callMcp('tools/call', {
+      name: 'create_or_update_wiki_page',
+      arguments: {
+        id: createdPageRes.page.id,
+        content: 'Updated by AI: Also requires `_version` field in payload.',
+        changeSummary: 'Added _version gotcha found during DEV test',
+      },
+    });
+    expect(updatePageMcp.json().result.isError).toBe(false);
+    const updatedPage = JSON.parse(updatePageMcp.json().result.content[0].text).page as {
+      verificationStatus: string;
+      content: string;
+    };
+    expect(updatedPage.verificationStatus).toBe('updated_by_ai');
+    expect(updatedPage.content).toContain('_version');
+
+    const revRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/wiki/pages/${createdPageRes.page.id}/revisions`,
+    });
+    expect(revRes.statusCode).toBe(200);
+    const revisions = revRes.json().items as Array<{ id: string; revisionNumber: number; authorType: string }>;
+    expect(revisions.length).toBe(1);
+    expect(revisions[0].authorType).toBe('agent');
+
+    // 8. Human reverts back to Rev #1
+    const revertRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/wiki/pages/${createdPageRes.page.id}/revert/${revisions[0].id}`,
+    });
+    expect(revertRes.statusCode).toBe(200);
+    expect(revertRes.json().item.verificationStatus).toBe('verified');
+    expect(revertRes.json().item.content).toContain('Chrome DevTools Network Tab');
+
+    // 9. Workflow Usage Reverse Lookup (http_request node linked via wikiPageId)
+    const wfCreate = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Kissflow PO Approval Flow',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'http_kf_approve',
+              type: 'http_request',
+              position: { x: 100, y: 100 },
+              data: {
+                label: 'Approve PO',
+                note: 'Calls internal Kissflow approve API',
+                showNoteOnCanvas: true,
+                config: {
+                  wikiPageId: createdPageRes.page.id,
+                  method: 'POST',
+                  path: '/process/2/Ac123/admin/PO/item/approve',
+                },
+              },
+            },
+          ],
+          edges: [],
+        },
+      },
+    });
+    expect(wfCreate.statusCode).toBe(201);
+    const wfId = wfCreate.json().item.id as string;
+
+    const pageDetailRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/wiki/pages/${createdPageRes.page.id}`,
+    });
+    expect(pageDetailRes.statusCode).toBe(200);
+    const usages = pageDetailRes.json().item.usages as Array<{
+      workflowId: string;
+      nodeId: string;
+      matchType: string;
+    }>;
+    expect(usages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          workflowId: wfId,
+          nodeId: 'http_kf_approve',
+          matchType: 'linked',
+        }),
+      ])
+    );
+
+    // 10. Secret-safe Export & Import (.wiki.json)
+    const expRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/wiki/export?shelfId=${kfShelf.id}`,
+    });
+    expect(expRes.statusCode).toBe(200);
+    const bundle = expRes.json() as { schemaVersion: string; shelves: Array<{ name: string; pages: unknown[] }> };
+    expect(bundle.schemaVersion).toBe('1.0');
+    expect(bundle.shelves).toHaveLength(1);
+    expect(JSON.stringify(bundle)).not.toContain('kf-super-secret-jwt-999');
+
+    // Delete shelf and re-import from bundle
+    const delShelfRes = await backend.app.inject({
+      method: 'DELETE',
+      url: `/api/wiki/shelves/${kfShelf.id}`,
+    });
+    expect(delShelfRes.statusCode).toBe(200);
+
+    const impRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/wiki/import',
+      payload: { bundle, overwriteExistingPages: false },
+    });
+    expect(impRes.statusCode).toBe(201);
+    expect(impRes.json().createdShelves).toBe(1);
+    expect(impRes.json().createdPages).toBe(1);
+
+    // Cleanup workflow
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wfId}` });
+  });
+
+  it('supports Hybrid Node Notes + Threaded Comments on Locked/Approved workflows, MCP add_node_comment without invalidating PROD approval, and Export/Import roundtrip', async () => {
+    const settingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = settingsRes.json().token as string;
+    const callMcp = async (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: Date.now(), method, params },
+      });
+
+    // 1. Create a LOCKED and PROD-APPROVED workflow with Node Note inside graphJson
+    const wfCreate = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Locked PROD Payment Sync',
+        defaultEnv: 'PROD',
+        isLocked: true,
+        reviewStatus: 'approved',
+        graph: {
+          nodes: [
+            {
+              id: 'http_sync',
+              type: 'http_request',
+              position: { x: 80, y: 80 },
+              data: {
+                label: 'Sync Payment',
+                note: 'ห้ามเปลี่ยนจาก PATCH เป็น PUT เพราะจะล้างข้อมูลฟิลด์อื่นหายหมด',
+                showNoteOnCanvas: true,
+                config: {
+                  method: 'PATCH',
+                  path: '/api/v1/payments/{{input.id}}',
+                },
+              },
+            },
+          ],
+          edges: [],
+        },
+      },
+    });
+    expect(wfCreate.statusCode).toBe(201);
+    const wfId = wfCreate.json().item.id as string;
+
+    // 2. Human adds comment on the LOCKED workflow -> works immediately without unlocking!
+    const postCommentRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wfId}/comments`,
+      payload: {
+        nodeId: 'http_sync',
+        body: 'ตรวจสอบล่าสุด 29/11 — ใช้งานได้ปกติบน PROD',
+        pinned: true,
+      },
+    });
+    expect(postCommentRes.statusCode).toBe(201);
+    const humanCommentId = postCommentRes.json().item.id as string;
+
+    // 3. AI Agent posts comment via MCP add_node_comment -> MUST NOT reset reviewStatus!
+    const mcpCommentRes = await callMcp('tools/call', {
+      name: 'add_node_comment',
+      arguments: {
+        workflowId: wfId,
+        nodeId: 'http_sync',
+        body: 'AI verified DEV endpoint returns 429 after 60 req/min; keep wait=200ms.',
+        pinned: false,
+      },
+    });
+    expect(mcpCommentRes.json().result.isError).toBe(false);
+    const agentComment = JSON.parse(mcpCommentRes.json().result.content[0].text).comment as {
+      id: string;
+      authorType: string;
+    };
+    expect(agentComment.authorType).toBe('agent');
+
+    // Confirm workflow stays approved & locked!
+    const wfAfter = await backend.app.inject({ method: 'GET', url: `/api/workflows/${wfId}` });
+    expect(wfAfter.json().item.reviewStatus).toBe('approved');
+    expect(wfAfter.json().item.isLocked).toBe(true);
+
+    // 4. MCP get_workflow includes BOTH node.data.note AND grouped nodeComments!
+    const getWfMcp = await callMcp('tools/call', {
+      name: 'get_workflow',
+      arguments: { id: wfId },
+    });
+    const mcpWf = JSON.parse(getWfMcp.json().result.content[0].text) as {
+      graph: { nodes: Array<{ id: string; data: { note?: string; showNoteOnCanvas?: boolean } }> };
+      nodeComments: Record<string, Array<{ authorType: string; body: string }>>;
+    };
+    expect(mcpWf.graph.nodes[0].data.note).toContain('ห้ามเปลี่ยนจาก PATCH เป็น PUT');
+    expect(mcpWf.graph.nodes[0].data.showNoteOnCanvas).toBe(true);
+    expect(mcpWf.nodeComments['http_sync']).toHaveLength(2);
+    expect(mcpWf.nodeComments['http_sync'].some((c) => c.authorType === 'agent')).toBe(true);
+
+    // 5. Resolve human comment via PATCH & check summary counts
+    const patchRes = await backend.app.inject({
+      method: 'PATCH',
+      url: `/api/workflows/${wfId}/comments/${humanCommentId}`,
+      payload: { resolved: true },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().item.resolved).toBe(true);
+
+    const listCmtRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/comments`,
+    });
+    expect(listCmtRes.json().summaryByNode['http_sync'].total).toBe(2);
+    expect(listCmtRes.json().summaryByNode['http_sync'].unresolved).toBe(1);
+
+    // 6. Export & Import .workflow.json preserves BOTH node.data.note AND nodeComments!
+    const expWfRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/export`,
+    });
+    expect(expWfRes.statusCode).toBe(200);
+    const wfBundle = expWfRes.json() as { nodeComments: Array<{ nodeId: string; body: string }> };
+    expect(wfBundle.nodeComments).toHaveLength(2);
+
+    const impWfRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows/import',
+      payload: { bundle: wfBundle, nameOverride: 'Imported Copy With Comments' },
+    });
+    expect(impWfRes.statusCode).toBe(201);
+    const importedWfId = impWfRes.json().item.id as string;
+    expect(impWfRes.json().importedCommentsCount).toBe(2);
+
+    const importedCmtsRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${importedWfId}/comments`,
+    });
+    expect(importedCmtsRes.json().items).toHaveLength(2);
+
+    // Cleanup
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wfId}` });
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${importedWfId}` });
+  });
+
+  it('supports Wiki Markdown (.md) Auto-Mirror to disk, Pull from hand-edited & new .md files, and Markdown .zip export', async () => {
+    // 1. Check MD sync settings (isolated inside tempDir for tests)
+    const cfgRes = await backend.app.inject({ method: 'GET', url: '/api/wiki/md-sync/settings' });
+    expect(cfgRes.statusCode).toBe(200);
+    const mdDir = cfgRes.json().settings.resolvedDir as string;
+    expect(mdDir.startsWith(tempDir)).toBe(true);
+
+    // 2. Push DB -> .md folder
+    const pushRes = await backend.app.inject({ method: 'POST', url: '/api/wiki/md-sync/push' });
+    expect(pushRes.statusCode).toBe(200);
+    expect(pushRes.json().writtenCount).toBeGreaterThanOrEqual(5); // INDEX.md + _shelf.md + 4 starter pages
+    expect(fs.existsSync(path.join(mdDir, 'INDEX.md'))).toBe(true);
+
+    // 3. Drop a brand-new hand-written vendor folder & .md file with a raw secret header -> Pull .md -> DB
+    const customShelfDir = path.join(mdDir, 'custom-erp-api', 'orders');
+    fs.mkdirSync(customShelfDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(customShelfDir, 'cancel-order.md'),
+      [
+        '---',
+        'title: "Cancel ERP Order"',
+        'section: "Orders"',
+        'pageType: "endpoint"',
+        'source: "network_capture"',
+        'httpMethod: "POST"',
+        'path: "/erp/v2/orders/{{input.orderId}}/cancel"',
+        'tags: ["erp", "cancel"]',
+        '---',
+        '',
+        '# Cancel ERP Order',
+        '',
+        '## Notes & Gotchas',
+        '',
+        'ต้องส่ง `reason` ทุกครั้งและ **ห้าม** ยิงซ้ำเกิน 1 รอบ',
+        '',
+        '## Headers',
+        '',
+        '| Key | Required | Sample | Description |',
+        '| :--- | :---: | :--- | :--- |',
+        '| `Authorization` | yes | `Bearer live-secret-erp-token` | Auth header |',
+        '',
+        '## Request Sample JSON',
+        '',
+        '```json',
+        '{ "reason": "Customer requested" }',
+        '```',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const pullRes = await backend.app.inject({ method: 'POST', url: '/api/wiki/md-sync/pull' });
+    expect(pullRes.statusCode).toBe(200);
+    const pullBody = pullRes.json() as {
+      createdShelves: number;
+      createdPages: number;
+      updatedPages: number;
+      errors: string[];
+    };
+    expect(pullBody.errors).toEqual([]);
+    expect(pullBody.createdShelves).toBe(1);
+    expect(pullBody.createdPages).toBe(1);
+
+    // Verify imported page exists in DB AND raw secret was auto-masked!
+    const pagesRes = await backend.app.inject({
+      method: 'GET',
+      url: '/api/wiki/pages?q=Cancel%20ERP%20Order',
+    });
+    const found = (pagesRes.json().items as Array<{ id: string; path: string }>)[0];
+    expect(found).toBeDefined();
+    expect(found.path).toBe('/erp/v2/orders/{{input.orderId}}/cancel');
+
+    const fullPageRes = await backend.app.inject({ method: 'GET', url: `/api/wiki/pages/${found.id}` });
+    const fullPage = fullPageRes.json().item as {
+      content: string;
+      requiredHeaders: Array<{ key: string; sampleValue: string }>;
+    };
+    expect(fullPage.content).toContain('**ห้าม**');
+    expect(fullPage.requiredHeaders[0].sampleValue).toBe('Bearer <REDACTED_SECRET>');
+    expect(JSON.stringify(fullPage)).not.toContain('live-secret-erp-token');
+
+    // 4. Re-pulling unchanged files creates 0 spurious updates
+    const pullAgain = await backend.app.inject({ method: 'POST', url: '/api/wiki/md-sync/pull' });
+    expect(pullAgain.statusCode).toBe(200);
+    expect(pullAgain.json().updatedPages).toBe(0);
+    expect(pullAgain.json().createdPages).toBe(0);
+
+    // 5. Export Markdown .zip returns a valid PKZIP archive
+    const zipRes = await backend.app.inject({ method: 'GET', url: '/api/wiki/export-md' });
+    expect(zipRes.statusCode).toBe(200);
+    expect(zipRes.headers['content-type']).toContain('application/zip');
+    expect(zipRes.rawPayload.subarray(0, 2).toString('ascii')).toBe('PK');
+  });
 });

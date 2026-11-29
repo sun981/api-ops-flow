@@ -11,6 +11,7 @@ import {
   buildDemoCompositeComponents,
   buildDemoWorkflowGraph,
   buildStarterCustomNodes,
+  buildStarterWikiData,
   DEMO_CONNECTION_ID,
   DEMO_DB_CONNECTION_ID,
   DEMO_PRESET_ID,
@@ -265,6 +266,70 @@ function initTables(sqlite: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS wiki_shelves (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      slug TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT 'indigo',
+      icon TEXT NOT NULL DEFAULT 'book',
+      connection_id TEXT REFERENCES connections(id) ON DELETE SET NULL,
+      overview_notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_pages (
+      id TEXT PRIMARY KEY,
+      shelf_id TEXT NOT NULL REFERENCES wiki_shelves(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      section TEXT NOT NULL DEFAULT '',
+      page_type TEXT NOT NULL DEFAULT 'endpoint',
+      source TEXT NOT NULL DEFAULT 'official_docs',
+      http_method TEXT,
+      path TEXT NOT NULL DEFAULT '',
+      query_params_json TEXT NOT NULL DEFAULT '[]',
+      required_headers_json TEXT NOT NULL DEFAULT '[]',
+      request_sample_json TEXT NOT NULL DEFAULT '',
+      response_sample_json TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      content TEXT NOT NULL DEFAULT '',
+      verification_status TEXT NOT NULL DEFAULT 'verified',
+      last_verified_at TEXT,
+      verified_by TEXT,
+      created_by TEXT NOT NULL DEFAULT 'human',
+      updated_by TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wiki_page_revisions (
+      id TEXT PRIMARY KEY,
+      page_id TEXT NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+      revision_number INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      change_summary TEXT NOT NULL DEFAULT '',
+      author TEXT NOT NULL DEFAULT 'human',
+      author_type TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_node_comments (
+      id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+      node_id TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT 'human',
+      author_type TEXT NOT NULL DEFAULT 'human',
+      body TEXT NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      resolved INTEGER NOT NULL DEFAULT 0,
+      resolved_by TEXT,
+      resolved_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_started ON executions(started_at DESC);
@@ -272,6 +337,9 @@ function initTables(sqlite: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf ON workflow_versions(workflow_id, version_number DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
     CREATE INDEX IF NOT EXISTS idx_uploaded_files_created ON uploaded_files(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_wiki_pages_shelf ON wiki_pages(shelf_id, section, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_wiki_revisions_page ON wiki_page_revisions(page_id, revision_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_node_comments_wf_node ON workflow_node_comments(workflow_id, node_id, created_at ASC);
   `);
 
   // Safe idempotent migrations for existing SQLite databases
@@ -533,6 +601,80 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
       .insert(schema.appSettings)
       .values({
         key: 'starter_local_file_nodes_seeded',
+        value: '1',
+        updatedAt: now,
+      })
+      .onConflictDoNothing();
+  }
+
+  // Seed Starter API Wiki Shelf (Mock Enterprise API :4100) once per DB
+  const seededWikiFlag = await ctx.db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, 'starter_wiki_seeded'))
+    .get();
+
+  if (!seededWikiFlag) {
+    const starterWiki = buildStarterWikiData();
+    const existingShelf = await ctx.db
+      .select()
+      .from(schema.wikiShelves)
+      .where(eq(schema.wikiShelves.id, starterWiki.shelf.id))
+      .get();
+
+    if (!existingShelf) {
+      await ctx.db.insert(schema.wikiShelves).values({
+        id: starterWiki.shelf.id,
+        name: starterWiki.shelf.name,
+        slug: starterWiki.shelf.slug,
+        description: starterWiki.shelf.description,
+        color: starterWiki.shelf.color,
+        icon: starterWiki.shelf.icon,
+        connectionId: starterWiki.shelf.connectionId,
+        overviewNotes: starterWiki.shelf.overviewNotes,
+        createdBy: 'system',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    for (const page of starterWiki.pages) {
+      const existingPage = await ctx.db
+        .select()
+        .from(schema.wikiPages)
+        .where(eq(schema.wikiPages.id, page.id))
+        .get();
+      if (!existingPage) {
+        await ctx.db.insert(schema.wikiPages).values({
+          id: page.id,
+          shelfId: page.shelfId,
+          title: page.title,
+          section: page.section,
+          pageType: page.pageType,
+          source: page.source,
+          httpMethod: page.httpMethod,
+          path: page.path,
+          queryParamsJson: JSON.stringify(page.queryParams),
+          requiredHeadersJson: JSON.stringify(page.requiredHeaders),
+          requestSampleJson: page.requestSampleJson,
+          responseSampleJson: page.responseSampleJson,
+          tagsJson: JSON.stringify(page.tags),
+          content: page.content,
+          verificationStatus: page.verificationStatus,
+          lastVerifiedAt: now,
+          verifiedBy: 'system',
+          createdBy: 'system',
+          updatedBy: 'system',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+
+    await ctx.db
+      .insert(schema.appSettings)
+      .values({
+        key: 'starter_wiki_seeded',
         value: '1',
         updatedAt: now,
       })

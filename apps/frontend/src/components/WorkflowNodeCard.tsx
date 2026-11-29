@@ -6,6 +6,8 @@ import {
   ArrowRightLeft,
   ArrowUpFromLine,
   Blocks,
+  BookOpen,
+  Bot,
   CheckCircle2,
   Code2,
   Database,
@@ -19,6 +21,7 @@ import {
   Globe,
   Loader2,
   Merge,
+  MessageSquare,
   Pin,
   Play,
   Puzzle,
@@ -37,11 +40,13 @@ import type {
   FieldMapperConfig,
   FieldMapperInputPort,
   GraphValidationIssue,
+  NodeCommentSummary,
   NodeType,
   SwitchConfig,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { getLoopTheme } from './LoopBoundaryLayer';
+import { MarkdownViewer } from './MarkdownViewer';
 
 export interface NodeRuntimeBadge {
   status: 'idle' | 'running' | 'success' | 'failed';
@@ -58,6 +63,10 @@ export interface CanvasNodeData extends Record<string, unknown> {
   nodeType: NodeType;
   disabled?: boolean;
   pinnedOutput?: unknown;
+  note?: string;
+  showNoteOnCanvas?: boolean;
+  showAllNotesOnCanvas?: boolean;
+  commentSummary?: NodeCommentSummary;
   config: Record<string, unknown>;
   customNodeDef?: CustomNodeDefinition | null;
   runtime?: NodeRuntimeBadge;
@@ -68,6 +77,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
   isHighlighted?: boolean;
   isLocked?: boolean;
   onRunToNode?: (nodeId: string) => void;
+  onOpenNodeComments?: (nodeId: string) => void;
+  onOpenWikiPeek?: (wikiPageId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
   onOpenCodeEditor?: (nodeId: string) => void;
   onOpenComponentSubgraph?: (customNodeId: string) => void;
@@ -714,8 +725,81 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           </div>
         </div>
 
-        {/* Status / Quick Run button */}
+        {/* Status / Wiki / Comments / Quick Run button */}
         <div className="flex shrink-0 items-center gap-1">
+          {nodeData.nodeType === 'http_request' &&
+            typeof nodeData.config?.wikiPageId === 'string' &&
+            nodeData.config.wikiPageId.trim().length > 0 && (
+              <button
+                type="button"
+                title="Linked to API Wiki Spec — click to view"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  nodeData.onOpenWikiPeek?.(String(nodeData.config?.wikiPageId));
+                }}
+                className="nodrag rounded-md border border-indigo-500/35 bg-indigo-500/15 p-1 text-indigo-300 transition hover:bg-indigo-500/30"
+              >
+                <BookOpen className="h-3 w-3" />
+              </button>
+            )}
+
+          {(() => {
+            const cSum = nodeData.commentSummary;
+            const hasNote = Boolean(nodeData.note && nodeData.note.trim().length > 0);
+            const hasComments = Boolean(cSum && cSum.total > 0);
+            if (!hasNote && !hasComments) return null;
+            const unresolved = cSum?.unresolved ?? 0;
+            const latest = cSum?.latestComment;
+            return (
+              <div className="group/cmt relative">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    nodeData.onOpenNodeComments?.(id);
+                  }}
+                  title="Open Notes & Comments"
+                  className={`nodrag inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                    unresolved > 0
+                      ? 'border-sky-500/45 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                      : hasNote
+                        ? 'border-indigo-500/35 bg-indigo-500/10 text-indigo-300 hover:bg-indigo-500/20'
+                        : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <MessageSquare className="h-2.5 w-2.5" />
+                  {unresolved > 0 ? (
+                    <span>{unresolved}</span>
+                  ) : cSum && cSum.total > 0 ? (
+                    <span>{cSum.total}</span>
+                  ) : null}
+                </button>
+                {/* Hover Tooltip Preview (Markdown rendered) */}
+                <div className="pointer-events-none absolute right-0 top-full z-40 mt-1.5 hidden w-72 rounded-xl border border-slate-700 bg-slate-900/95 p-2.5 text-left shadow-2xl backdrop-blur-md group-hover/cmt:block">
+                  {hasNote && (
+                    <div className="mb-1.5 max-h-28 overflow-hidden">
+                      <div className="mb-0.5 text-[9px] font-bold uppercase tracking-wider text-indigo-300">
+                        Node Note
+                      </div>
+                      <MarkdownViewer compact content={nodeData.note ?? ''} />
+                    </div>
+                  )}
+                  {latest && (
+                    <div className={`${hasNote ? 'border-t border-slate-800 pt-1.5' : ''} max-h-28 overflow-hidden`}>
+                      <div className="mb-0.5 flex items-center gap-1 text-[9.5px] font-semibold text-sky-300">
+                        {latest.authorType === 'agent' && <Bot className="h-2.5 w-2.5 text-fuchsia-300" />}
+                        <span>{latest.author}</span>
+                        {latest.pinned && <span className="text-amber-300">· Pinned</span>}
+                      </div>
+                      <MarkdownViewer compact content={latest.body} />
+                    </div>
+                  )}
+                  <div className="mt-1.5 text-[9.5px] text-slate-500">Click to open Notes & Comments</div>
+                </div>
+              </div>
+            );
+          })()}
+
           {runtime?.status === 'running' && <Loader2 className="h-4 w-4 animate-spin text-sky-400" />}
           {runtime?.status === 'success' && <CheckCircle2 className="h-4 w-4 text-emerald-400" />}
           {runtime?.status === 'failed' && <XCircle className="h-4 w-4 text-rose-400" />}
@@ -885,6 +969,22 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
             )}
           </div>
         )}
+
+        {/* Pinned Node Note Strip (Markdown rendered) */}
+        {nodeData.note &&
+          nodeData.note.trim().length > 0 &&
+          (nodeData.showNoteOnCanvas || nodeData.showAllNotesOnCanvas) && (
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                nodeData.onOpenNodeComments?.(id);
+              }}
+              title="Click to edit Node Note & Comments"
+              className="nodrag max-h-24 cursor-pointer overflow-hidden rounded-md border border-indigo-500/25 bg-indigo-950/35 px-2 py-1 hover:border-indigo-400/50"
+            >
+              <MarkdownViewer compact content={nodeData.note} />
+            </div>
+          )}
       </div>
 
       {/* Source Handles */}

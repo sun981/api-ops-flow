@@ -36,6 +36,13 @@ import {
 } from '../services/versionService.js';
 import { isValidCronExpression } from '../services/schedulerService.js';
 import { startWorkflowExecution } from '../engine/executor.js';
+import {
+  buildNodeCommentSummaryMap,
+  createWorkflowNodeComment,
+  deleteWorkflowNodeComment,
+  listWorkflowNodeComments,
+  updateWorkflowNodeComment,
+} from '../services/nodeCommentService.js';
 
 const CreateWorkflowSchema = z.object({
   name: z.string().min(1),
@@ -590,6 +597,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       projectName = proj?.name ?? null;
     }
 
+    const existingComments = await listWorkflowNodeComments(ctx, row.id);
+
     const bundle: WorkflowExportBundle = {
       schemaVersion: '1.0',
       exportedAt: new Date().toISOString(),
@@ -603,6 +612,15 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       },
       customNodes: bundledCustomNodes,
       connectionRefs,
+      nodeComments: existingComments.map((c) => ({
+        nodeId: c.nodeId,
+        author: c.author,
+        authorType: c.authorType,
+        body: c.body,
+        pinned: c.pinned,
+        resolved: c.resolved,
+        createdAt: c.createdAt,
+      })),
     };
 
     return bundle;
@@ -732,12 +750,105 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       createdBy: req.currentUser?.username ?? 'imported',
     });
 
+    for (const c of bundle.nodeComments ?? []) {
+      const createdComment = await createWorkflowNodeComment(ctx, {
+        workflowId: id,
+        nodeId: c.nodeId,
+        body: c.body,
+        author: c.author,
+        authorType: c.authorType,
+        pinned: c.pinned,
+      });
+      if (c.resolved) {
+        await updateWorkflowNodeComment(ctx, id, createdComment.id, {
+          resolved: true,
+          actor: c.author,
+        });
+      }
+    }
+
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     return reply.code(201).send({
       item: rowToWorkflow(created!),
       importedCustomNodesCount: importedCustomNodes.length,
       remappedConnectionsCount: effectiveConnMap.size,
+      importedCommentsCount: (bundle.nodeComments ?? []).length,
     });
+  });
+
+  // ---- Node Comments (separate table — works even on Locked / PROD Approved workflows) ----
+  const CreateNodeCommentSchema = z.object({
+    nodeId: z.string().min(1),
+    body: z.string().trim().min(1).max(10000),
+    author: z.string().max(80).optional(),
+    pinned: z.boolean().optional().default(false),
+  });
+
+  const UpdateNodeCommentSchema = z.object({
+    body: z.string().trim().min(1).max(10000).optional(),
+    pinned: z.boolean().optional(),
+    resolved: z.boolean().optional(),
+  });
+
+  app.get('/api/workflows/:id/comments', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as { nodeId?: string };
+    const wf = await ctx.db.select({ id: workflows.id }).from(workflows).where(eq(workflows.id, id)).get();
+    if (!wf) return reply.code(404).send({ error: 'Workflow not found' });
+
+    const items = await listWorkflowNodeComments(ctx, id, q.nodeId || undefined);
+    const allItems = q.nodeId ? await listWorkflowNodeComments(ctx, id) : items;
+    return {
+      items,
+      summaryByNode: buildNodeCommentSummaryMap(allItems),
+    };
+  });
+
+  app.post('/api/workflows/:id/comments', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = CreateNodeCommentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const item = await createWorkflowNodeComment(ctx, {
+        workflowId: id,
+        nodeId: parsed.data.nodeId,
+        body: parsed.data.body,
+        author: req.currentUser?.displayName || req.currentUser?.username || parsed.data.author || 'human',
+        authorType: 'human',
+        pinned: parsed.data.pinned,
+      });
+      return reply.code(201).send({ item });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
+  app.patch('/api/workflows/:id/comments/:commentId', async (req, reply) => {
+    const { id, commentId } = req.params as { id: string; commentId: string };
+    const parsed = UpdateNodeCommentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const item = await updateWorkflowNodeComment(ctx, id, commentId, {
+        ...parsed.data,
+        actor: req.currentUser?.displayName || req.currentUser?.username || 'human',
+      });
+      if (!item) return reply.code(404).send({ error: 'Comment not found' });
+      return { item };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/workflows/:id/comments/:commentId', async (req, reply) => {
+    const { id, commentId } = req.params as { id: string; commentId: string };
+    const ok = await deleteWorkflowNodeComment(ctx, id, commentId);
+    if (!ok) return reply.code(404).send({ error: 'Comment not found' });
+    return { ok: true };
   });
 
   app.post('/api/workflows/:id/duplicate', async (req, reply) => {

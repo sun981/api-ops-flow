@@ -23,11 +23,13 @@ import {
   isMutatingDbSql,
   normalizeJoinKey,
   parseDelimitedText,
+  parseDevToolsSnippet,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
+  sanitizeWikiHeaders,
   setByPath,
   splitTemplateSegments,
   StickyNoteConfigSchema,
@@ -1157,5 +1159,78 @@ describe('@api-ops/shared', () => {
     expect(section.pinned).toBe(true);
     expect(section.width).toBe(1400);
     expect(section.height).toBe(1200);
+  });
+
+  it('parses DevTools Copy as cURL (bash & cmd) and Copy as fetch while auto-masking secrets and browser noise', () => {
+    // 1. Chrome Copy as cURL (bash)
+    const bashCurl = `curl 'https://app.kissflow.com/process/2/Ac999/admin/PO_Flow/item?page=2&active=true' \\
+  -H 'authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig' \\
+  -H 'x-access-key-secret: super-secret-kf-key' \\
+  -H 'content-type: application/json' \\
+  -H 'user-agent: Mozilla/5.0' \\
+  -H 'sec-ch-ua: "Chromium";v="130"' \\
+  -b 'session_id=raw-cookie-secret' \\
+  --data-raw '{"Status":"Approved","Amount":15000}'`;
+
+    const parsedBash = parseDevToolsSnippet(bashCurl);
+    expect(parsedBash.detectedFormat).toBe('curl_bash');
+    expect(parsedBash.method).toBe('POST');
+    expect(parsedBash.baseUrl).toBe('https://app.kissflow.com');
+    expect(parsedBash.path).toBe('/process/2/Ac999/admin/PO_Flow/item');
+    expect(parsedBash.queryParams.map((q) => `${q.key}=${q.sampleValue}:${q.type}`)).toEqual([
+      'page=2:number',
+      'active=true:boolean',
+    ]);
+    expect(JSON.parse(parsedBash.requestSampleJson)).toEqual({ Status: 'Approved', Amount: 15000 });
+    expect(parsedBash.redactedHeaders).toEqual(
+      expect.arrayContaining(['authorization', 'x-access-key-secret', 'Cookie'])
+    );
+    expect(parsedBash.ignoredNoiseHeaders).toEqual(expect.arrayContaining(['user-agent', 'sec-ch-ua']));
+    const authHdr = parsedBash.headers.find((h) => h.key.toLowerCase() === 'authorization');
+    expect(authHdr?.sampleValue).toBe('Bearer <REDACTED_SECRET>');
+    expect(JSON.stringify(parsedBash.headers)).not.toContain('super-secret-kf-key');
+    expect(JSON.stringify(parsedBash.headers)).not.toContain('raw-cookie-secret');
+
+    // 2. Chrome Copy as cURL (cmd - Windows)
+    const cmdCurl = `curl ^"https://erp.internal.th/api/v2/orders/1001^" ^
+  -X PATCH ^
+  -H ^"X-API-Key: topsecret123^" ^
+  -H ^"Content-Type: application/json^" ^
+  --data-raw ^"{\\"status\\":\\"PAID\\"}"`;
+
+    const parsedCmd = parseDevToolsSnippet(cmdCurl);
+    expect(parsedCmd.detectedFormat).toBe('curl_cmd');
+    expect(parsedCmd.method).toBe('PATCH');
+    expect(parsedCmd.path).toBe('/api/v2/orders/1001');
+    expect(parsedCmd.redactedHeaders).toContain('X-API-Key');
+    expect(parsedCmd.headers.find((h) => h.key === 'X-API-Key')?.sampleValue).toBe('<REDACTED_SECRET>');
+
+    // 3. Chrome Copy as fetch
+    const fetchSnippet = `fetch("https://app.kissflow.com/dataset/2/Ac999/Vendor/list?limit=50", {
+      "headers": {
+        "accept": "application/json",
+        "x-access-key-id": "AkSecret123",
+        "sec-fetch-mode": "cors",
+      },
+      "body": "{\\"filter\\":{\\"Active\\":true}}",
+      "method": "POST"
+    });`;
+
+    const parsedFetch = parseDevToolsSnippet(fetchSnippet);
+    expect(parsedFetch.detectedFormat).toBe('fetch');
+    expect(parsedFetch.method).toBe('POST');
+    expect(parsedFetch.path).toBe('/dataset/2/Ac999/Vendor/list');
+    expect(parsedFetch.redactedHeaders).toContain('x-access-key-id');
+    expect(parsedFetch.ignoredNoiseHeaders).toContain('sec-fetch-mode');
+    expect(JSON.parse(parsedFetch.requestSampleJson)).toEqual({ filter: { Active: true } });
+
+    // 4. sanitizeWikiHeaders masks raw secret values
+    const sanitized = sanitizeWikiHeaders([
+      { key: 'Authorization', required: true, description: '', sampleValue: 'Bearer my-live-jwt' },
+      { key: 'X-Tenant', required: true, description: '', sampleValue: 'thai-hq' },
+    ]);
+    expect(sanitized.redactedKeys).toEqual(['Authorization']);
+    expect(sanitized.headers[0].sampleValue).toBe('Bearer <REDACTED_SECRET>');
+    expect(sanitized.headers[1].sampleValue).toBe('thai-hq');
   });
 });

@@ -16,6 +16,7 @@ import { registerFileRoutes } from './routes/files.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import { registerCodeRoutes } from './routes/code.js';
 import { registerCustomNodeRoutes } from './routes/customNodes.js';
+import { registerWikiRoutes } from './routes/wiki.js';
 import { registerMcpRoutes } from './routes/mcp.js';
 import {
   checkRbacPermission,
@@ -102,6 +103,7 @@ export async function buildApp(options?: {
   registerExecutionRoutes(app, dbCtx);
   registerCodeRoutes(app);
   registerCustomNodeRoutes(app, dbCtx);
+  registerWikiRoutes(app, dbCtx);
   registerMcpRoutes(app, dbCtx);
 
   const scheduler = startSchedulerLoop(
