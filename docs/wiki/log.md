@@ -10,6 +10,25 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-11-29] feature | Upgraded Sticky Note & ComfyUI-Style Section Group Frame (`StickyNoteNode.tsx`)
+- **Problem:** `sticky_note` only supported a basic non-resizable plain `<textarea>` with 5 flat colors and manual pixel inputs in the Inspector.
+- **Change:**
+  - **Shared (`packages/shared/src/types.ts`):** Backward-compatibly extended `StickyNoteConfigSchema` with `variant` (`'note' | 'section'`), `badge` (`'note' | 'warning' | 'done' | 'wip' | 'spec' | 'ref' | 'none'`), `fontSize` (`'sm' | 'md' | 'lg'`), `collapsed`, `pinned`, expanded 7-color palette (`+cyan`, `+slate`), and larger bounds (`180–2400 × 90–1800`).
+  - **Frontend (`StickyNoteNode.tsx`, `App.tsx`, `NodeInspector.tsx`, `CanvasContextMenu.tsx`, `WorkflowNodeCard.tsx`, `graphLayout.ts`):**
+    - Added `<NodeResizer>` drag-to-resize directly on canvas with live dimension persistence.
+    - Added **Section / Group Frame** mode (`zIndex: -10`, `pointer-events-none` translucent backdrop with `pointer-events-auto` header banner so enclosed nodes/wires remain clickable), **group drag** (dragging header moves all enclosed nodes together; hold `Alt` to move frame only), 1-click **Fit Frame to Enclosed Nodes**, right-click **Add Section Frame Here** & **Wrap in Section Frame**, and **Section-aware Auto-Layout** (`graphLayout.ts` automatically repositions & resizes Section Frames to hug their enclosed nodes after `Shift+L`).
+    - Added zero-dependency XSS-safe **Markdown Preview/Edit** with formatting toolbar, **Interactive Checklists (`- [ ]`/`- [x]`)** with live progress badge (`checked/total`), clickable `https://` links, and clickable **`#N` Node Jump Chips** that pan/zoom and spotlight the referenced node.
+    - Added Collapse/Expand pill mode, per-note **Pin / Lock** (blocks drag, edit & accidental deletion), Status Badges, Font Size (`S/M/L`), Copy Markdown, Duplicate, and 4 1-click Quick Templates (`Migration Checklist`, `PROD Warning`, `Section Group Frame`, `API Spec & Docs`).
+- **Wiki pages updated:** `architecture/node-catalog.md`, `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
+## [2026-11-29] fix | Smart Auto-Layout (`graphLayout.ts`): Inline Loop `Done`, Center Alignment, Port Anti-Crossing & Sticky Note Preservation
+- **Problem:** Pressing Auto-Layout (`Shift+L`) on workflows with tall multi-input fan-in + a terminal Loop `done` node (e.g., 7 CSVs → Multi-CSV Mapper → Loop → Export) flung the `done` node far backward to the bottom-left (`Math.min(srcX + 180, 420)` below the entire tier-0 height), aligned downstream nodes to the top edge of tall cards instead of their vertical center, enforced oversized vertical gaps on compact cards, and banished `sticky_note` nodes to the bottom-left corner as disconnected orphans.
+- **Fix:** Updated `apps/frontend/src/utils/graphLayout.ts`:
+  - Keep compact terminal Loop `done` branches (≤ 4 nodes, ≤ 2 hops deep, no chained Loop) inline to the right directly below the Loop Boundary box (`computeLoopBoundaryRect` matching `LoopBoundaryLayer.tsx`), while reserving new left-aligned Waterfall Tiers (`baseX = 60`) for true multi-stage `done` chains.
+  - Switched vertical layout to center-to-center alignment (`parentCenterY - selfH / 2`) with adaptive column widths (`colMaxW`), compact `NODE_GAP_Y = 44`, Switch/Component fan-out handle biases, and multi-port fan-in root sorting (`getTargetPortIndex`) to prevent crossing wires.
+  - Separated `sticky_note` from disconnected orphan nodes: preserve anchor-relative position when collision-free, or float neatly into a top documentation band above the anchor when overlapping a flow node or Loop box.
+- **Wiki pages updated:** `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
 ## [2026-11-29] feature | Default Starter Custom Node (`Local Folder File Matcher`) & `Open Folder` Reveal Button
 - **Problem:** Users migrating bulk local files often need to scan a folder, match filenames against CSV rows, and route matched files to different target fields/endpoints — and wanted a reusable default custom node shipped in the repository so pulling on another machine makes it immediately available, plus a 1-click **Open Folder** button on Export Excel/CSV outputs.
 - **Change:**

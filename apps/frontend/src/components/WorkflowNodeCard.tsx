@@ -74,6 +74,11 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onInlineUpdateConfig?: (nodeId: string, config: Record<string, unknown>) => void;
   onNotify?: (message: string) => void;
   onDeleteSelf?: (nodeId: string) => void;
+  onDuplicateSelf?: (nodeId: string) => void;
+  onJumpToNodeNumber?: (nodeNumber: number) => void;
+  onFitSectionToNodes?: (nodeId: string) => void;
+  nodeLabelByNumber?: Record<number, string>;
+  sectionNodeCount?: number;
 }
 
 export const NODE_META: Record<

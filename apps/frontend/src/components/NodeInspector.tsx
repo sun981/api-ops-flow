@@ -61,8 +61,9 @@ import {
   type MultipartField,
   type NodeType,
   type SetFieldsConfig,
-  type StickyNoteColor,
   type StickyNoteConfig,
+  type StickyNoteFontSize,
+  type StickyNoteVariant,
   type SwitchConfig,
   type UploadedFileMeta,
   type UpstreamAnalysisResult,
@@ -76,6 +77,13 @@ import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
 import { VirtualTable } from './VirtualTable';
 import { DbOperationInspectorSection } from './DbOperationInspectorSection';
+import {
+  STICKY_BADGES,
+  STICKY_BADGE_KEYS,
+  STICKY_COLORS,
+  STICKY_PALETTE,
+  STICKY_TEMPLATES,
+} from './StickyNoteNode';
 
 interface NodeInspectorProps {
   nodeId: string;
@@ -108,6 +116,7 @@ interface NodeInspectorProps {
   onOpenCodeEditor: () => void;
   onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInspectCustomNodeDef: (customNodeId: string) => void;
+  onFitSectionToNodes?: () => void;
   onTestFirstRow: () => void;
   onNotify?: (message: string) => void;
   onClose: () => void;
@@ -149,6 +158,7 @@ export function NodeInspector({
   onOpenCodeEditor,
   onOpenComponentSubgraph,
   onInspectCustomNodeDef,
+  onFitSectionToNodes,
   onTestFirstRow,
   onNotify,
   onClose,
@@ -2130,75 +2140,240 @@ export function NodeInspector({
         );
       })()}
 
-      {/* 5e. STICKY NOTE */}
+      {/* 5e. STICKY NOTE / SECTION FRAME */}
       {nodeType === 'sticky_note' && (() => {
-        const cfg = config as unknown as StickyNoteConfig;
-        const colors: StickyNoteColor[] = ['amber', 'sky', 'emerald', 'rose', 'violet'];
+        const cfg = config as unknown as Partial<StickyNoteConfig>;
+        const variant: StickyNoteVariant = cfg.variant === 'section' ? 'section' : 'note';
+        const color = cfg.color && STICKY_PALETTE[cfg.color] ? cfg.color : 'amber';
+        const badge = cfg.badge && STICKY_BADGES[cfg.badge] ? cfg.badge : 'note';
+        const fontSize: StickyNoteFontSize =
+          cfg.fontSize === 'md' || cfg.fontSize === 'lg' ? cfg.fontSize : 'sm';
+        const collapsed = Boolean(cfg.collapsed);
+        const pinned = Boolean(cfg.pinned);
+        const noteReadOnly = isLocked || pinned;
+
         return (
           <div className="space-y-3">
+            {/* Mode Switch */}
             <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Note Title</label>
+              <label className="mb-1 block text-[11px] text-slate-400">Display Mode</label>
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-800 bg-slate-950 p-1">
+                <button
+                  type="button"
+                  disabled={noteReadOnly}
+                  onClick={() =>
+                    onChangeConfig({
+                      ...cfg,
+                      variant: 'note',
+                      width: Math.min(Math.max(Number(cfg.width ?? 280), 240), 420),
+                      height: Math.min(Math.max(Number(cfg.height ?? 160), 140), 320),
+                    })
+                  }
+                  className={`rounded-md px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    variant === 'note'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  } disabled:opacity-40`}
+                >
+                  Sticky Note
+                </button>
+                <button
+                  type="button"
+                  disabled={noteReadOnly}
+                  onClick={() =>
+                    onChangeConfig({
+                      ...cfg,
+                      variant: 'section',
+                      collapsed: false,
+                      width: Math.max(Number(cfg.width ?? 280), 480),
+                      height: Math.max(Number(cfg.height ?? 160), 300),
+                    })
+                  }
+                  className={`rounded-md px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    variant === 'section'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  } disabled:opacity-40`}
+                >
+                  Section Frame
+                </button>
+              </div>
+              {variant === 'section' && (
+                <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-950/30 px-2.5 py-1.5 text-[10.5px] text-cyan-200">
+                  <span>ลากหัวกรอบเพื่อย้ายโหนดข้างในยกชุด (กด Alt ค้างย้ายเฉพาะกรอบ)</span>
+                  {onFitSectionToNodes && !noteReadOnly && (
+                    <button
+                      type="button"
+                      onClick={onFitSectionToNodes}
+                      className="shrink-0 rounded-md border border-cyan-400/50 bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/35"
+                    >
+                      Fit to Nodes
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Title</label>
               <input
                 value={cfg.title ?? 'Note'}
-                disabled={isLocked}
-                onChange={(e) => onChangeConfig({ ...cfg, title: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                disabled={noteReadOnly}
+                onChange={(e) => {
+                  onChangeConfig({ ...cfg, title: e.target.value });
+                  onChangeLabel(e.target.value || 'Note');
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 disabled:opacity-50"
               />
             </div>
+
             <div>
               <label className="mb-1 block text-[11px] text-slate-400">Color Theme</label>
-              <div className="flex gap-2">
-                {colors.map((c) => (
+              <div className="flex flex-wrap gap-1.5">
+                {STICKY_COLORS.map((c) => (
                   <button
                     key={c}
                     type="button"
-                    disabled={isLocked}
+                    disabled={noteReadOnly}
                     onClick={() => onChangeConfig({ ...cfg, color: c })}
-                    className={`rounded-lg border px-2.5 py-1 text-[11px] capitalize ${
-                      (cfg.color ?? 'amber') === c
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] capitalize ${
+                      color === c
                         ? 'border-white bg-slate-800 font-bold text-white'
-                        : 'border-slate-700 bg-slate-950 text-slate-400'
-                    }`}
+                        : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    } disabled:opacity-40`}
                   >
+                    <span className={`h-2.5 w-2.5 rounded-full ${STICKY_PALETTE[c].dot}`} />
                     {c}
                   </button>
                 ))}
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Status Badge</label>
+              <div className="flex flex-wrap gap-1.5">
+                {STICKY_BADGE_KEYS.map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    disabled={noteReadOnly}
+                    onClick={() => onChangeConfig({ ...cfg, badge: b })}
+                    className={`rounded-lg border px-2 py-1 text-[10.5px] font-semibold ${
+                      badge === b
+                        ? 'border-white/80 bg-slate-800 text-white'
+                        : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    } disabled:opacity-40`}
+                  >
+                    {STICKY_BADGES[b].label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Text Size</label>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['sm', 'md', 'lg'] as StickyNoteFontSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      disabled={noteReadOnly}
+                      onClick={() => onChangeConfig({ ...cfg, fontSize: sz })}
+                      className={`rounded border py-1 text-[11px] font-bold uppercase ${
+                        fontSize === sz
+                          ? 'border-indigo-400 bg-indigo-500/25 text-indigo-100'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      } disabled:opacity-40`}
+                    >
+                      {sz === 'sm' ? 'S' : sz === 'md' ? 'M' : 'L'}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">Width (px)</label>
                 <input
                   type="number"
                   min={180}
-                  max={640}
-                  disabled={isLocked}
+                  max={2400}
+                  disabled={noteReadOnly}
                   value={cfg.width ?? 280}
                   onChange={(e) => onChangeConfig({ ...cfg, width: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 disabled:opacity-50"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">Height (px)</label>
                 <input
                   type="number"
-                  min={100}
-                  max={480}
-                  disabled={isLocked}
+                  min={90}
+                  max={1800}
+                  disabled={noteReadOnly}
                   value={cfg.height ?? 160}
                   onChange={(e) => onChangeConfig({ ...cfg, height: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 disabled:opacity-50"
                 />
               </div>
             </div>
+
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 text-[11px]">
+              <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={collapsed}
+                  disabled={isLocked}
+                  onChange={(e) => onChangeConfig({ ...cfg, collapsed: e.target.checked })}
+                  className="rounded border-slate-600"
+                />
+                Collapsed Pill
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5 text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={pinned}
+                  disabled={isLocked}
+                  onChange={(e) => onChangeConfig({ ...cfg, pinned: e.target.checked })}
+                  className="rounded border-slate-600"
+                />
+                Pin / Lock Note
+              </label>
+            </div>
+
             <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Note Content</label>
+              <label className="mb-1 block text-[11px] text-slate-400">Quick Templates</label>
+              <div className="grid grid-cols-2 gap-1.5">
+                {STICKY_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    disabled={noteReadOnly}
+                    onClick={() => {
+                      onChangeConfig({ ...cfg, ...tpl.patch });
+                      if (tpl.patch.title) onChangeLabel(tpl.patch.title);
+                    }}
+                    className="rounded-lg border border-slate-700/90 bg-slate-950 px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition hover:border-indigo-500/60 hover:bg-slate-900 disabled:opacity-40"
+                  >
+                    {tpl.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-[11px] text-slate-400">Markdown Content</label>
+                <span className="font-mono text-[10px] text-slate-500">
+                  ### · **bold** · - [ ] · #1
+                </span>
+              </div>
               <textarea
-                rows={5}
+                rows={7}
                 value={cfg.text ?? ''}
-                disabled={isLocked}
+                disabled={noteReadOnly}
                 onChange={(e) => onChangeConfig({ ...cfg, text: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 text-xs text-slate-100 outline-none focus:border-amber-500"
+                placeholder="รองรับ Markdown: ### หัวข้อ, **ตัวหนา**, - [ ] checklist, `code`, [ลิงก์](https://...), และ #9 กระโดดไปโหนด..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 font-mono text-xs text-slate-100 outline-none focus:border-amber-500 disabled:opacity-50"
               />
             </div>
           </div>

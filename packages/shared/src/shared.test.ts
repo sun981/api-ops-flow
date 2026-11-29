@@ -30,6 +30,7 @@ import {
   resolveTemplateString,
   setByPath,
   splitTemplateSegments,
+  StickyNoteConfigSchema,
   validateWorkflowGraph,
 } from './index.js';
 
@@ -1121,5 +1122,40 @@ describe('@api-ops/shared', () => {
     expect(exploded.sheets[0].rows[1]['Files.FileName']).toBe('b.docx');
     expect(exploded.sheets[0].rows[2].RequestNumber).toBe('LGC002');
     expect(JSON.parse(String(exploded.sheets[0].rows[0].NotifyPersons))).toHaveLength(1);
+  });
+
+  it('parses legacy and upgraded StickyNoteConfigSchema (Section Frame, badges, sizes, pin/collapse)', () => {
+    const legacy = StickyNoteConfigSchema.parse({
+      title: 'Old Note',
+      text: 'Legacy plain text',
+      color: 'violet',
+      width: 280,
+      height: 170,
+    });
+    expect(legacy.variant).toBe('note');
+    expect(legacy.badge).toBe('note');
+    expect(legacy.fontSize).toBe('sm');
+    expect(legacy.collapsed).toBe(false);
+    expect(legacy.pinned).toBe(false);
+
+    const section = StickyNoteConfigSchema.parse({
+      title: '1. Data Sources',
+      text: '- [ ] Check CSVs\n- [x] Verify #1',
+      color: 'slate',
+      variant: 'section',
+      badge: 'spec',
+      fontSize: 'lg',
+      collapsed: false,
+      pinned: true,
+      width: 1400,
+      height: 1200,
+    });
+    expect(section.variant).toBe('section');
+    expect(section.color).toBe('slate');
+    expect(section.badge).toBe('spec');
+    expect(section.fontSize).toBe('lg');
+    expect(section.pinned).toBe(true);
+    expect(section.width).toBe(1400);
+    expect(section.height).toBe(1200);
   });
 });

@@ -9,6 +9,7 @@ import {
   CopyPlus,
   Eye,
   EyeOff,
+  Frame,
   LayoutGrid,
   Maximize2,
   Play,
@@ -36,6 +37,7 @@ interface CanvasContextMenuProps {
   isLocked: boolean;
   onAddNodeAtPos: (flowPos: { x: number; y: number }, screenPos: { x: number; y: number }) => void;
   onAddStickyAtPos: (flowPos: { x: number; y: number }) => void;
+  onAddSectionAtPos: (flowPos: { x: number; y: number }) => void;
   onPasteAtPos: (flowPos: { x: number; y: number }) => void;
   onAutoLayout: () => void;
   onFitView: () => void;
@@ -46,6 +48,7 @@ interface CanvasContextMenuProps {
   onDeleteNode: (nodeId: string) => void;
   onDeleteSelectedNodes: (nodeIds: string[]) => void;
   onGroupSelected: () => void;
+  onWrapSelectedInSection: (nodeIds: string[]) => void;
   onOpenMapper: (nodeId: string) => void;
   onOpenCodeEditor: (nodeId: string) => void;
   onOpenComponentSubgraph: (customNodeId: string) => void;
@@ -72,6 +75,7 @@ export function CanvasContextMenu({
   isLocked,
   onAddNodeAtPos,
   onAddStickyAtPos,
+  onAddSectionAtPos,
   onPasteAtPos,
   onAutoLayout,
   onFitView,
@@ -82,6 +86,7 @@ export function CanvasContextMenu({
   onDeleteNode,
   onDeleteSelectedNodes,
   onGroupSelected,
+  onWrapSelectedInSection,
   onOpenMapper,
   onOpenCodeEditor,
   onOpenComponentSubgraph,
@@ -165,6 +170,16 @@ export function CanvasContextMenu({
               <StickyNote className="h-3.5 w-3.5 text-amber-400" /> Add Sticky Note Here
             </span>
           </button>
+          <button
+            type="button"
+            disabled={isLocked}
+            onClick={() => run(() => onAddSectionAtPos(target.flowPos))}
+            className={itemCls}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Frame className="h-3.5 w-3.5 text-cyan-400" /> Add Section Frame Here
+            </span>
+          </button>
           {hasCopiedNode && (
             <button
               type="button"
@@ -214,6 +229,14 @@ export function CanvasContextMenu({
               >
                 <Blocks className="h-3.5 w-3.5" />
                 Group into Component ({groupableSelectedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => run(() => onWrapSelectedInSection([]))}
+                className="mt-0.5 flex w-full items-center gap-2 rounded-lg bg-cyan-600/15 px-2.5 py-1.5 text-left text-xs font-semibold text-cyan-200 transition hover:bg-cyan-600/30 hover:text-white"
+              >
+                <Frame className="h-3.5 w-3.5" />
+                Wrap in Section Frame ({groupableSelectedCount})
               </button>
               <div className="my-1 border-t border-slate-800" />
             </>
@@ -355,6 +378,16 @@ export function CanvasContextMenu({
             >
               <Blocks className="h-3.5 w-3.5" />
               Group into Component ({groupableSelectedCount})
+            </button>
+          )}
+          {!isLocked && target.nodeIds.length >= 1 && (
+            <button
+              type="button"
+              onClick={() => run(() => onWrapSelectedInSection(target.nodeIds))}
+              className="mt-0.5 flex w-full items-center gap-2 rounded-lg bg-cyan-600/15 px-2.5 py-1.5 text-left text-xs font-semibold text-cyan-200 transition hover:bg-cyan-600/30 hover:text-white"
+            >
+              <Frame className="h-3.5 w-3.5" />
+              Wrap in Section Frame ({target.nodeIds.length})
             </button>
           )}
           <div className="my-1 border-t border-slate-800" />

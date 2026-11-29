@@ -413,16 +413,46 @@ export const WaitConfigSchema = z.object({
 });
 export type WaitConfig = z.infer<typeof WaitConfigSchema>;
 
-// 5e. Sticky Note (Canvas Documentation Annotation — never executes)
-export const StickyNoteColorSchema = z.enum(['amber', 'sky', 'emerald', 'rose', 'violet']);
+// 5e. Sticky Note / Section Frame (Canvas Documentation & Grouping — never executes)
+export const StickyNoteColorSchema = z.enum([
+  'amber',
+  'sky',
+  'emerald',
+  'rose',
+  'violet',
+  'cyan',
+  'slate',
+]);
 export type StickyNoteColor = z.infer<typeof StickyNoteColorSchema>;
+
+export const StickyNoteVariantSchema = z.enum(['note', 'section']);
+export type StickyNoteVariant = z.infer<typeof StickyNoteVariantSchema>;
+
+export const StickyNoteBadgeSchema = z.enum([
+  'note',
+  'warning',
+  'done',
+  'wip',
+  'spec',
+  'ref',
+  'none',
+]);
+export type StickyNoteBadge = z.infer<typeof StickyNoteBadgeSchema>;
+
+export const StickyNoteFontSizeSchema = z.enum(['sm', 'md', 'lg']);
+export type StickyNoteFontSize = z.infer<typeof StickyNoteFontSizeSchema>;
 
 export const StickyNoteConfigSchema = z.object({
   title: z.string().default('Note'),
   text: z.string().default('อธิบายขั้นตอนหรือเงื่อนไขของ Workflow ที่นี่...'),
   color: StickyNoteColorSchema.default('amber'),
-  width: z.number().min(180).max(640).default(280),
-  height: z.number().min(100).max(480).default(160),
+  variant: StickyNoteVariantSchema.default('note'),
+  badge: StickyNoteBadgeSchema.default('note'),
+  fontSize: StickyNoteFontSizeSchema.default('sm'),
+  collapsed: z.boolean().default(false),
+  pinned: z.boolean().default(false),
+  width: z.number().min(180).max(2400).default(280),
+  height: z.number().min(90).max(1800).default(160),
 });
 export type StickyNoteConfig = z.infer<typeof StickyNoteConfigSchema>;
 

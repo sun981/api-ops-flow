@@ -81,6 +81,7 @@ import {
   type MappingPreset,
   type NodeType,
   type Project,
+  type StickyNoteConfig,
   type TriggerType,
   type UserAccount,
   type Workflow,
@@ -745,6 +746,13 @@ export default function App() {
     () => {}
   );
   const deleteSelfRef = useRef<(nodeId: string) => void>(() => {});
+  const sectionDragRef = useRef<{
+    sectionId: string;
+    lastX: number;
+    lastY: number;
+    childIds: string[];
+  } | null>(null);
+  const jumpHighlightTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string, tone?: ToastTone) => {
     const id = Date.now() + Math.random();
@@ -828,6 +836,10 @@ export default function App() {
       if (!src) return;
       pushUndoSnapshot();
       const newId = `${src.data.nodeType.split('_')[0]}_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+      const clonedCfg = structuredClone(src.data.config);
+      if (src.data.nodeType === 'sticky_note' && clonedCfg && typeof clonedCfg === 'object') {
+        (clonedCfg as Record<string, unknown>).pinned = false;
+      }
       const cloned: Node<CanvasNodeData> = {
         ...src,
         id: newId,
@@ -836,7 +848,7 @@ export default function App() {
         data: {
           ...src.data,
           label: `${src.data.label} (Copy)`,
-          config: structuredClone(src.data.config),
+          config: clonedCfg,
           pinnedOutput:
             src.data.pinnedOutput !== undefined
               ? structuredClone(src.data.pinnedOutput)
@@ -854,13 +866,28 @@ export default function App() {
 
   inlineUpdateConfigRef.current = (nodeId: string, config: Record<string, unknown>) => {
     setNodes((prev) =>
-      prev.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, config } } : n))
+      prev.map((n) => {
+        if (n.id !== nodeId) return n;
+        const nextLabel =
+          n.data.nodeType === 'sticky_note' && typeof config.title === 'string'
+            ? config.title.trim() || 'Note'
+            : n.data.label;
+        return { ...n, data: { ...n.data, label: nextLabel, config } };
+      })
     );
     setDirty(true);
   };
 
   deleteSelfRef.current = (nodeId: string) => {
     if (effectiveLocked) return;
+    const target = nodesRef.current.find((n) => n.id === nodeId);
+    if (
+      target?.data.nodeType === 'sticky_note' &&
+      Boolean((target.data.config as Partial<StickyNoteConfig>)?.pinned)
+    ) {
+      showToast('Note is pinned — unlock it before deleting', 'warning');
+      return;
+    }
     pushUndoSnapshot();
     setNodes((prev) => prev.filter((n) => n.id !== nodeId));
     setEdges((prev) => prev.filter((e) => e.source !== nodeId && e.target !== nodeId));
@@ -1068,6 +1095,210 @@ export default function App() {
     [nodes]
   );
 
+  const getNodeBoxForSection = useCallback((n: Node<CanvasNodeData>) => {
+    if (n.data.nodeType === 'sticky_note') {
+      const cfg = (n.data.config ?? {}) as Partial<StickyNoteConfig>;
+      const isSec = cfg.variant === 'section';
+      const w = n.measured?.width ?? Number(cfg.width ?? (isSec ? 520 : 280));
+      const h = n.measured?.height ?? Number(cfg.height ?? (isSec ? 340 : 160));
+      return { x: n.position.x, y: n.position.y, w, h };
+    }
+    const w = n.measured?.width ?? (n.data.nodeType === 'field_mapper' ? 280 : 264);
+    const h = n.measured?.height ?? 128;
+    return { x: n.position.x, y: n.position.y, w, h };
+  }, []);
+
+  const handleJumpToNodeNumber = useCallback(
+    (num: number) => {
+      const target = nodesRef.current.find((n) => nodeNumberById[n.id] === num);
+      if (!target) {
+        showToast(`Node #${num} not found`, 'warning');
+        return;
+      }
+      setSelectedNodeId(target.id);
+      setHighlightedNodeId(target.id);
+      if (jumpHighlightTimerRef.current) {
+        window.clearTimeout(jumpHighlightTimerRef.current);
+      }
+      jumpHighlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedNodeId((cur) => (cur === target.id ? null : cur));
+      }, 2200);
+      const box = getNodeBoxForSection(target);
+      const curZoom = rfInstanceRef.current?.getZoom() ?? 0.9;
+      rfInstanceRef.current?.setCenter(box.x + box.w / 2, box.y + box.h / 2, {
+        zoom: Math.max(curZoom, 0.9),
+        duration: 360,
+      });
+    },
+    [getNodeBoxForSection, nodeNumberById, showToast]
+  );
+
+  const handleFitSectionToNodes = useCallback(
+    (sectionId: string) => {
+      if (effectiveLocked) return;
+      const curNodes = nodesRef.current;
+      const sec = curNodes.find((n) => n.id === sectionId);
+      if (!sec || sec.data.nodeType !== 'sticky_note') return;
+      const cfg = (sec.data.config ?? {}) as Partial<StickyNoteConfig>;
+      if (cfg.pinned) {
+        showToast('Section is pinned — unlock before resizing', 'warning');
+        return;
+      }
+      const secBox = getNodeBoxForSection(sec);
+      const enclosed = curNodes.filter((other) => {
+        if (other.id === sectionId) return false;
+        if (
+          other.data.nodeType === 'sticky_note' &&
+          (other.data.config as Partial<StickyNoteConfig>)?.variant === 'section'
+        ) {
+          return false;
+        }
+        const ob = getNodeBoxForSection(other);
+        const cx = ob.x + ob.w / 2;
+        const cy = ob.y + ob.h / 2;
+        return (
+          cx >= secBox.x &&
+          cx <= secBox.x + secBox.w &&
+          cy >= secBox.y &&
+          cy <= secBox.y + secBox.h
+        );
+      });
+      if (enclosed.length === 0) {
+        showToast('No nodes inside this section frame to fit', 'info');
+        return;
+      }
+      pushUndoSnapshot();
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of enclosed) {
+        const b = getNodeBoxForSection(n);
+        minX = Math.min(minX, b.x);
+        minY = Math.min(minY, b.y);
+        maxX = Math.max(maxX, b.x + b.w);
+        maxY = Math.max(maxY, b.y + b.h);
+      }
+      const hasDesc = Boolean((cfg.text ?? '').trim());
+      const padX = 36;
+      const padTop = hasDesc ? 112 : 66;
+      const padBottom = 36;
+      const nextX = Math.round((minX - padX) / 10) * 10;
+      const nextY = Math.round((minY - padTop) / 10) * 10;
+      const nextW = Math.max(260, Math.min(2400, Math.round((maxX - minX + padX * 2) / 10) * 10));
+      const nextH = Math.max(
+        160,
+        Math.min(1800, Math.round((maxY - minY + padTop + padBottom) / 10) * 10)
+      );
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === sectionId
+            ? {
+                ...n,
+                position: { x: nextX, y: nextY },
+                data: {
+                  ...n.data,
+                  config: { ...n.data.config, width: nextW, height: nextH, collapsed: false },
+                },
+              }
+            : n
+        )
+      );
+      setDirty(true);
+      showToast(`Fitted section frame around ${enclosed.length} node(s)`);
+    },
+    [effectiveLocked, getNodeBoxForSection, pushUndoSnapshot, setNodes, showToast]
+  );
+
+  const handleWrapNodesInSection = useCallback(
+    (nodeIds: string[]) => {
+      if (effectiveLocked) return;
+      const curNodes = nodesRef.current;
+      const idSet = new Set(
+        nodeIds.length > 0
+          ? nodeIds
+          : curNodes.filter((n) => n.selected).map((n) => n.id)
+      );
+      const targets = curNodes.filter(
+        (n) =>
+          idSet.has(n.id) &&
+          !(
+            n.data.nodeType === 'sticky_note' &&
+            (n.data.config as Partial<StickyNoteConfig>)?.variant === 'section'
+          )
+      );
+      if (targets.length === 0) return;
+
+      pushUndoSnapshot();
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of targets) {
+        const b = getNodeBoxForSection(n);
+        minX = Math.min(minX, b.x);
+        minY = Math.min(minY, b.y);
+        maxX = Math.max(maxX, b.x + b.w);
+        maxY = Math.max(maxY, b.y + b.h);
+      }
+      const padX = 36;
+      const padTop = 66;
+      const padBottom = 36;
+      const x = Math.round((minX - padX) / 10) * 10;
+      const y = Math.round((minY - padTop) / 10) * 10;
+      const width = Math.max(300, Math.min(2400, Math.round((maxX - minX + padX * 2) / 10) * 10));
+      const height = Math.max(
+        180,
+        Math.min(1800, Math.round((maxY - minY + padTop + padBottom) / 10) * 10)
+      );
+
+      const secCount =
+        curNodes.filter(
+          (n) =>
+            n.data.nodeType === 'sticky_note' &&
+            (n.data.config as Partial<StickyNoteConfig>)?.variant === 'section'
+        ).length + 1;
+      const id = `section_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+      const title = `Section ${secCount}`;
+      const sectionNode: Node<CanvasNodeData> = {
+        id,
+        type: 'stickyNote',
+        position: { x, y },
+        draggable: !effectiveLocked,
+        zIndex: -10,
+        className: '!z-[-10] !pointer-events-none',
+        data: {
+          label: title,
+          nodeType: 'sticky_note',
+          config: {
+            ...createDefaultNodeConfig('sticky_note'),
+            title,
+            text: '',
+            color: 'slate',
+            variant: 'section',
+            badge: 'spec',
+            fontSize: 'md',
+            collapsed: false,
+            pinned: false,
+            width,
+            height,
+          },
+          isLocked: effectiveLocked,
+          onRunToNode: (nid) => runHandlerRef.current(nid),
+          onOpenMapper: (nid) => openMapperRef.current(nid),
+          onOpenCodeEditor: (nid) => openCodeRef.current(nid),
+          onInlineUpdateConfig: (nid, cfg) => inlineUpdateConfigRef.current(nid, cfg),
+          onDeleteSelf: (nid) => deleteSelfRef.current(nid),
+        },
+      };
+      setNodes((prev) => [sectionNode, ...prev.map((n) => ({ ...n, selected: false }))]);
+      setSelectedNodeId(id);
+      setDirty(true);
+      showToast(`Wrapped ${targets.length} node(s) in "${title}"`);
+    },
+    [effectiveLocked, getNodeBoxForSection, pushUndoSnapshot, setNodes, showToast]
+  );
+
   const renderedNodes = useMemo<Node<CanvasNodeData>[]>(() => {
     const badgeMap = new Map<string, { badge: 'start' | 'end' | 'start_end'; colorIndex: number }>();
     if (showLoopBoundaries && loopScopes.length > 0) {
@@ -1084,6 +1315,40 @@ export default function App() {
         }
       }
     }
+
+    const nodeLabelByNumber: Record<number, string> = {};
+    for (const n of nodes) {
+      const num = nodeNumberById[n.id];
+      if (num !== undefined) {
+        nodeLabelByNumber[num] = n.data.label;
+      }
+    }
+
+    const sectionNodeCounts: Record<string, number> = {};
+    for (const sec of nodes) {
+      if (sec.data.nodeType !== 'sticky_note') continue;
+      const scfg = (sec.data.config ?? {}) as Partial<StickyNoteConfig>;
+      if (scfg.variant !== 'section' || scfg.collapsed) continue;
+      const sb = getNodeBoxForSection(sec);
+      let count = 0;
+      for (const other of nodes) {
+        if (other.id === sec.id) continue;
+        if (
+          other.data.nodeType === 'sticky_note' &&
+          (other.data.config as Partial<StickyNoteConfig>)?.variant === 'section'
+        ) {
+          continue;
+        }
+        const ob = getNodeBoxForSection(other);
+        const cx = ob.x + ob.w / 2;
+        const cy = ob.y + ob.h / 2;
+        if (cx >= sb.x && cx <= sb.x + sb.w && cy >= sb.y && cy <= sb.y + sb.h) {
+          count += 1;
+        }
+      }
+      sectionNodeCounts[sec.id] = count;
+    }
+
     return nodes.map((n) => {
       const info = badgeMap.get(n.id);
       const isHighlighted = highlightedNodeId === n.id;
@@ -1094,13 +1359,31 @@ export default function App() {
           ? String((n.data.config as { customNodeId?: string })?.customNodeId ?? '')
           : '';
       const cnDef = cnId ? customNodeById.get(cnId) ?? null : null;
+      const isSticky = n.data.nodeType === 'sticky_note';
+      const stickyCfg = isSticky ? ((n.data.config ?? {}) as Partial<StickyNoteConfig>) : null;
+      const isSection = isSticky && stickyCfg?.variant === 'section';
+      const isPinnedSticky = isSticky && Boolean(stickyCfg?.pinned);
+
       return {
         ...n,
+        draggable: !effectiveLocked && !isPinnedSticky,
+        zIndex: isSection ? -10 : n.zIndex,
+        className: isSection ? '!z-[-10] !pointer-events-none' : undefined,
         data: {
           ...n.data,
           nodeNumber: liveNum,
           customNodeDef: cnDef,
           onOpenComponentSubgraph: (cid: string) => openComponentRef.current(cid),
+          onNotify: showToast,
+          ...(isSticky
+            ? {
+                onDuplicateSelf: handleDuplicateNodeById,
+                onJumpToNodeNumber: handleJumpToNodeNumber,
+                onFitSectionToNodes: handleFitSectionToNodes,
+                nodeLabelByNumber,
+                sectionNodeCount: sectionNodeCounts[n.id] ?? 0,
+              }
+            : {}),
           loopBadge: info?.badge,
           loopColorIndex: info?.colorIndex,
           isHighlighted,
@@ -1110,12 +1393,18 @@ export default function App() {
     });
   }, [
     customNodeById,
+    effectiveLocked,
+    getNodeBoxForSection,
+    handleDuplicateNodeById,
+    handleFitSectionToNodes,
+    handleJumpToNodeNumber,
     highlightedNodeId,
     issuesByNodeId,
     loopScopes,
     nodeNumberById,
     nodes,
     showLoopBoundaries,
+    showToast,
   ]);
 
   // ComfyUI-style semantic port-colored edges + live execution glow
@@ -2295,7 +2584,11 @@ export default function App() {
     (
       type: NodeType,
       customPosition?: { x: number; y: number },
-      opts?: { skipUndo?: boolean }
+      opts?: {
+        skipUndo?: boolean;
+        configOverride?: Record<string, unknown>;
+        labelOverride?: string;
+      }
     ): Node<CanvasNodeData> | null => {
       if (effectiveLocked) return null;
       if (!opts?.skipUndo) pushUndoSnapshot();
@@ -2306,6 +2599,13 @@ export default function App() {
         type === 'sticky_note'
           ? undefined
           : getNextNodeNumber(curNodes.map((n) => ({ nodeNumber: n.data.nodeNumber })));
+      const mergedConfig = {
+        ...createDefaultNodeConfig(type),
+        ...(opts?.configOverride ?? {}),
+      };
+      const isSection =
+        type === 'sticky_note' &&
+        (mergedConfig as Partial<StickyNoteConfig>).variant === 'section';
       const newNode: Node<CanvasNodeData> = {
         id,
         type: type === 'sticky_note' ? 'stickyNote' : 'workflowNode',
@@ -2314,11 +2614,14 @@ export default function App() {
           y: 120 + Math.floor(curNodes.length / 5) * 160,
         },
         draggable: !effectiveLocked,
+        ...(isSection ? { zIndex: -10, className: '!z-[-10] !pointer-events-none' } : {}),
         data: {
-          label: type === 'sticky_note' ? `Note ${count}` : `${NODE_META[type].title} ${count}`,
+          label:
+            opts?.labelOverride ??
+            (type === 'sticky_note' ? `Note ${count}` : `${NODE_META[type].title} ${count}`),
           nodeNumber: nextNum,
           nodeType: type,
-          config: createDefaultNodeConfig(type),
+          config: mergedConfig,
           isLocked: effectiveLocked,
           onRunToNode: (nid) => runHandlerRef.current(nid),
           onOpenMapper: (nid) => openMapperRef.current(nid),
@@ -2327,7 +2630,7 @@ export default function App() {
           onDeleteSelf: (nid) => deleteSelfRef.current(nid),
         },
       };
-      setNodes((prev) => [...prev, newNode]);
+      setNodes((prev) => (isSection ? [newNode, ...prev] : [...prev, newNode]));
       setSelectedNodeId(id);
       setDirty(true);
       return newNode;
@@ -2570,7 +2873,18 @@ export default function App() {
   const handleDeleteNodesByIds = useCallback(
     (nodeIds: string[]) => {
       if (effectiveLocked || nodeIds.length === 0) return;
-      const idSet = new Set(nodeIds);
+      const deletableIds = nodeIds.filter((nid) => {
+        const found = nodesRef.current.find((n) => n.id === nid);
+        return !(
+          found?.data.nodeType === 'sticky_note' &&
+          Boolean((found.data.config as Partial<StickyNoteConfig>)?.pinned)
+        );
+      });
+      if (deletableIds.length === 0) {
+        showToast('Pinned note cannot be deleted — unlock it first', 'warning');
+        return;
+      }
+      const idSet = new Set(deletableIds);
       pushUndoSnapshot();
       setNodes((prev) => prev.filter((n) => !idSet.has(n.id)));
       setEdges((prev) => prev.filter((e) => !idSet.has(e.source) && !idSet.has(e.target)));
@@ -4367,19 +4681,95 @@ export default function App() {
                   rfInstanceRef.current = inst;
                 }}
                 onNodesChange={(changes) => {
-                  if (changes.some((c) => c.type === 'remove')) {
+                  const filtered = changes.filter((c) => {
+                    if (c.type !== 'remove') return true;
+                    const target = nodesRef.current.find((n) => n.id === c.id);
+                    if (
+                      target?.data.nodeType === 'sticky_note' &&
+                      Boolean((target.data.config as Partial<StickyNoteConfig>)?.pinned)
+                    ) {
+                      showToast('Pinned note cannot be deleted — unlock it first', 'warning');
+                      return false;
+                    }
+                    return true;
+                  });
+                  if (filtered.length === 0) return;
+                  if (filtered.some((c) => c.type === 'remove')) {
                     if (effectiveLocked) return;
                     pushUndoSnapshot();
                   }
-                  onNodesChange(changes);
-                  if (changes.some((c) => c.type === 'position' || c.type === 'remove')) {
+                  onNodesChange(filtered);
+                  if (filtered.some((c) => c.type === 'position' || c.type === 'remove')) {
                     setDirty(true);
                   }
                 }}
-                onNodeDragStart={() => {
+                onNodeDragStart={(event, draggedNode) => {
                   setContextMenuState(null);
                   setQuickAddState(null);
                   if (!effectiveLocked) pushUndoSnapshot();
+                  const altPressed = Boolean((event as MouseEvent | undefined)?.altKey);
+                  if (
+                    !altPressed &&
+                    draggedNode.data.nodeType === 'sticky_note' &&
+                    (draggedNode.data.config as Partial<StickyNoteConfig>)?.variant === 'section' &&
+                    !(draggedNode.data.config as Partial<StickyNoteConfig>)?.collapsed
+                  ) {
+                    const secBox = getNodeBoxForSection(draggedNode);
+                    const childIds = nodesRef.current
+                      .filter((other) => {
+                        if (other.id === draggedNode.id) return false;
+                        if (
+                          other.data.nodeType === 'sticky_note' &&
+                          ((other.data.config as Partial<StickyNoteConfig>)?.variant === 'section' ||
+                            Boolean((other.data.config as Partial<StickyNoteConfig>)?.pinned))
+                        ) {
+                          return false;
+                        }
+                        const ob = getNodeBoxForSection(other);
+                        const cx = ob.x + ob.w / 2;
+                        const cy = ob.y + ob.h / 2;
+                        return (
+                          cx >= secBox.x &&
+                          cx <= secBox.x + secBox.w &&
+                          cy >= secBox.y &&
+                          cy <= secBox.y + secBox.h
+                        );
+                      })
+                      .map((n) => n.id);
+                    sectionDragRef.current = {
+                      sectionId: draggedNode.id,
+                      lastX: draggedNode.position.x,
+                      lastY: draggedNode.position.y,
+                      childIds,
+                    };
+                  } else {
+                    sectionDragRef.current = null;
+                  }
+                }}
+                onNodeDrag={(_event, draggedNode) => {
+                  const drag = sectionDragRef.current;
+                  if (!drag || drag.sectionId !== draggedNode.id || drag.childIds.length === 0) {
+                    return;
+                  }
+                  const dx = draggedNode.position.x - drag.lastX;
+                  const dy = draggedNode.position.y - drag.lastY;
+                  if (dx === 0 && dy === 0) return;
+                  drag.lastX = draggedNode.position.x;
+                  drag.lastY = draggedNode.position.y;
+                  const childSet = new Set(drag.childIds);
+                  setNodes((prev) =>
+                    prev.map((n) =>
+                      childSet.has(n.id)
+                        ? {
+                            ...n,
+                            position: { x: n.position.x + dx, y: n.position.y + dy },
+                          }
+                        : n
+                    )
+                  );
+                }}
+                onNodeDragStop={() => {
+                  sectionDragRef.current = null;
                 }}
                 onEdgesChange={(changes) => {
                   if (effectiveLocked && changes.some((c) => c.type === 'remove')) return;
@@ -4660,12 +5050,17 @@ export default function App() {
                 )}
                 <MiniMap
                   nodeColor={(n) => {
-                    const t = (n.data as CanvasNodeData)?.nodeType;
+                    const nd = n.data as CanvasNodeData;
+                    const t = nd?.nodeType;
+                    if (t === 'sticky_note') {
+                      const isSec = (nd.config as Partial<StickyNoteConfig>)?.variant === 'section';
+                      return isSec ? 'rgba(148, 163, 184, 0.22)' : '#fbbf24';
+                    }
                     if (t === 'excel_input' || t === 'manual_form') return '#34d399';
                     if (t === 'field_mapper' || t === 'set_fields') return '#a78bfa';
                     if (t === 'code') return '#eab308';
                     if (t === 'custom_node') return '#e879f9';
-                    if (t === 'loop' || t === 'if_condition' || t === 'switch' || t === 'sticky_note') return '#fbbf24';
+                    if (t === 'loop' || t === 'if_condition' || t === 'switch') return '#fbbf24';
                     if (t === 'http_request') return '#38bdf8';
                     if (t === 'db_operation') return '#10b981';
                     if (t === 'component_input' || t === 'component_output') return '#22d3ee';
@@ -4787,6 +5182,7 @@ export default function App() {
                 setInspectCustomNodeId(cnId);
                 setPageTab('custom_mcp');
               }}
+              onFitSectionToNodes={() => handleFitSectionToNodes(selectedNode.id)}
               onTestFirstRow={() => void requestRun('test_first_row')}
               onNotify={showToast}
               onClose={() => {
@@ -4978,6 +5374,32 @@ export default function App() {
             onAddStickyAtPos={(flowPos) => {
               handleAddNode('sticky_note', { x: flowPos.x - 110, y: flowPos.y - 60 });
             }}
+            onAddSectionAtPos={(flowPos) => {
+              const secCount =
+                nodesRef.current.filter(
+                  (n) =>
+                    n.data.nodeType === 'sticky_note' &&
+                    (n.data.config as Partial<StickyNoteConfig>)?.variant === 'section'
+                ).length + 1;
+              const title = `Section ${secCount}`;
+              handleAddNode(
+                'sticky_note',
+                { x: flowPos.x - 160, y: flowPos.y - 60 },
+                {
+                  labelOverride: title,
+                  configOverride: {
+                    title,
+                    text: '',
+                    variant: 'section',
+                    color: 'slate',
+                    badge: 'spec',
+                    fontSize: 'md',
+                    width: 520,
+                    height: 340,
+                  },
+                }
+              );
+            }}
             onPasteAtPos={handlePasteAtPos}
             onAutoLayout={handleAutoLayout}
             onFitView={() => rfInstanceRef.current?.fitView({ padding: 0.16, duration: 300 })}
@@ -4994,6 +5416,7 @@ export default function App() {
             onDeleteNode={(nid) => handleDeleteNodesByIds([nid])}
             onDeleteSelectedNodes={handleDeleteNodesByIds}
             onGroupSelected={() => setShowGroupModal(true)}
+            onWrapSelectedInSection={handleWrapNodesInSection}
             onOpenMapper={(nid) => openMapperRef.current(nid)}
             onOpenCodeEditor={(nid) => openCodeRef.current(nid)}
             onOpenComponentSubgraph={(cid) => handleOpenComponentSubgraph(cid)}
