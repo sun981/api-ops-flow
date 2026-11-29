@@ -2,23 +2,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { desc, eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
-import type { UploadedFileMeta } from '@api-ops/shared';
+import type { LocalAllowedRootEntry, LocalFileRootsConfig, UploadedFileMeta } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { uploadedFiles } from '../db/schema.js';
+import { appSettings, uploadedFiles } from '../db/schema.js';
 
-export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB for vault uploads
+const LOCAL_ROOTS_SETTING_KEY = 'local_file_allowed_roots';
+
+export function getMaxLocalFileBytes(): number {
+  const envMb = Number(process.env.MAX_LOCAL_FILE_MB ?? 100);
+  const clampedMb = Number.isFinite(envMb) ? Math.max(1, Math.min(500, Math.floor(envMb))) : 100;
+  return clampedMb * 1024 * 1024;
+}
 
 const EXT_MIME_MAP: Record<string, string> = {
   '.pdf': 'application/pdf',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.bmp': 'image/bmp',
   '.gif': 'image/gif',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
   '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.eml': 'message/rfc822',
   '.json': 'application/json',
   '.xml': 'application/xml',
   '.html': 'text/html; charset=utf-8',
@@ -215,4 +226,404 @@ export async function deleteUploadedFile(ctx: DbContext, fileId: string): Promis
 
   await ctx.db.delete(uploadedFiles).where(eq(uploadedFiles.id, trimmed)).run();
   return true;
+}
+
+// ============================================================
+// Sandboxed Local Path / Mounted Disk File Access (Read-Only)
+// ============================================================
+
+function stripSurroundingQuotes(raw: string): string {
+  const t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function normalizeForComparison(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
+  const normCand = normalizeForComparison(candidatePath);
+  const normRoot = normalizeForComparison(rootPath);
+  if (normCand === normRoot) return true;
+  const rel = path.relative(normRoot, normCand);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function isSensitiveAppFile(candidatePath: string): boolean {
+  const base = path.basename(candidatePath).toLowerCase();
+  if (base === '.secret.key' || base === '.env' || base.startsWith('.env.')) return true;
+  if (base === 'api-ops-flow.db' || base.startsWith('api-ops-flow.db-')) return true;
+  return false;
+}
+
+function parseEnvAllowedRoots(): string[] {
+  const raw = [process.env.LOCAL_FILES_ALLOWED_DIRS ?? '', process.env.MOUNTED_FILES_DIR ?? '']
+    .filter(Boolean)
+    .join(';');
+  if (!raw.trim()) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[;\r\n|]+/)) {
+    const cleaned = stripSurroundingQuotes(part);
+    if (!cleaned || !path.isAbsolute(cleaned)) continue;
+    const resolved = path.resolve(cleaned);
+    if (path.parse(resolved).root === resolved) continue;
+    const key = normalizeForComparison(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export async function getConfiguredLocalRoots(ctx: DbContext): Promise<string[]> {
+  const row = await ctx.db
+    .select()
+    .from(appSettings)
+    .where(eq(appSettings.key, LOCAL_ROOTS_SETTING_KEY))
+    .get();
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((s) => (typeof s === 'string' ? stripSurroundingQuotes(s) : ''))
+      .filter((s) => Boolean(s) && path.isAbsolute(s))
+      .map((s) => path.resolve(s));
+  } catch {
+    return [];
+  }
+}
+
+export async function setConfiguredLocalRoots(
+  ctx: DbContext,
+  rawRoots: string[]
+): Promise<LocalFileRootsConfig> {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+
+  for (const raw of rawRoots) {
+    const cleaned = stripSurroundingQuotes(String(raw ?? ''));
+    if (!cleaned) continue;
+    if (cleaned.includes('\0')) {
+      throw new Error('Allowed folder path contains invalid null byte');
+    }
+    if (!path.isAbsolute(cleaned)) {
+      throw new Error(
+        `Allowed folder must be an absolute path (e.g. D:\\LegalAdviceFiles or /app/mounted_files), got "${cleaned}"`
+      );
+    }
+    const resolved = path.resolve(cleaned);
+    if (path.parse(resolved).root === resolved) {
+      throw new Error(
+        `For security, bare drive or filesystem root ("${resolved}") cannot be allowlisted. Pick a specific subfolder instead.`
+      );
+    }
+    const key = normalizeForComparison(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(resolved);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const payload = JSON.stringify(normalized);
+  const existing = await ctx.db
+    .select()
+    .from(appSettings)
+    .where(eq(appSettings.key, LOCAL_ROOTS_SETTING_KEY))
+    .get();
+
+  if (existing) {
+    await ctx.db
+      .update(appSettings)
+      .set({ value: payload, updatedAt: now })
+      .where(eq(appSettings.key, LOCAL_ROOTS_SETTING_KEY))
+      .run();
+  } else {
+    await ctx.db
+      .insert(appSettings)
+      .values({ key: LOCAL_ROOTS_SETTING_KEY, value: payload, updatedAt: now })
+      .run();
+  }
+
+  return getLocalFileRootsConfig(ctx);
+}
+
+export async function getLocalFileRootsConfig(ctx: DbContext): Promise<LocalFileRootsConfig> {
+  const envRoots = parseEnvAllowedRoots();
+  const configuredRoots = await getConfiguredLocalRoots(ctx);
+  const seen = new Set<string>();
+  const effectiveRoots: LocalAllowedRootEntry[] = [];
+
+  const pushEntry = (dirPath: string, source: 'env' | 'settings') => {
+    const key = normalizeForComparison(dirPath);
+    if (seen.has(key)) return;
+    seen.add(key);
+    let exists = false;
+    try {
+      exists = fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
+    } catch {
+      exists = false;
+    }
+    effectiveRoots.push({ path: dirPath, exists, source });
+  };
+
+  for (const r of envRoots) pushEntry(r, 'env');
+  for (const r of configuredRoots) pushEntry(r, 'settings');
+
+  return {
+    configuredRoots,
+    envRoots,
+    effectiveRoots,
+    maxFileMb: Math.round(getMaxLocalFileBytes() / (1024 * 1024)),
+  };
+}
+
+export interface LocalFileInspectionResult {
+  ok: boolean;
+  exists: boolean;
+  resolvedPath: string;
+  matchedRoot: string | null;
+  fileName: string;
+  sizeBytes: number;
+  mimeType: string;
+  error?: string;
+}
+
+export async function inspectLocalFilePath(
+  ctx: DbContext,
+  rawInputPath: string
+): Promise<LocalFileInspectionResult> {
+  const cleaned = stripSurroundingQuotes(rawInputPath || '');
+  if (!cleaned) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: '',
+      matchedRoot: null,
+      fileName: '',
+      sizeBytes: 0,
+      mimeType: 'application/octet-stream',
+      error: 'Local file path is empty',
+    };
+  }
+  if (cleaned.includes('\0')) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: '',
+      matchedRoot: null,
+      fileName: '',
+      sizeBytes: 0,
+      mimeType: 'application/octet-stream',
+      error: 'Local file path contains invalid characters',
+    };
+  }
+
+  const rootsCfg = await getLocalFileRootsConfig(ctx);
+  const roots = rootsCfg.effectiveRoots.map((r) => r.path);
+  if (roots.length === 0) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: '',
+      matchedRoot: null,
+      fileName: path.basename(cleaned),
+      sizeBytes: 0,
+      mimeType: inferMimeType(cleaned),
+      error:
+        'No Allowed Local Folders configured yet. Add your folder path (e.g. D:\\LegalAdviceFiles) in the Local Path settings box or set LOCAL_FILES_ALLOWED_DIRS.',
+    };
+  }
+
+  const maxBytes = getMaxLocalFileBytes();
+  let candidatePath: string | null = null;
+  let matchedRoot: string | null = null;
+
+  if (path.isAbsolute(cleaned)) {
+    const resolvedAbs = path.resolve(cleaned);
+    for (const root of roots) {
+      if (isPathInsideRoot(resolvedAbs, root)) {
+        candidatePath = resolvedAbs;
+        matchedRoot = root;
+        break;
+      }
+    }
+    if (!candidatePath || !matchedRoot) {
+      return {
+        ok: false,
+        exists: false,
+        resolvedPath: resolvedAbs,
+        matchedRoot: null,
+        fileName: path.basename(resolvedAbs),
+        sizeBytes: 0,
+        mimeType: inferMimeType(resolvedAbs),
+        error: `Access denied: "${resolvedAbs}" is outside Allowed Local Folders (${roots.join(', ')})`,
+      };
+    }
+  } else {
+    // Relative path: resolve safely against each allowed root in order, picking the first existing file
+    let firstValidCandidate: { resolved: string; root: string } | null = null;
+    for (const root of roots) {
+      const resolvedRel = path.resolve(root, cleaned);
+      if (!isPathInsideRoot(resolvedRel, root)) {
+        continue; // blocks ../../ traversal escape
+      }
+      if (!firstValidCandidate) {
+        firstValidCandidate = { resolved: resolvedRel, root };
+      }
+      if (fs.existsSync(resolvedRel)) {
+        candidatePath = resolvedRel;
+        matchedRoot = root;
+        break;
+      }
+    }
+    if (!candidatePath && firstValidCandidate) {
+      candidatePath = firstValidCandidate.resolved;
+      matchedRoot = firstValidCandidate.root;
+    }
+    if (!candidatePath || !matchedRoot) {
+      return {
+        ok: false,
+        exists: false,
+        resolvedPath: '',
+        matchedRoot: null,
+        fileName: path.basename(cleaned),
+        sizeBytes: 0,
+        mimeType: inferMimeType(cleaned),
+        error: `Access denied: relative path "${cleaned}" escapes Allowed Local Folders`,
+      };
+    }
+  }
+
+  if (isSensitiveAppFile(candidatePath)) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: candidatePath,
+      matchedRoot,
+      fileName: path.basename(candidatePath),
+      sizeBytes: 0,
+      mimeType: inferMimeType(candidatePath),
+      error: `Access denied: reading protected application file "${path.basename(candidatePath)}" is blocked`,
+    };
+  }
+
+  if (!fs.existsSync(candidatePath)) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: candidatePath,
+      matchedRoot,
+      fileName: path.basename(candidatePath),
+      sizeBytes: 0,
+      mimeType: inferMimeType(candidatePath),
+      error: `Local file not found on disk: "${candidatePath}"`,
+    };
+  }
+
+  // Symlink escape protection: verify canonical realpath stays inside canonical realpath of root
+  try {
+    const realFile = fs.realpathSync(candidatePath);
+    const realRoot = fs.existsSync(matchedRoot) ? fs.realpathSync(matchedRoot) : matchedRoot;
+    if (!isPathInsideRoot(realFile, realRoot)) {
+      return {
+        ok: false,
+        exists: true,
+        resolvedPath: candidatePath,
+        matchedRoot,
+        fileName: path.basename(candidatePath),
+        sizeBytes: 0,
+        mimeType: inferMimeType(candidatePath),
+        error: `Access denied: symlink "${candidatePath}" resolves outside Allowed Local Folder "${matchedRoot}"`,
+      };
+    }
+    if (isSensitiveAppFile(realFile)) {
+      return {
+        ok: false,
+        exists: true,
+        resolvedPath: candidatePath,
+        matchedRoot,
+        fileName: path.basename(candidatePath),
+        sizeBytes: 0,
+        mimeType: inferMimeType(candidatePath),
+        error: `Access denied: symlink points to protected application file`,
+      };
+    }
+    const stat = fs.statSync(realFile);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        exists: true,
+        resolvedPath: candidatePath,
+        matchedRoot,
+        fileName: path.basename(candidatePath),
+        sizeBytes: 0,
+        mimeType: 'application/octet-stream',
+        error: `Path "${candidatePath}" is a directory, not a file`,
+      };
+    }
+    if (stat.size > maxBytes) {
+      return {
+        ok: false,
+        exists: true,
+        resolvedPath: candidatePath,
+        matchedRoot,
+        fileName: path.basename(candidatePath),
+        sizeBytes: stat.size,
+        mimeType: inferMimeType(candidatePath),
+        error: `Local file "${path.basename(candidatePath)}" (${(stat.size / (1024 * 1024)).toFixed(2)} MB) exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
+      };
+    }
+    return {
+      ok: true,
+      exists: true,
+      resolvedPath: realFile,
+      matchedRoot,
+      fileName: path.basename(candidatePath),
+      sizeBytes: stat.size,
+      mimeType: inferMimeType(candidatePath),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      exists: false,
+      resolvedPath: candidatePath,
+      matchedRoot,
+      fileName: path.basename(candidatePath),
+      sizeBytes: 0,
+      mimeType: inferMimeType(candidatePath),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function readSafeLocalFile(
+  ctx: DbContext,
+  rawInputPath: string
+): Promise<{
+  resolvedPath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  buffer: Buffer;
+}> {
+  const inspected = await inspectLocalFilePath(ctx, rawInputPath);
+  if (!inspected.ok || !inspected.exists) {
+    throw new Error(inspected.error || `Cannot read local file "${rawInputPath}"`);
+  }
+  const buffer = fs.readFileSync(inspected.resolvedPath);
+  return {
+    resolvedPath: inspected.resolvedPath,
+    fileName: inspected.fileName,
+    mimeType: inspected.mimeType,
+    sizeBytes: buffer.length,
+    buffer,
+  };
 }

@@ -28,6 +28,7 @@ import {
   Download,
   Eye,
   FileUp,
+  FolderKanban,
   GitBranch,
   History,
   KeyRound,
@@ -74,9 +75,12 @@ import {
   type ExecutionMode,
   type ExecutionSummary,
   type FieldMapperConfig,
+  type FieldMapperInputPort,
   type GraphValidationIssue,
+  type MapperTableInput,
   type MappingPreset,
   type NodeType,
+  type Project,
   type TriggerType,
   type UserAccount,
   type Workflow,
@@ -106,6 +110,10 @@ import { ExecutionDrawer, type LiveTraceEvent } from './components/ExecutionDraw
 import { CurrentTasksMenu, formatTriggerBadge } from './components/CurrentTasksMenu';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
+import {
+  getProjectColorStyle,
+  ProjectManagerModal,
+} from './components/ProjectManagerModal';
 import {
   GroupToComponentModal,
   type GroupComponentResult,
@@ -297,6 +305,119 @@ function resolveEdgePortLabel(
   return sourceHandle;
 }
 
+const MAPPER_PORT_COLORS = ['emerald', 'violet', 'sky', 'amber', 'cyan', 'fuchsia', 'indigo', 'rose'];
+
+function deriveMapperPortFromSource(
+  srcNode: Node<CanvasNodeData> | undefined,
+  existingPorts: FieldMapperInputPort[]
+): FieldMapperInputPort {
+  const usedIds = new Set(existingPorts.map((p) => p.id));
+  let rawLabel = '';
+  if (srcNode?.data.nodeType === 'excel_input') {
+    const fn = String((srcNode.data.config as { fileName?: string })?.fileName ?? '').trim();
+    if (fn) {
+      rawLabel = fn.replace(/\.(csv|tsv|xlsx|xls)$/i, '').trim();
+    }
+  }
+  if (!rawLabel) {
+    rawLabel = srcNode?.data.label?.trim() || `Table ${existingPorts.length + 1}`;
+  }
+  const baseSlug = rawLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9ก-๙]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24) || `table_${existingPorts.length + 1}`;
+  let portId = baseSlug;
+  let suffix = 2;
+  while (usedIds.has(portId)) {
+    portId = `${baseSlug}_${suffix}`;
+    suffix += 1;
+  }
+  return {
+    id: portId,
+    label: rawLabel.slice(0, 28),
+    description: '',
+    color: MAPPER_PORT_COLORS[existingPorts.length % MAPPER_PORT_COLORS.length],
+  };
+}
+
+function extractMapperTableFromNode(
+  srcNode: Node<CanvasNodeData> | undefined,
+  nodeOutputs: Record<string, unknown>,
+  edges: Edge[],
+  nodes: Node<CanvasNodeData>[]
+): { columns: string[]; rows: Record<string, unknown>[] } {
+  if (!srcNode) return { columns: [], rows: [] };
+  let resolvedNode: Node<CanvasNodeData> | undefined = srcNode;
+
+  // If Field Mapper sits directly inside a Loop, inspect the Loop's own input source
+  if (resolvedNode.data.nodeType === 'loop') {
+    const loopIn = edges.find((e) => e.target === resolvedNode!.id);
+    if (loopIn) {
+      resolvedNode = nodes.find((n) => n.id === loopIn.source) ?? resolvedNode;
+    }
+  }
+
+  if (resolvedNode.data.nodeType === 'excel_input') {
+    const cfg = resolvedNode.data.config as {
+      columns?: string[];
+      rows?: Record<string, unknown>[];
+    };
+    return { columns: cfg.columns ?? [], rows: cfg.rows ?? [] };
+  }
+
+  if (resolvedNode.data.nodeType === 'manual_form') {
+    const cfg = resolvedNode.data.config as {
+      mode?: string;
+      fields?: Array<{ name: string; value: string }>;
+      rawJson?: string;
+    };
+    if (cfg.mode === 'json') {
+      try {
+        const parsed = JSON.parse(cfg.rawJson ?? '{}') as Record<string, unknown>;
+        return { columns: Object.keys(parsed), rows: [parsed] };
+      } catch {
+        return { columns: [], rows: [] };
+      }
+    }
+    const row: Record<string, unknown> = {};
+    (cfg.fields ?? []).forEach((f) => {
+      if (f.name) row[f.name] = f.value;
+    });
+    return { columns: Object.keys(row), rows: [row] };
+  }
+
+  const out = nodeOutputs[resolvedNode.id];
+  if (!out || typeof out !== 'object') return { columns: [], rows: [] };
+  const o = out as Record<string, unknown>;
+  const rawArr = Array.isArray(o.rows)
+    ? o.rows
+    : Array.isArray(o.items)
+      ? o.items
+      : Array.isArray(o.body)
+        ? o.body
+        : o.body && typeof o.body === 'object' && Array.isArray((o.body as Record<string, unknown>).items)
+          ? (o.body as { items: unknown[] }).items
+          : o.body &&
+              typeof o.body === 'object' &&
+              (o.body as Record<string, unknown>).data &&
+              typeof (o.body as Record<string, unknown>).data === 'object' &&
+              Array.isArray(((o.body as { data: Record<string, unknown> }).data).items)
+            ? ((o.body as { data: { items: unknown[] } }).data).items
+            : o.item && typeof o.item === 'object' && !Array.isArray(o.item)
+              ? [o.item]
+              : o.body && typeof o.body === 'object' && !Array.isArray(o.body)
+                ? [o.body]
+                : [];
+  const liveRows = rawArr.filter(
+    (r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r))
+  );
+  const cols = Array.isArray(o.columns)
+    ? (o.columns as unknown[]).map(String)
+    : Array.from(new Set(liveRows.slice(0, 10).flatMap((r) => Object.keys(r))));
+  return { columns: cols, rows: liveRows };
+}
+
 function getDefaultTargetHandle(
   nodeType: NodeType,
   customNodeDef?: CustomNodeDefinition | null
@@ -474,6 +595,16 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
 
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedProjectFilter, setSelectedProjectFilter] = useState<string>(() => {
+    try {
+      return localStorage.getItem('api_ops_selected_project') || '__all__';
+    } catch {
+      return '__all__';
+    }
+  });
+  const [showProjectModal, setShowProjectModal] = useState(false);
+  const [movingWorkflowId, setMovingWorkflowId] = useState<string | null>(null);
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [customNodes, setCustomNodes] = useState<CustomNodeDefinition[]>([]);
   const [presets, setPresets] = useState<MappingPreset[]>([]);
@@ -748,9 +879,14 @@ export default function App() {
   }, []);
 
   const refreshCustomAndWorkflows = useCallback(async () => {
-    const [wfs, cns] = await Promise.all([api.listWorkflows(), api.listCustomNodes()]);
+    const [wfs, cns, projRes] = await Promise.all([
+      api.listWorkflows(),
+      api.listCustomNodes(),
+      api.listProjects(),
+    ]);
     setWorkflows(wfs);
     setCustomNodes(cns);
+    setProjects(projRes.items);
   }, []);
 
   const loadWorkflowIntoCanvas = useCallback(
@@ -1162,16 +1298,22 @@ export default function App() {
   ]);
 
   const loadWorkspaceData = useCallback(async () => {
-    const [conns, wfs, prs, cns] = await Promise.all([
+    const [conns, wfs, prs, cns, projRes] = await Promise.all([
       api.listConnections(),
       api.listWorkflows(),
       api.listPresets(),
       api.listCustomNodes(),
+      api.listProjects(),
     ]);
     setConnections(conns);
     setWorkflows(wfs);
     setPresets(prs);
     setCustomNodes(cns);
+    setProjects(projRes.items);
+    setSelectedProjectFilter((prev) => {
+      if (prev === '__all__' || prev === '__unassigned__') return prev;
+      return projRes.items.some((p) => p.id === prev) ? prev : '__all__';
+    });
     if (wfs.length > 0 && !activeWorkflowIdRef.current) {
       loadWorkflowIntoCanvas(wfs[0]);
     }
@@ -1198,20 +1340,34 @@ export default function App() {
     };
   }, [loadWorkspaceData]);
 
-  // Sync runtime badges and lock flag into React Flow node data
+  // Sync runtime badges, export download links, and lock flag into React Flow node data
   useEffect(() => {
     setNodes((prev) =>
-      prev.map((n) => ({
-        ...n,
-        draggable: !effectiveLocked,
-        data: {
-          ...n.data,
-          runtime: nodeRuntime[n.id],
-          isLocked: effectiveLocked,
-        },
-      }))
+      prev.map((n) => {
+        let exportDownload: { url: string; fileName: string } | null = null;
+        if (n.data.nodeType === 'export_excel') {
+          const out = nodeOutputs[n.id];
+          if (out && typeof out === 'object') {
+            const o = out as { downloadUrl?: unknown; fileName?: unknown; _dryRun?: unknown };
+            if (!o._dryRun && typeof o.downloadUrl === 'string' && typeof o.fileName === 'string' && o.fileName) {
+              exportDownload = { url: o.downloadUrl, fileName: o.fileName };
+            }
+          }
+        }
+        return {
+          ...n,
+          draggable: !effectiveLocked,
+          data: {
+            ...n.data,
+            runtime: nodeRuntime[n.id],
+            exportDownload,
+            onNotify: showToast,
+            isLocked: effectiveLocked,
+          },
+        };
+      })
     );
-  }, [nodeRuntime, effectiveLocked, setNodes]);
+  }, [nodeRuntime, nodeOutputs, effectiveLocked, setNodes]);
 
   const handleOpenComponentSubgraph = useCallback(
     (compId: string) => {
@@ -2022,6 +2178,7 @@ export default function App() {
       connectSucceededRef.current = true;
       pushUndoSnapshot();
       const srcNode = nodesRef.current.find((n) => n.id === connection.source);
+      const targetNode = nodesRef.current.find((n) => n.id === connection.target);
       const label = resolveEdgePortLabel(connection.sourceHandle, srcNode, customNodeById);
       const stroke = resolveEdgeSemanticColor(
         { sourceHandle: connection.sourceHandle },
@@ -2029,10 +2186,99 @@ export default function App() {
         customNodeById
       );
 
+      let finalTargetHandle = connection.targetHandle ?? null;
+
+      // Auto-create named input ports when wiring onto Field Mapper's `+ CSV` handle or adding a 2nd CSV input
+      if (targetNode?.data.nodeType === 'field_mapper') {
+        const fmCfg = (targetNode.data.config ?? {}) as Partial<FieldMapperConfig>;
+        const existingPorts: FieldMapperInputPort[] = Array.isArray(fmCfg.inputPorts)
+          ? [...fmCfg.inputPorts]
+          : [];
+        const existingIncoming = edgesRef.current.filter((e) => e.target === targetNode.id);
+
+        const wantsAutoPort =
+          finalTargetHandle === '__add_port__' ||
+          (existingPorts.length === 0 && existingIncoming.length > 0) ||
+          (existingPorts.length > 0 && !finalTargetHandle);
+
+        if (wantsAutoPort) {
+          let nextPorts = [...existingPorts];
+          let nextPrimaryPortId = fmCfg.primaryPortId;
+          const edgeUpdates = new Map<string, string>();
+
+          // Migrate existing legacy unnamed incoming edges into named ports first
+          if (nextPorts.length === 0 && existingIncoming.length > 0) {
+            for (const oldEdge of existingIncoming) {
+              const oldSrc = nodesRef.current.find((n) => n.id === oldEdge.source);
+              const migratedPort = deriveMapperPortFromSource(oldSrc, nextPorts);
+              nextPorts.push(migratedPort);
+              if (!nextPrimaryPortId) nextPrimaryPortId = migratedPort.id;
+              edgeUpdates.set(oldEdge.id, migratedPort.id);
+            }
+          }
+
+          if (existingPorts.length > 0 && !finalTargetHandle) {
+            // If user dropped on node body without specific handle, pick first unwired port if available
+            const wiredHandles = new Set(existingIncoming.map((e) => e.targetHandle).filter(Boolean));
+            const openPort = nextPorts.find((p) => !wiredHandles.has(p.id));
+            if (openPort) {
+              finalTargetHandle = openPort.id;
+            }
+          }
+
+          if (!finalTargetHandle || finalTargetHandle === '__add_port__') {
+            const newPort = deriveMapperPortFromSource(srcNode, nextPorts);
+            nextPorts = [...nextPorts, newPort];
+            if (!nextPrimaryPortId) nextPrimaryPortId = newPort.id;
+            finalTargetHandle = newPort.id;
+          }
+
+          setNodes((prev) =>
+            prev.map((n) =>
+              n.id === targetNode.id
+                ? {
+                    ...n,
+                    data: {
+                      ...n.data,
+                      config: {
+                        ...fmCfg,
+                        inputPorts: nextPorts,
+                        primaryPortId: nextPrimaryPortId,
+                      },
+                    },
+                  }
+                : n
+            )
+          );
+
+          setEdges((eds) => {
+            const migrated =
+              edgeUpdates.size > 0
+                ? eds.map((e) =>
+                    edgeUpdates.has(e.id) ? { ...e, targetHandle: edgeUpdates.get(e.id) } : e
+                  )
+                : eds;
+            return addEdge(
+              {
+                ...connection,
+                targetHandle: finalTargetHandle,
+                label,
+                markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
+                style: { stroke, strokeWidth: 2 },
+              },
+              migrated
+            );
+          });
+          setDirty(true);
+          return;
+        }
+      }
+
       setEdges((eds) =>
         addEdge(
           {
             ...connection,
+            targetHandle: finalTargetHandle,
             label,
             markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
             style: { stroke, strokeWidth: 2 },
@@ -2042,7 +2288,7 @@ export default function App() {
       );
       setDirty(true);
     },
-    [customNodeById, effectiveLocked, pushUndoSnapshot, setEdges]
+    [customNodeById, effectiveLocked, pushUndoSnapshot, setEdges, setNodes]
   );
 
   const handleAddNode = useCallback(
@@ -2369,12 +2615,69 @@ export default function App() {
     ]
   );
 
+  const projectById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+
+  const { workflowCountByProject, unassignedWorkflowCount } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let unassigned = 0;
+    for (const wf of workflows) {
+      if (wf.projectId && projectById.has(wf.projectId)) {
+        counts[wf.projectId] = (counts[wf.projectId] ?? 0) + 1;
+      } else {
+        unassigned += 1;
+      }
+    }
+    return { workflowCountByProject: counts, unassignedWorkflowCount: unassigned };
+  }, [projectById, workflows]);
+
+  const activeDefaultProjectId =
+    selectedProjectFilter !== '__all__' &&
+    selectedProjectFilter !== '__unassigned__' &&
+    projectById.has(selectedProjectFilter)
+      ? selectedProjectFilter
+      : null;
+
+  const filteredWorkflows = useMemo(() => {
+    const q = workflowSearch.trim().toLowerCase();
+    return workflows.filter((wf) => {
+      if (selectedProjectFilter === '__unassigned__') {
+        if (wf.projectId) return false;
+      } else if (selectedProjectFilter !== '__all__') {
+        if (wf.projectId !== selectedProjectFilter) return false;
+      }
+      if (q && !wf.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [selectedProjectFilter, workflowSearch, workflows]);
+
+  const handleSelectProjectFilter = useCallback((next: string) => {
+    setSelectedProjectFilter(next);
+    try {
+      localStorage.setItem('api_ops_selected_project', next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleMoveWorkflowToProject = async (workflowId: string, nextProjectId: string | null) => {
+    try {
+      const updated = await api.updateWorkflow(workflowId, { projectId: nextProjectId });
+      setWorkflows((prev) => prev.map((w) => (w.id === workflowId ? updated : w)));
+      setMovingWorkflowId(null);
+      const targetName = nextProjectId ? (projectById.get(nextProjectId)?.name ?? 'Project') : 'Unassigned';
+      showToast(`Moved "${updated.name}" → ${targetName}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to move workflow', 'error');
+    }
+  };
+
   const handleSubmitCreateWorkflow = async (rawName?: string) => {
     const cleanName = (rawName ?? newWorkflowNameInput).trim();
     if (!cleanName) return;
     try {
       const created = await api.createWorkflow({
         name: cleanName,
+        projectId: activeDefaultProjectId,
         defaultEnv: activeEnv,
         graph: { nodes: [], edges: [] },
       });
@@ -2482,80 +2785,121 @@ export default function App() {
     return [];
   }, [codeNode, edges, nodeOutputs, nodes]);
 
-  // Extract source Excel/Form/Code/HTTP/Loop columns & rows for FieldMapperModal
-  const mapperSourceData = useMemo(() => {
-    if (!mapperNode) return { columns: [] as string[], rows: [] as Record<string, unknown>[] };
-    const extractFromOutput = (out: unknown): Record<string, unknown>[] => {
-      if (!out || typeof out !== 'object') return [];
-      const o = out as Record<string, unknown>;
-      const rawArr = Array.isArray(o.rows)
-        ? o.rows
-        : Array.isArray(o.items)
-          ? o.items
-          : Array.isArray(o.body)
-            ? o.body
-            : o.body && typeof o.body === 'object' && Array.isArray((o.body as Record<string, unknown>).items)
-              ? ((o.body as { items: unknown[] }).items)
-              : o.body &&
-                  typeof o.body === 'object' &&
-                  (o.body as Record<string, unknown>).data &&
-                  typeof (o.body as Record<string, unknown>).data === 'object' &&
-                  Array.isArray(((o.body as { data: Record<string, unknown> }).data).items)
-                ? (((o.body as { data: { items: unknown[] } }).data).items)
-                : o.item && typeof o.item === 'object' && !Array.isArray(o.item)
-                  ? [o.item]
-                  : o.body && typeof o.body === 'object' && !Array.isArray(o.body)
-                    ? [o.body]
-                    : [];
-      return rawArr.filter(
-        (r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r))
-      );
-    };
+  // Build multi-port source tables for any Field Mapper node (used by both FieldMapperModal and NodeInspector)
+  const buildMapperSourceTables = useCallback(
+    (targetNode: Node<CanvasNodeData> | null): Record<string, MapperTableInput> => {
+      if (!targetNode || targetNode.data.nodeType !== 'field_mapper') return {};
+      const fmCfg = (targetNode.data.config ?? {}) as Partial<FieldMapperConfig>;
+      const ports: FieldMapperInputPort[] = Array.isArray(fmCfg.inputPorts) ? fmCfg.inputPorts : [];
+      const tables: Record<string, MapperTableInput> = {};
 
-    const incoming = edges.find((e) => e.target === mapperNode.id);
-    let srcNode = incoming ? nodes.find((n) => n.id === incoming.source) : null;
-    if (!srcNode) return { columns: [], rows: [] };
-
-    // If Field Mapper sits directly inside a Loop, inspect the Loop's own input source
-    if (srcNode.data.nodeType === 'loop') {
-      const loopIn = edges.find((e) => e.target === srcNode!.id);
-      if (loopIn) {
-        srcNode = nodes.find((n) => n.id === loopIn.source) ?? srcNode;
+      for (const p of ports) {
+        tables[p.id] = {
+          portId: p.id,
+          label: p.label || p.id,
+          columns: [],
+          rows: [],
+        };
       }
-    }
 
-    if (srcNode.data.nodeType === 'excel_input') {
-      const cfg = srcNode.data.config as { columns?: string[]; rows?: Record<string, unknown>[] };
-      return { columns: cfg.columns ?? [], rows: cfg.rows ?? [] };
-    }
-    if (srcNode.data.nodeType === 'manual_form') {
-      const cfg = srcNode.data.config as {
-        mode?: string;
-        fields?: Array<{ name: string; value: string }>;
-        rawJson?: string;
-      };
-      if (cfg.mode === 'json') {
-        try {
-          const parsed = JSON.parse(cfg.rawJson ?? '{}') as Record<string, unknown>;
-          return { columns: Object.keys(parsed), rows: [parsed] };
-        } catch {
-          return { columns: [], rows: [] };
+      const incoming = edges.filter((e) => e.target === targetNode.id);
+      for (const edge of incoming) {
+        const srcNode = nodes.find((n) => n.id === edge.source);
+        const extracted = extractMapperTableFromNode(srcNode, nodeOutputs, edges, nodes);
+        const targetPortId =
+          (edge.targetHandle && edge.targetHandle !== '__add_port__'
+            ? edge.targetHandle
+            : undefined) ??
+          fmCfg.primaryPortId ??
+          ports[0]?.id ??
+          'default';
+        const portMeta = ports.find((p) => p.id === targetPortId);
+        const fallbackLabel =
+          portMeta?.label ||
+          (srcNode?.data.nodeType === 'excel_input'
+            ? String((srcNode.data.config as { fileName?: string })?.fileName ?? '')
+                .replace(/\.(csv|tsv|xlsx|xls)$/i, '')
+                .trim()
+            : '') ||
+          srcNode?.data.label ||
+          targetPortId;
+
+        const existing = tables[targetPortId];
+        if (existing) {
+          existing.rows = [...existing.rows, ...extracted.rows];
+          existing.columns = Array.from(new Set([...existing.columns, ...extracted.columns]));
+        } else {
+          tables[targetPortId] = {
+            portId: targetPortId,
+            label: fallbackLabel,
+            columns: extracted.columns,
+            rows: extracted.rows,
+          };
         }
       }
-      const row: Record<string, unknown> = {};
-      (cfg.fields ?? []).forEach((f) => {
-        if (f.name) row[f.name] = f.value;
-      });
-      return { columns: Object.keys(row), rows: [row] };
-    }
+      return tables;
+    },
+    [edges, nodeOutputs, nodes]
+  );
 
-    const liveRows = extractFromOutput(nodeOutputs[srcNode.id]);
-    if (liveRows.length > 0) {
-      const cols = Array.from(new Set(liveRows.slice(0, 5).flatMap((r) => Object.keys(r))));
-      return { columns: cols, rows: liveRows };
-    }
-    return { columns: [], rows: [] };
-  }, [edges, mapperNode, nodeOutputs, nodes]);
+  const mapperSourceTables = useMemo(
+    () => buildMapperSourceTables(mapperNode),
+    [buildMapperSourceTables, mapperNode]
+  );
+
+  const selectedMapperSourceTables = useMemo(
+    () => (selectedNode?.data.nodeType === 'field_mapper' ? buildMapperSourceTables(selectedNode) : {}),
+    [buildMapperSourceTables, selectedNode]
+  );
+
+  const handleRemoveMapperPort = useCallback(
+    (nodeId: string, portId: string) => {
+      if (effectiveLocked) return;
+      pushUndoSnapshot();
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          const fmCfg = (n.data.config ?? {}) as Partial<FieldMapperConfig>;
+          const nextPorts = (fmCfg.inputPorts ?? []).filter((p) => p.id !== portId);
+          const nextPrimary =
+            fmCfg.primaryPortId === portId ? nextPorts[0]?.id : fmCfg.primaryPortId;
+          const nextArrayMappings = (fmCfg.arrayMappings ?? []).filter(
+            (a) => a.childPortId !== portId
+          );
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              config: {
+                ...fmCfg,
+                inputPorts: nextPorts,
+                primaryPortId: nextPrimary,
+                arrayMappings: nextArrayMappings,
+              },
+            },
+          };
+        })
+      );
+      setEdges((prev) =>
+        prev.filter((e) => !(e.target === nodeId && e.targetHandle === portId))
+      );
+      setDirty(true);
+    },
+    [effectiveLocked, pushUndoSnapshot, setEdges, setNodes]
+  );
+
+  // Extract primary source columns & rows for FieldMapperModal (backward-compatible single-input fallback)
+  const mapperSourceData = useMemo(() => {
+    if (!mapperNode) return { columns: [] as string[], rows: [] as Record<string, unknown>[] };
+    const fmCfg = (mapperNode.data.config ?? {}) as Partial<FieldMapperConfig>;
+    const primaryId = fmCfg.primaryPortId || fmCfg.inputPorts?.[0]?.id || 'default';
+    const primaryTbl =
+      mapperSourceTables[primaryId] ?? Object.values(mapperSourceTables)[0];
+    return {
+      columns: primaryTbl?.columns ?? [],
+      rows: primaryTbl?.rows ?? [],
+    };
+  }, [mapperNode, mapperSourceTables]);
 
   const upstreamAnalysis = useMemo(
     () =>
@@ -3048,6 +3392,8 @@ export default function App() {
       ) : pageTab === 'audit' ? (
         <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-slate-500">Loading Audit Logs...</div>}>
           <AuditLogsPage
+            projects={projects}
+            initialProjectFilter={selectedProjectFilter}
             onRetryFailedFromAudit={(ex) => void handleRetryFromAudit(ex)}
             onResumeIncompleteFromAudit={(ex) => void handleResumeFromAudit(ex)}
           />
@@ -3068,32 +3414,69 @@ export default function App() {
           {/* Left Sidebar: Saved Workflows + Searchable Grouped Node & Component Palette */}
           {!sidebarCollapsed && (
             <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900/80">
-              {/* Workflows list */}
-              <div className="flex max-h-44 flex-col border-b border-slate-800 p-2.5">
+              {/* Project Switcher & Workflows list */}
+              <div className="flex max-h-60 flex-col border-b border-slate-800 p-2.5">
+                <div className="mb-2 flex items-center gap-1">
+                  <div className="relative flex min-w-0 flex-1 items-center rounded-lg border border-slate-800 bg-slate-950 px-2 py-1">
+                    {activeDefaultProjectId ? (
+                      <span
+                        className={`mr-1.5 h-2 w-2 shrink-0 rounded-full ${
+                          getProjectColorStyle(projectById.get(activeDefaultProjectId)?.color).dot
+                        }`}
+                      />
+                    ) : (
+                      <FolderKanban className="mr-1.5 h-3 w-3 shrink-0 text-indigo-400" />
+                    )}
+                    <select
+                      value={selectedProjectFilter}
+                      onChange={(e) => handleSelectProjectFilter(e.target.value)}
+                      title="Filter workflows by Project"
+                      className="min-w-0 flex-1 bg-slate-950 text-[11px] font-semibold text-slate-100 outline-none"
+                    >
+                      <option value="__all__">All Projects ({workflows.length})</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({workflowCountByProject[p.id] ?? 0})
+                        </option>
+                      ))}
+                      <option value="__unassigned__">
+                        Unassigned ({unassignedWorkflowCount})
+                      </option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowProjectModal(true)}
+                    title="Manage Projects (Create, Rename, Delete)"
+                    className="shrink-0 rounded-lg border border-slate-800 bg-slate-950 p-1.5 text-slate-400 transition hover:border-indigo-500/50 hover:text-indigo-300"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleSidebar}
+                    title="Collapse Sidebar"
+                    className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  >
+                    <PanelLeftClose className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
                 <div className="mb-1.5 flex items-center justify-between gap-1">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                    Workflows ({workflows.length})
+                    Workflows ({filteredWorkflows.length}
+                    {selectedProjectFilter !== '__all__' ? `/${workflows.length}` : ''})
                   </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNewWorkflowNameInput('New API Pipeline');
-                        setCreatingWorkflowInline((v) => !v);
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-600/35"
-                    >
-                      <Plus className="h-3 w-3" /> New
-                    </button>
-                    <button
-                      type="button"
-                      onClick={toggleSidebar}
-                      title="Collapse Sidebar"
-                      className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                    >
-                      <PanelLeftClose className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewWorkflowNameInput('New API Pipeline');
+                      setCreatingWorkflowInline((v) => !v);
+                    }}
+                    className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-600/35"
+                  >
+                    <Plus className="h-3 w-3" /> New
+                  </button>
                 </div>
 
                 {creatingWorkflowInline && (
@@ -3139,90 +3522,154 @@ export default function App() {
                   />
                 )}
                 <div className="space-y-0.5 overflow-y-auto">
-                  {workflows
-                    .filter(
-                      (wf) =>
-                        !workflowSearch.trim() ||
-                        wf.name.toLowerCase().includes(workflowSearch.toLowerCase())
-                    )
-                    .map((wf) => (
-                      <div
-                        key={wf.id}
-                        onClick={() => loadWorkflowIntoCanvas(wf)}
-                        className={`group flex cursor-pointer items-center justify-between rounded-lg border px-2 py-1 text-xs transition ${
-                          wf.id === activeWorkflowId
-                            ? 'border-indigo-500/60 bg-indigo-500/15 text-white'
-                            : 'border-transparent text-slate-300 hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {wf.reviewStatus === 'pending_review' && (
-                            <span
-                              title="AI Draft — Pending Human Review"
-                              className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
-                            />
-                          )}
-                          <span className="truncate font-medium">{wf.name}</span>
-                        </div>
-                        <div
-                          className={`shrink-0 items-center gap-1 ${
-                            confirmDeleteWorkflowId === wf.id ? 'flex' : 'hidden group-hover:flex'
-                          }`}
-                        >
-                          {confirmDeleteWorkflowId === wf.id ? (
-                            <>
-                              <button
-                                type="button"
-                                title="Confirm Delete"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteWorkflow(wf.id);
-                                }}
-                                className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+                  {filteredWorkflows.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-800 px-2 py-3 text-center text-[11px] text-slate-500">
+                      {workflowSearch.trim()
+                        ? 'No matching workflows'
+                        : 'No workflows in this project yet'}
+                    </div>
+                  ) : (
+                    filteredWorkflows.map((wf) => {
+                      const wfProj = wf.projectId ? projectById.get(wf.projectId) : undefined;
+                      const wfProjStyle = wfProj ? getProjectColorStyle(wfProj.color) : null;
+                      return (
+                        <div key={wf.id} className="space-y-1">
+                          <div
+                            onClick={() => loadWorkflowIntoCanvas(wf)}
+                            className={`group flex cursor-pointer items-center justify-between rounded-lg border px-2 py-1 text-xs transition ${
+                              wf.id === activeWorkflowId
+                                ? 'border-indigo-500/60 bg-indigo-500/15 text-white'
+                                : 'border-transparent text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {wf.reviewStatus === 'pending_review' && (
+                                <span
+                                  title="AI Draft — Pending Human Review"
+                                  className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+                                />
+                              )}
+                              {selectedProjectFilter === '__all__' && wfProj && wfProjStyle && (
+                                <span
+                                  title={`Project: ${wfProj.name}`}
+                                  className={`h-2 w-2 shrink-0 rounded-full ${wfProjStyle.dot}`}
+                                />
+                              )}
+                              <span className="truncate font-medium">{wf.name}</span>
+                            </div>
+                            <div
+                              className={`shrink-0 items-center gap-1 ${
+                                confirmDeleteWorkflowId === wf.id || movingWorkflowId === wf.id
+                                  ? 'flex'
+                                  : 'hidden group-hover:flex'
+                              }`}
+                            >
+                              {confirmDeleteWorkflowId === wf.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    title="Confirm Delete"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDeleteWorkflow(wf.id);
+                                    }}
+                                    className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+                                  >
+                                    Del?
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Cancel"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmDeleteWorkflowId(null);
+                                    }}
+                                    className="rounded bg-slate-700 px-1 py-0.5 text-[10px] text-slate-200 hover:bg-slate-600"
+                                  >
+                                    ✕
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    title="Move to Project"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setMovingWorkflowId((prev) => (prev === wf.id ? null : wf.id));
+                                    }}
+                                    className={`rounded p-0.5 ${
+                                      movingWorkflowId === wf.id
+                                        ? 'bg-indigo-600/30 text-indigo-300'
+                                        : 'text-slate-400 hover:text-indigo-300'
+                                    }`}
+                                  >
+                                    <FolderKanban className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Duplicate"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDuplicateWorkflow(wf.id);
+                                    }}
+                                    className="rounded p-0.5 text-slate-400 hover:text-white"
+                                  >
+                                    <Copy className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Delete"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmDeleteWorkflowId(wf.id);
+                                    }}
+                                    className="rounded p-0.5 text-slate-400 hover:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {movingWorkflowId === wf.id && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-slate-950 px-2 py-1 text-[10px]"
+                            >
+                              <span className="shrink-0 text-slate-400">Project:</span>
+                              <select
+                                autoFocus
+                                value={wf.projectId ?? ''}
+                                onChange={(e) =>
+                                  void handleMoveWorkflowToProject(
+                                    wf.id,
+                                    e.target.value ? e.target.value : null
+                                  )
+                                }
+                                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[10px] text-slate-100 outline-none"
                               >
-                                Del?
-                              </button>
+                                <option value="">Unassigned</option>
+                                {projects.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}
+                                  </option>
+                                ))}
+                              </select>
                               <button
                                 type="button"
-                                title="Cancel"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmDeleteWorkflowId(null);
-                                }}
-                                className="rounded bg-slate-700 px-1 py-0.5 text-[10px] text-slate-200 hover:bg-slate-600"
-                              >
-                                ✕
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                title="Duplicate"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDuplicateWorkflow(wf.id);
-                                }}
+                                onClick={() => setMovingWorkflowId(null)}
                                 className="rounded p-0.5 text-slate-400 hover:text-white"
                               >
-                                <Copy className="h-3 w-3" />
+                                <X className="h-3 w-3" />
                               </button>
-                              <button
-                                type="button"
-                                title="Delete"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmDeleteWorkflowId(wf.id);
-                                }}
-                                className="rounded p-0.5 text-slate-400 hover:text-rose-400"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </>
+                            </div>
                           )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
@@ -3707,6 +4154,48 @@ export default function App() {
                         title="Click to rename workflow"
                         className="min-w-[140px] max-w-sm flex-1 truncate rounded-md border border-transparent bg-transparent px-2 py-0.5 text-xs font-bold text-white outline-none transition hover:border-slate-700 hover:bg-slate-950/60 focus:border-indigo-500 focus:bg-slate-950 disabled:cursor-default disabled:hover:border-transparent"
                       />
+                      {(() => {
+                        const wfProj = activeWorkflowObj?.projectId
+                          ? projectById.get(activeWorkflowObj.projectId)
+                          : undefined;
+                        const style = wfProj ? getProjectColorStyle(wfProj.color) : null;
+                        return (
+                          <div
+                            className={`hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold md:inline-flex ${
+                              style
+                                ? style.badge
+                                : 'border-slate-800 bg-slate-950 text-slate-400'
+                            }`}
+                          >
+                            {style ? (
+                              <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                            ) : (
+                              <FolderKanban className="h-2.5 w-2.5 text-slate-500" />
+                            )}
+                            <select
+                              value={activeWorkflowObj?.projectId ?? ''}
+                              disabled={effectiveLocked}
+                              onChange={(e) =>
+                                void handleMoveWorkflowToProject(
+                                  activeWorkflowId,
+                                  e.target.value ? e.target.value : null
+                                )
+                              }
+                              title="Assign workflow to Project"
+                              className="max-w-[130px] bg-transparent outline-none disabled:cursor-default"
+                            >
+                              <option value="" className="bg-slate-900 text-slate-300">
+                                Unassigned
+                              </option>
+                              {projects.map((p) => (
+                                <option key={p.id} value={p.id} className="bg-slate-900 text-slate-100">
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })()}
                       <span className="hidden shrink-0 rounded-full border border-slate-800 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
                         {nodes.length} nodes
                       </span>
@@ -4223,6 +4712,8 @@ export default function App() {
               connections={connections}
               customNodes={customNodes}
               upstreamAnalysis={upstreamAnalysis}
+              mapperSourceTables={selectedMapperSourceTables}
+              onRemoveMapperPort={(portId) => handleRemoveMapperPort(selectedNode.id, portId)}
               editingComponentPorts={
                 editingComponent
                   ? {
@@ -4326,6 +4817,8 @@ export default function App() {
             }}
             sourceColumns={mapperSourceData.columns}
             sourceRows={mapperSourceData.rows}
+            sourceTables={mapperSourceTables}
+            onRemovePort={(portId) => handleRemoveMapperPort(mapperNode.id, portId)}
             connections={connections}
             activeEnv={activeEnv}
             presets={presets}
@@ -4403,6 +4896,8 @@ export default function App() {
       <ImportWorkflowModal
         open={showImportModal}
         connections={connections}
+        projects={projects}
+        defaultProjectId={activeDefaultProjectId}
         onClose={() => setShowImportModal(false)}
         onImported={(wf, stats) => {
           void refreshCustomAndWorkflows().then(() => {
@@ -4413,6 +4908,22 @@ export default function App() {
               }`
             );
           });
+        }}
+      />
+
+      <ProjectManagerModal
+        open={showProjectModal}
+        projects={projects}
+        workflowCountByProject={workflowCountByProject}
+        onClose={() => setShowProjectModal(false)}
+        onNotify={showToast}
+        onChanged={async (opts) => {
+          await refreshCustomAndWorkflows();
+          if (opts?.selectProjectId) {
+            handleSelectProjectFilter(opts.selectProjectId);
+          } else if (opts?.deletedProjectId && selectedProjectFilter === opts.deletedProjectId) {
+            handleSelectProjectFilter('__all__');
+          }
         }}
       />
 

@@ -5,6 +5,8 @@ import { nanoid } from 'nanoid';
 import {
   analyzeLoopScopes,
   applyFieldMappings,
+  applyMultiTableFieldMappings,
+  buildExportTablesFromItems,
   CodeNodeConfigSchema,
   ComponentInputConfigSchema,
   ComponentOutputConfigSchema,
@@ -45,6 +47,7 @@ import {
   type ExecutionStreamEvent,
   type ExecutionSummary,
   type HttpRequestConfig,
+  type MapperTableInput,
   type SetFieldsConfig,
   type TriggerType,
   type WorkflowGraph,
@@ -66,11 +69,13 @@ import {
 import { buildParameterizedSql, executeSqlAgainstDatabase } from '../services/dbDriverService.js';
 import { runUserCode } from '../services/codeRunner.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
-import { generateExportReport } from '../services/excelService.js';
+import { generateDataExport, generateExportReport } from '../services/excelService.js';
 import {
   decodeBase64Payload,
   inferMimeType,
+  inspectLocalFilePath,
   MAX_UPLOAD_BYTES,
+  readSafeLocalFile,
   readUploadedFile,
 } from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
@@ -954,6 +959,58 @@ async function executeHttpRequestNode(
               mimeType: finalMime,
               sizeBytes: buffer.length,
             });
+          } else if (source === 'local_path') {
+            const resolvedLocalPath = resolveTemplateString(
+              field.localPath ?? '',
+              runtimeContext
+            ).trim();
+            if (!resolvedLocalPath) {
+              throw new Error(`Multipart file field "${fieldKey}" has empty localPath`);
+            }
+            if (dryRun) {
+              const inspected = await inspectLocalFilePath(ctx, resolvedLocalPath);
+              const finalName =
+                fileNameOverride || inspected.fileName || path.basename(resolvedLocalPath);
+              const finalMime = mimeOverride || inspected.mimeType || inferMimeType(finalName);
+              summaryFields.push({
+                key: fieldKey,
+                type: 'file',
+                fileSource: 'local_path',
+                localPath: resolvedLocalPath,
+                resolvedPath: inspected.resolvedPath || undefined,
+                fileName: finalName,
+                mimeType: finalMime,
+                sizeBytes: inspected.sizeBytes,
+                exists: inspected.exists,
+                ...(inspected.error ? { error: inspected.error } : {}),
+              });
+              if (!inspected.ok || !inspected.exists) {
+                throw new Error(
+                  inspected.error || `Local file not found: "${resolvedLocalPath}"`
+                );
+              }
+            } else {
+              const loaded = await readSafeLocalFile(ctx, resolvedLocalPath);
+              const finalName = fileNameOverride || loaded.fileName;
+              const finalMime = mimeOverride || loaded.mimeType || inferMimeType(finalName);
+              resolvedParts.push({
+                key: fieldKey,
+                type: 'file',
+                buffer: loaded.buffer,
+                fileName: finalName,
+                mimeType: finalMime,
+              });
+              summaryFields.push({
+                key: fieldKey,
+                type: 'file',
+                fileSource: 'local_path',
+                localPath: resolvedLocalPath,
+                resolvedPath: loaded.resolvedPath,
+                fileName: finalName,
+                mimeType: finalMime,
+                sizeBytes: loaded.sizeBytes,
+              });
+            }
           } else {
             // source === 'url'
             const resolvedFileUrl = resolveTemplateString(field.fileUrl ?? '', runtimeContext).trim();
@@ -3222,22 +3279,115 @@ async function executeGraphAsync(
 
           case 'field_mapper': {
             const cfg = FieldMapperConfigSchema.parse(node.data.config);
-            const extractedArr = extractArrayFromOutput(primarySourceOutput);
-            let rows: Record<string, unknown>[] = [];
-            if (extractedArr.length > 0) {
-              rows = extractedArr.map((r) =>
-                r && typeof r === 'object' && !Array.isArray(r)
-                  ? (r as Record<string, unknown>)
-                  : { value: r }
-              );
-            } else if (primarySourceOutput && typeof primarySourceOutput === 'object') {
-              const srcObj = primarySourceOutput as Record<string, unknown>;
-              if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
-                rows = [srcObj.body as Record<string, unknown>];
-              } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
-                rows = [srcObj.item as Record<string, unknown>];
+            const extractTableFromOutput = (
+              srcOut: unknown
+            ): { rows: Record<string, unknown>[]; columns: string[] } => {
+              const extractedArr = extractArrayFromOutput(srcOut);
+              let extractedRows: Record<string, unknown>[] = [];
+              if (extractedArr.length > 0) {
+                extractedRows = extractedArr.map((r) =>
+                  r && typeof r === 'object' && !Array.isArray(r)
+                    ? (r as Record<string, unknown>)
+                    : { value: r }
+                );
+              } else if (srcOut && typeof srcOut === 'object') {
+                const srcObj = srcOut as Record<string, unknown>;
+                if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
+                  extractedRows = [srcObj.body as Record<string, unknown>];
+                } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
+                  extractedRows = [srcObj.item as Record<string, unknown>];
+                }
               }
+              const explicitCols =
+                srcOut &&
+                typeof srcOut === 'object' &&
+                Array.isArray((srcOut as { columns?: unknown }).columns)
+                  ? ((srcOut as { columns: unknown[] }).columns.map(String))
+                  : Array.from(
+                      new Set(extractedRows.slice(0, 10).flatMap((r) => Object.keys(r)))
+                    );
+              return { rows: extractedRows, columns: explicitCols };
+            };
+
+            const isMultiTableMode =
+              cfg.inputPorts.length > 0 ||
+              cfg.arrayMappings.length > 0 ||
+              Boolean(cfg.primaryKeyColumn?.trim());
+
+            if (isMultiTableMode) {
+              const tables: Record<string, MapperTableInput> = {};
+              for (const port of cfg.inputPorts) {
+                tables[port.id] = {
+                  portId: port.id,
+                  label: port.label || port.id,
+                  columns: [],
+                  rows: [],
+                };
+              }
+
+              for (const edge of incomingEdges) {
+                const targetPortId =
+                  (edge.targetHandle && edge.targetHandle !== '__add_port__'
+                    ? edge.targetHandle
+                    : undefined) ??
+                  cfg.primaryPortId ??
+                  cfg.inputPorts[0]?.id ??
+                  edge.source;
+                const srcOut = nodeOutputs[edge.source];
+                const { rows: portRows, columns: portCols } = extractTableFromOutput(srcOut);
+                const portMeta = cfg.inputPorts.find((p) => p.id === targetPortId);
+                const srcNodeLabel = nodeById.get(edge.source)?.data.label;
+                const existingTable = tables[targetPortId];
+                if (existingTable) {
+                  existingTable.rows = [...existingTable.rows, ...portRows];
+                  existingTable.columns = Array.from(
+                    new Set([...existingTable.columns, ...portCols])
+                  );
+                } else {
+                  tables[targetPortId] = {
+                    portId: targetPortId,
+                    label: portMeta?.label || srcNodeLabel || targetPortId,
+                    columns: portCols,
+                    rows: portRows,
+                  };
+                }
+              }
+
+              const mapped = applyMultiTableFieldMappings(tables, cfg);
+              if (mapped.fatalKeyErrors.length > 0) {
+                const previewErrs = mapped.fatalKeyErrors.slice(0, 5).join('; ');
+                throw new Error(
+                  `Field Mapper key validation failed (${mapped.fatalKeyErrors.length} error(s)): ${previewErrs}`
+                );
+              }
+              if (cfg.failOnOrphanChildRows && mapped.diagnostics.orphanChildRows.length > 0) {
+                const sampleOrphans = mapped.diagnostics.orphanChildRows
+                  .slice(0, 5)
+                  .map(
+                    (o) =>
+                      `${o.childPortLabel}[row ${o.rowIndex + 1}] key="${o.key || '(empty)'}"`
+                  )
+                  .join(', ');
+                throw new Error(
+                  `Field Mapper found ${mapped.diagnostics.orphanChildRows.length} orphan child row(s) with no matching primary key: ${sampleOrphans}`
+                );
+              }
+
+              output = {
+                ...(mapped.items[0] ?? {}),
+                item: mapped.items[0],
+                items: mapped.items,
+                rows: mapped.items,
+                originalRows: mapped.primaryRows,
+                validationErrors: mapped.validationErrors,
+                diagnostics: mapped.diagnostics,
+              };
+              nodeOriginalRows[node.id] = mapped.primaryRows;
+              itemCount = mapped.items.length;
+              break;
             }
+
+            const { rows } = extractTableFromOutput(primarySourceOutput);
             const mapped = applyFieldMappings(rows, cfg);
             output = {
               ...(mapped.items[0] ?? {}),
@@ -3789,12 +3939,91 @@ async function executeGraphAsync(
 
           case 'export_excel': {
             const cfg = ExportExcelConfigSchema.parse(node.data.config);
+            const extractUpstreamExportItems = (): unknown[] => {
+              if (Array.isArray(flowInput)) return flowInput;
+              if (primarySourceOutput && typeof primarySourceOutput === 'object') {
+                const src = primarySourceOutput as Record<string, unknown>;
+                if (Array.isArray(src.items)) return src.items;
+                if (Array.isArray(src.rows)) return src.rows;
+              }
+              if (flowInput && typeof flowInput === 'object') {
+                const f = flowInput as Record<string, unknown>;
+                if (Array.isArray(f.items)) return f.items;
+                if (Array.isArray(f.rows)) return f.rows;
+                return [flowInput];
+              }
+              return [];
+            };
+
+            const upstreamItems = extractUpstreamExportItems();
+            const resolvedDataSource: 'upstream_items' | 'execution_logs' =
+              cfg.dataSource === 'upstream_items'
+                ? 'upstream_items'
+                : cfg.dataSource === 'execution_logs'
+                  ? 'execution_logs'
+                  : allItemLogs.length > 0
+                    ? 'execution_logs'
+                    : 'upstream_items';
+
+            if (resolvedDataSource === 'upstream_items') {
+              const itemsToExport =
+                summary.mode === 'test_first_row' ? upstreamItems.slice(0, 1) : upstreamItems;
+
+              if (summary.mode === 'dry_run') {
+                const plan = buildExportTablesFromItems(itemsToExport, cfg);
+                const ext = cfg.format === 'csv_zip' ? 'zip' : cfg.format;
+                output = {
+                  _dryRun: true,
+                  dataSource: 'upstream_items',
+                  fileName: `${cfg.fileName}.${ext}`,
+                  format: cfg.format,
+                  effectiveArrayMode: plan.effectiveArrayMode,
+                  parentKeyField: plan.parentKeyField,
+                  rowCount: plan.sheets[0]?.rows.length ?? 0,
+                  sheets: plan.sheets.map((s) => ({
+                    name: s.name,
+                    kind: s.kind,
+                    rowCount: s.rows.length,
+                    columnCount: s.columns.length,
+                  })),
+                  warnings: plan.warnings,
+                };
+                itemCount = plan.sheets[0]?.rows.length ?? 0;
+                break;
+              }
+
+              const exportDir = path.join(ctx.dataDir, 'exports');
+              const exportNodesCount = graph.nodes.filter((n) => n.type === 'export_excel').length;
+              const generated = await generateDataExport(
+                itemsToExport,
+                cfg,
+                exportDir,
+                executionId,
+                exportNodesCount > 1 ? node.id : undefined
+              );
+              summary.exportFileName = generated.fileName;
+              output = {
+                dataSource: 'upstream_items',
+                fileName: generated.fileName,
+                downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
+                format: generated.format,
+                effectiveArrayMode: generated.effectiveArrayMode,
+                parentKeyField: generated.parentKeyField,
+                rowCount: generated.totalRows,
+                sheets: generated.sheets,
+                warnings: generated.warnings,
+              };
+              itemCount = generated.totalRows;
+              break;
+            }
+
             if (summary.mode === 'dry_run') {
               output = {
                 _dryRun: true,
-                fileName: `${cfg.fileName}.${cfg.format}`,
+                dataSource: 'execution_logs',
+                fileName: `${cfg.fileName}.${cfg.format === 'csv' ? 'csv' : 'xlsx'}`,
                 rowCount: allItemLogs.length,
-                format: cfg.format,
+                format: cfg.format === 'csv' ? 'csv' : 'xlsx',
               };
               itemCount = allItemLogs.length;
               break;
@@ -3804,10 +4033,11 @@ async function executeGraphAsync(
             const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
             summary.exportFileName = generated.fileName;
             output = {
+              dataSource: 'execution_logs',
               fileName: generated.fileName,
-              downloadUrl: `/api/executions/${executionId}/export`,
+              downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
               rowCount: sortedLogs.length,
-              format: cfg.format,
+              format: cfg.format === 'csv' ? 'csv' : 'xlsx',
             };
             itemCount = sortedLogs.length;
             break;

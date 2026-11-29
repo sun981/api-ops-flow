@@ -111,6 +111,17 @@ export const TargetFieldTypeSchema = z.enum([
 ]);
 export type TargetFieldType = z.infer<typeof TargetFieldTypeSchema>;
 
+export const TargetArrayItemFieldSchema = z.object({
+  path: z.string().min(1),
+  type: TargetFieldTypeSchema.default('string'),
+  required: z.boolean().default(false),
+  included: z.boolean().default(true),
+  isReadOnlyHint: z.boolean().default(false),
+  isCustom: z.boolean().default(false),
+  sampleValue: z.unknown().optional(),
+});
+export type TargetArrayItemField = z.infer<typeof TargetArrayItemFieldSchema>;
+
 export const TargetFieldSchema = z.object({
   path: z.string().min(1),
   type: TargetFieldTypeSchema.default('string'),
@@ -119,6 +130,8 @@ export const TargetFieldSchema = z.object({
   isReadOnlyHint: z.boolean().default(false),
   isCustom: z.boolean().default(false),
   sampleValue: z.unknown().optional(),
+  itemType: z.enum(['object', 'primitive']).optional(),
+  itemFields: z.array(TargetArrayItemFieldSchema).optional(),
 });
 export type TargetField = z.infer<typeof TargetFieldSchema>;
 
@@ -131,7 +144,7 @@ export type LookupEntry = z.infer<typeof LookupEntrySchema>;
 export const FieldTransformConfigSchema = z.object({
   trim: z.boolean().default(true),
   caseMode: z.enum(['none', 'lower', 'upper']).default('none'),
-  castType: z.enum(['none', 'string', 'number', 'boolean', 'array']).default('none'),
+  castType: z.enum(['none', 'string', 'number', 'boolean', 'array', 'json']).default('none'),
   lookupTable: z.array(LookupEntrySchema).default([]),
 });
 export type FieldTransformConfig = z.infer<typeof FieldTransformConfigSchema>;
@@ -156,6 +169,47 @@ export const FieldMappingRuleSchema = z.object({
 });
 export type FieldMappingRule = z.infer<typeof FieldMappingRuleSchema>;
 
+export const FieldMapperInputPortSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().default(''),
+  description: z.string().default(''),
+  color: z.string().default('violet'),
+});
+export type FieldMapperInputPort = z.infer<typeof FieldMapperInputPortSchema>;
+
+export const ArrayChildFilterOperatorSchema = z.enum([
+  'eq',
+  'neq',
+  'contains',
+  'not_contains',
+  'is_empty',
+  'is_not_empty',
+]);
+export type ArrayChildFilterOperator = z.infer<typeof ArrayChildFilterOperatorSchema>;
+
+export const ArrayChildFilterSchema = z.object({
+  column: z.string().default(''),
+  operator: ArrayChildFilterOperatorSchema.default('eq'),
+  value: z.string().default(''),
+});
+export type ArrayChildFilter = z.infer<typeof ArrayChildFilterSchema>;
+
+export const ArrayEmptyBehaviorSchema = z.enum(['empty_array', 'omit']);
+export type ArrayEmptyBehavior = z.infer<typeof ArrayEmptyBehaviorSchema>;
+
+export const ArrayFieldMappingRuleSchema = z.object({
+  targetPath: z.string().min(1),
+  childPortId: z.string().default(''),
+  parentKeyColumn: z.string().default(''),
+  childKeyColumn: z.string().default(''),
+  emptyBehavior: ArrayEmptyBehaviorSchema.default('empty_array'),
+  itemMode: z.enum(['object', 'primitive']).default('object'),
+  itemMappings: z.array(FieldMappingRuleSchema).default([]),
+  primitiveRule: FieldMappingRuleSchema.optional(),
+  filters: z.array(ArrayChildFilterSchema).default([]),
+});
+export type ArrayFieldMappingRule = z.infer<typeof ArrayFieldMappingRuleSchema>;
+
 export const SchemaDiscoverySourceSchema = z.object({
   connectionId: z.string().optional(),
   path: z.string().default('/api/v1/users?limit=1'),
@@ -172,8 +226,13 @@ export const FieldMapperConfigSchema = z.object({
     dataPath: '$',
     candidatePaths: ['$'],
   }),
+  inputPorts: z.array(FieldMapperInputPortSchema).default([]),
+  primaryPortId: z.string().optional(),
+  primaryKeyColumn: z.string().optional(),
+  failOnOrphanChildRows: z.boolean().default(false),
   targetFields: z.array(TargetFieldSchema).default([]),
   mappings: z.array(FieldMappingRuleSchema).default([]),
+  arrayMappings: z.array(ArrayFieldMappingRuleSchema).default([]),
   presetId: z.string().optional(),
 });
 export type FieldMapperConfig = z.infer<typeof FieldMapperConfigSchema>;
@@ -395,14 +454,28 @@ export const MultipartFieldSchema = z.object({
   type: z.enum(['text', 'file']).default('text'),
   enabled: z.boolean().default(true),
   value: z.string().default(''),
-  fileSource: z.enum(['uploaded', 'base64', 'url']).default('uploaded'),
+  fileSource: z.enum(['uploaded', 'base64', 'url', 'local_path']).default('uploaded'),
   fileId: z.string().default(''),
   fileName: z.string().default(''),
   mimeType: z.string().default(''),
   base64Data: z.string().default(''),
   fileUrl: z.string().default(''),
+  localPath: z.string().default(''),
 });
 export type MultipartField = z.infer<typeof MultipartFieldSchema>;
+
+export interface LocalAllowedRootEntry {
+  path: string;
+  exists: boolean;
+  source: 'env' | 'settings';
+}
+
+export interface LocalFileRootsConfig {
+  configuredRoots: string[];
+  envRoots: string[];
+  effectiveRoots: LocalAllowedRootEntry[];
+  maxFileMb: number;
+}
 
 export interface UploadedFileMeta {
   id: string;
@@ -518,9 +591,26 @@ export const ExportExtractFieldSchema = z.object({
 });
 export type ExportExtractField = z.infer<typeof ExportExtractFieldSchema>;
 
+export const ExportFormatSchema = z.enum(['xlsx', 'csv', 'csv_zip']);
+export type ExportFormat = z.infer<typeof ExportFormatSchema>;
+
+export const ExportDataSourceSchema = z.enum(['auto', 'upstream_items', 'execution_logs']);
+export type ExportDataSource = z.infer<typeof ExportDataSourceSchema>;
+
+export const ExportArrayModeSchema = z.enum(['multi_sheet', 'delimiter', 'json', 'explode']);
+export type ExportArrayMode = z.infer<typeof ExportArrayModeSchema>;
+
 export const ExportExcelConfigSchema = z.object({
-  format: z.enum(['xlsx', 'csv']).default('xlsx'),
+  format: ExportFormatSchema.default('xlsx'),
   fileName: z.string().default('execution-report'),
+  dataSource: ExportDataSourceSchema.default('auto'),
+  arrayMode: ExportArrayModeSchema.default('multi_sheet'),
+  parentKeyField: z.string().default(''),
+  arrayDelimiter: z.string().default('; '),
+  flattenNestedObjects: z.boolean().default(true),
+  includeArrayCounts: z.boolean().default(true),
+  explodeField: z.string().default(''),
+  preserveLeadingZeros: z.boolean().default(true),
   includeOriginalFields: z.boolean().default(true),
   includeMetaColumns: z.boolean().default(true),
   extractResponseFields: z.array(ExportExtractFieldSchema).default([]),
@@ -622,10 +712,34 @@ export interface WorkflowAutomationSettings {
   notifyOn: NotifyOn;
 }
 
+export const ProjectColorSchema = z.enum([
+  'indigo',
+  'emerald',
+  'sky',
+  'amber',
+  'rose',
+  'violet',
+  'cyan',
+  'slate',
+]);
+export type ProjectColor = z.infer<typeof ProjectColorSchema>;
+
+export const ProjectSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  color: ProjectColorSchema.default('indigo'),
+  workflowCount: z.number().int().nonnegative().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
 export interface Workflow {
   id: string;
   name: string;
   description: string;
+  projectId?: string | null;
   graph: WorkflowGraph;
   isLocked: boolean;
   defaultEnv: EnvType;
@@ -692,6 +806,7 @@ export const WorkflowExportBundleSchema = z.object({
   workflow: z.object({
     name: z.string().min(1),
     description: z.string().default(''),
+    projectName: z.string().nullable().optional(),
     defaultEnv: EnvTypeSchema.default('DEV'),
     graph: WorkflowGraphSchema,
   }),
@@ -706,6 +821,7 @@ export interface MappingPreset {
   description: string;
   targetFields: TargetField[];
   mappings: FieldMappingRule[];
+  arrayMappings?: ArrayFieldMappingRule[];
   createdAt: string;
   updatedAt: string;
 }
@@ -725,6 +841,7 @@ export interface ExecutionSummary {
   id: string;
   workflowId: string;
   workflowName: string;
+  projectId?: string | null;
   env: EnvType;
   mode: ExecutionMode;
   targetNodeId: string | null;

@@ -12,6 +12,7 @@ import {
   DEMO_CONNECTION_ID,
   DEMO_DB_CONNECTION_ID,
   DEMO_WORKFLOW_ID,
+  STARTER_LOCAL_FILE_MATCHER_ID,
 } from './db/seed.js';
 import { matchesCronExpression } from './services/schedulerService.js';
 import { parseSpreadsheetBuffer } from './services/excelService.js';
@@ -21,6 +22,7 @@ describe('@api-ops/backend E2E integration', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-test-'));
   let mockPort = 0;
   const mockUsers: Array<Record<string, unknown>> = [];
+  const mockMigrationPayloads: Array<Record<string, unknown>> = [];
   const mockServer = Fastify({ logger: false });
   let backend: Awaited<ReturnType<typeof buildApp>>;
 
@@ -68,6 +70,28 @@ describe('@api-ops/backend E2E integration', () => {
       return reply.code(200).send({
         status: 'ok',
         data: { userId: id, assignedRole: body.role, ownerEmail: body.ownerEmail, tag: body.tag },
+      });
+    });
+
+    mockServer.post('/api/v1/migration/requests', async (req, reply) => {
+      if (req.headers['x-api-key'] !== 'demo-secret-key-2026') {
+        return reply.code(401).send({ message: 'Unauthorized' });
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body.recipients !== undefined && !Array.isArray(body.recipients)) {
+        return reply.code(400).send({ message: 'recipients must be a real JSON array' });
+      }
+      if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+        return reply.code(400).send({ message: 'attachments must be a real JSON array' });
+      }
+      mockMigrationPayloads.push(body);
+      return reply.code(201).send({
+        status: 'ok',
+        data: {
+          referenceId: body.referenceId,
+          recipientCount: Array.isArray(body.recipients) ? body.recipients.length : 0,
+          attachmentCount: Array.isArray(body.attachments) ? body.attachments.length : 0,
+        },
       });
     });
 
@@ -2179,5 +2203,1118 @@ describe('@api-ops/backend E2E integration', () => {
       headers: { 'content-type': 'application/json' },
     });
     expect(delDbConn.statusCode).toBe(200);
+  });
+
+  it('supports Project CRUD, workflow assignment, Audit Log filtering, MCP list_projects, and safe project deletion', async () => {
+    // 1. Create projects (and reject duplicate name)
+    const p1Res = await backend.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'HR Migration', description: 'CSV migration flows', color: 'emerald' },
+    });
+    expect(p1Res.statusCode).toBe(201);
+    const proj1 = p1Res.json().item as { id: string; name: string; color: string };
+    expect(proj1.name).toBe('HR Migration');
+    expect(proj1.color).toBe('emerald');
+
+    const dupProjRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'hr migration' },
+    });
+    expect(dupProjRes.statusCode).toBe(409);
+
+    const p2Res = await backend.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'ERP Sync', color: 'sky' },
+    });
+    expect(p2Res.statusCode).toBe(201);
+    const proj2 = p2Res.json().item as { id: string; name: string };
+
+    // 2. Create workflow inside Project 1
+    const wfRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'HR Onboarding Sync',
+        projectId: proj1.id,
+        graph: {
+          nodes: [
+            {
+              id: 'm1',
+              type: 'manual_form',
+              position: { x: 0, y: 0 },
+              data: { label: 'Form', config: { mode: 'json', rawJson: '{"ok":true}' } },
+            },
+          ],
+          edges: [],
+        },
+      },
+    });
+    expect(wfRes.statusCode).toBe(201);
+    const wf = wfRes.json().item as { id: string; projectId: string | null };
+    expect(wf.projectId).toBe(proj1.id);
+
+    // Filter workflows by projectId
+    const wfInProj1 = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows?projectId=${proj1.id}`,
+    });
+    expect(wfInProj1.json().items.some((w: { id: string }) => w.id === wf.id)).toBe(true);
+
+    const wfUnassigned = await backend.app.inject({
+      method: 'GET',
+      url: '/api/workflows?projectId=__unassigned__',
+    });
+    expect(wfUnassigned.json().items.some((w: { id: string }) => w.id === wf.id)).toBe(false);
+
+    // 3. Run workflow and verify Audit Logs filter by projectId
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wf.id, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const execId = runRes.json().execution.id as string;
+    for (let i = 0; i < 40; i++) {
+      const st = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}` });
+      if (st.json().item.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    const execProj1 = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions?projectId=${proj1.id}`,
+    });
+    expect(execProj1.json().items.some((e: { id: string }) => e.id === execId)).toBe(true);
+    const execProj2 = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions?projectId=${proj2.id}`,
+    });
+    expect(execProj2.json().items.some((e: { id: string }) => e.id === execId)).toBe(false);
+
+    // 4. Move workflow to Project 2 & verify MCP list_projects
+    const moveRes = await backend.app.inject({
+      method: 'PUT',
+      url: `/api/workflows/${wf.id}`,
+      payload: { projectId: proj2.id },
+    });
+    expect(moveRes.statusCode).toBe(200);
+    expect(moveRes.json().item.projectId).toBe(proj2.id);
+
+    const mcpSettings = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = mcpSettings.json().token as string;
+    const mcpProjs = await backend.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { Authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'tools/call',
+        params: { name: 'list_projects', arguments: {} },
+      },
+    });
+    expect(mcpProjs.statusCode).toBe(200);
+    const mcpProjData = JSON.parse(mcpProjs.json().result.content[0].text) as {
+      items: Array<{ id: string; workflowCount: number }>;
+    };
+    expect(mcpProjData.items.find((p) => p.id === proj2.id)?.workflowCount).toBe(1);
+
+    // 5. Delete Project 2 safely moves workflow back to Unassigned without deleting the workflow
+    const delProj2 = await backend.app.inject({
+      method: 'DELETE',
+      url: `/api/projects/${proj2.id}`,
+    });
+    expect(delProj2.statusCode).toBe(200);
+    expect(delProj2.json().unassignedWorkflowCount).toBe(1);
+
+    const wfAfterDel = await backend.app.inject({ method: 'GET', url: `/api/workflows/${wf.id}` });
+    expect(wfAfterDel.statusCode).toBe(200);
+    expect(wfAfterDel.json().item.projectId).toBeNull();
+
+    // Cleanup
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wf.id}` });
+    await backend.app.inject({ method: 'DELETE', url: `/api/projects/${proj1.id}` });
+  });
+
+  it('executes a 5-CSV multi-port Field Mapper -> Loop -> HTTP Request workflow preserving real JSON arrays, leading-zero keys, zero-HTTP preview, and strict key validation', async () => {
+    mockMigrationPayloads.length = 0;
+
+    const buildFiveCsvGraph = (opts?: {
+      requestRows?: Array<Record<string, unknown>>;
+      failOnOrphanChildRows?: boolean;
+    }) => ({
+      nodes: [
+        {
+          id: 'csv_req',
+          type: 'excel_input',
+          position: { x: 0, y: 0 },
+          data: {
+            label: 'Requests CSV',
+            config: {
+              fileName: 'requests.csv',
+              columns: ['Reference ID', 'Title'],
+              rows: opts?.requestRows ?? [
+                { 'Reference ID': 'REF-001', Title: 'Access request' },
+                { 'Reference ID': '00127', Title: 'Leading zero request' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'csv_rec',
+          type: 'excel_input',
+          position: { x: 0, y: 120 },
+          data: {
+            label: 'Recipients CSV',
+            config: {
+              fileName: 'recipients.csv',
+              columns: ['Reference ID', 'Name', 'Email'],
+              rows: [
+                { 'Reference ID': 'REF-001', Name: 'A', Email: 'a@example.com' },
+                { 'Reference ID': 'REF-001', Name: 'B', Email: 'b@example.com' },
+                { 'Reference ID': 'REF-001', Name: 'C', Email: 'c@example.com' },
+                { 'Reference ID': '00127', Name: 'Z', Email: 'z@example.com' },
+                { 'Reference ID': 'REF-ORPHAN', Name: 'Orphan', Email: 'orphan@example.com' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'csv_att',
+          type: 'excel_input',
+          position: { x: 0, y: 240 },
+          data: {
+            label: 'Attachments CSV',
+            config: {
+              fileName: 'attachments.csv',
+              columns: ['Reference ID', 'FileName'],
+              rows: [
+                { 'Reference ID': 'REF-001', FileName: 'request.pdf' },
+                { 'Reference ID': 'REF-001', FileName: 'approval.pdf' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'csv_contacts',
+          type: 'excel_input',
+          position: { x: 0, y: 360 },
+          data: {
+            label: 'Contacts CSV',
+            config: {
+              fileName: 'contacts.csv',
+              columns: ['Reference ID', 'Role', 'Email'],
+              rows: [
+                { 'Reference ID': 'REF-001', Role: 'APPROVER', Email: 'approver@example.com' },
+                { 'Reference ID': 'REF-001', Role: 'CC', Email: 'cc@example.com' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'csv_tags',
+          type: 'excel_input',
+          position: { x: 0, y: 480 },
+          data: {
+            label: 'Tags CSV',
+            config: {
+              fileName: 'tags.csv',
+              columns: ['Reference ID', 'Tag'],
+              rows: [
+                { 'Reference ID': 'REF-001', Tag: 'urgent' },
+                { 'Reference ID': 'REF-001', Tag: 'it' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'mapper_multi',
+          type: 'field_mapper',
+          position: { x: 350, y: 200 },
+          data: {
+            label: 'Multi-CSV Mapper',
+            config: {
+              inputPorts: [
+                { id: 'requests', label: 'Requests', color: 'emerald' },
+                { id: 'recipients', label: 'Recipients', color: 'violet' },
+                { id: 'attachments', label: 'Attachments', color: 'sky' },
+                { id: 'contacts', label: 'Contacts', color: 'amber' },
+                { id: 'tags', label: 'Tags', color: 'cyan' },
+              ],
+              primaryPortId: 'requests',
+              primaryKeyColumn: 'Reference ID',
+              failOnOrphanChildRows: Boolean(opts?.failOnOrphanChildRows),
+              targetFields: [
+                { path: 'referenceId', type: 'string', required: true, included: true },
+                { path: 'title', type: 'string', required: true, included: true },
+                {
+                  path: 'recipients',
+                  type: 'array',
+                  required: false,
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [
+                    { path: 'name', type: 'string', included: true },
+                    { path: 'email', type: 'string', included: true },
+                  ],
+                },
+                {
+                  path: 'attachments',
+                  type: 'array',
+                  required: false,
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [{ path: 'fileName', type: 'string', included: true }],
+                },
+                {
+                  path: 'approvers',
+                  type: 'array',
+                  required: false,
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [{ path: 'email', type: 'string', included: true }],
+                },
+                {
+                  path: 'cc',
+                  type: 'array',
+                  required: false,
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [{ path: 'email', type: 'string', included: true }],
+                },
+                {
+                  path: 'tags',
+                  type: 'array',
+                  required: false,
+                  included: true,
+                  itemType: 'primitive',
+                },
+              ],
+              mappings: [
+                { targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'Reference ID' },
+                { targetPath: 'title', sourceMode: 'column', sourceColumn: 'Title' },
+              ],
+              arrayMappings: [
+                {
+                  targetPath: 'recipients',
+                  childPortId: 'recipients',
+                  childKeyColumn: 'Reference ID',
+                  emptyBehavior: 'empty_array',
+                  itemMode: 'object',
+                  itemMappings: [
+                    { targetPath: 'name', sourceMode: 'column', sourceColumn: 'Name' },
+                    { targetPath: 'email', sourceMode: 'column', sourceColumn: 'Email' },
+                  ],
+                },
+                {
+                  targetPath: 'attachments',
+                  childPortId: 'attachments',
+                  childKeyColumn: 'Reference ID',
+                  emptyBehavior: 'omit',
+                  itemMode: 'object',
+                  itemMappings: [{ targetPath: 'fileName', sourceMode: 'column', sourceColumn: 'FileName' }],
+                },
+                {
+                  targetPath: 'approvers',
+                  childPortId: 'contacts',
+                  childKeyColumn: 'Reference ID',
+                  emptyBehavior: 'empty_array',
+                  itemMode: 'object',
+                  filters: [{ column: 'Role', operator: 'eq', value: 'APPROVER' }],
+                  itemMappings: [{ targetPath: 'email', sourceMode: 'column', sourceColumn: 'Email' }],
+                },
+                {
+                  targetPath: 'cc',
+                  childPortId: 'contacts',
+                  childKeyColumn: 'Reference ID',
+                  emptyBehavior: 'omit',
+                  itemMode: 'object',
+                  filters: [{ column: 'Role', operator: 'eq', value: 'CC' }],
+                  itemMappings: [{ targetPath: 'email', sourceMode: 'column', sourceColumn: 'Email' }],
+                },
+                {
+                  targetPath: 'tags',
+                  childPortId: 'tags',
+                  childKeyColumn: 'Reference ID',
+                  emptyBehavior: 'empty_array',
+                  itemMode: 'primitive',
+                  primitiveRule: { targetPath: 'tags', sourceMode: 'column', sourceColumn: 'Tag' },
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: 'loop_mig',
+          type: 'loop',
+          position: { x: 700, y: 200 },
+          data: { label: 'Loop Payloads', config: { concurrency: 1, delayMs: 0 } },
+        },
+        {
+          id: 'http_mig',
+          type: 'http_request',
+          position: { x: 1000, y: 200 },
+          data: {
+            label: 'POST Migration',
+            config: {
+              connectionId: DEMO_CONNECTION_ID,
+              method: 'POST',
+              path: '/api/v1/migration/requests',
+              bodyMode: 'mapped',
+              bodyExpression: '{{input}}',
+            },
+          },
+        },
+      ],
+      edges: [
+        { id: 'e_req', source: 'csv_req', target: 'mapper_multi', targetHandle: 'requests' },
+        { id: 'e_rec', source: 'csv_rec', target: 'mapper_multi', targetHandle: 'recipients' },
+        { id: 'e_att', source: 'csv_att', target: 'mapper_multi', targetHandle: 'attachments' },
+        { id: 'e_con', source: 'csv_contacts', target: 'mapper_multi', targetHandle: 'contacts' },
+        { id: 'e_tag', source: 'csv_tags', target: 'mapper_multi', targetHandle: 'tags' },
+        { id: 'e_loop', source: 'mapper_multi', target: 'loop_mig' },
+        { id: 'e_http', source: 'loop_mig', sourceHandle: 'item', target: 'http_mig' },
+      ],
+    });
+
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: { name: '5-CSV Migration Pipeline', graph: buildFiveCsvGraph() },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    const waitExec = async (execId: string) => {
+      for (let i = 0; i < 60; i++) {
+        const res = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}` });
+        const detail = res.json().item;
+        if (detail.status !== 'running') return detail;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      throw new Error('Execution timed out');
+    };
+
+    // 1. Preview via run_to_node on mapper_multi MUST NOT call HTTP API!
+    const previewRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'run_to_node', targetNodeId: 'mapper_multi' },
+    });
+    expect(previewRun.statusCode).toBe(202);
+    const previewDetail = await waitExec(previewRun.json().execution.id);
+    expect(previewDetail.status).toBe('completed');
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    const mapperRun = previewDetail.nodeRuns.find((n: { nodeId: string }) => n.nodeId === 'mapper_multi');
+    expect(mapperRun.itemCount).toBe(2);
+    expect(mapperRun.output.diagnostics.orphanChildRows).toHaveLength(1);
+    expect(mapperRun.output.diagnostics.orphanChildRows[0].key).toBe('REF-ORPHAN');
+
+    // 2. Full run sends real JSON arrays to HTTP endpoint
+    const fullRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(fullRun.statusCode).toBe(202);
+    const fullDetail = await waitExec(fullRun.json().execution.id);
+    expect(fullDetail.status).toBe('completed');
+    expect(fullDetail.successCount).toBe(2);
+    expect(fullDetail.failedCount).toBe(0);
+    expect(mockMigrationPayloads).toHaveLength(2);
+
+    expect(mockMigrationPayloads[0]).toEqual({
+      referenceId: 'REF-001',
+      title: 'Access request',
+      recipients: [
+        { name: 'A', email: 'a@example.com' },
+        { name: 'B', email: 'b@example.com' },
+        { name: 'C', email: 'c@example.com' },
+      ],
+      attachments: [{ fileName: 'request.pdf' }, { fileName: 'approval.pdf' }],
+      approvers: [{ email: 'approver@example.com' }],
+      cc: [{ email: 'cc@example.com' }],
+      tags: ['urgent', 'it'],
+    });
+    expect(mockMigrationPayloads[1]).toEqual({
+      referenceId: '00127',
+      title: 'Leading zero request',
+      recipients: [{ name: 'Z', email: 'z@example.com' }],
+      approvers: [],
+      tags: [],
+    });
+    expect('attachments' in mockMigrationPayloads[1]).toBe(false);
+
+    // 3. Strict failure on duplicate primary key (no HTTP calls sent!)
+    mockMigrationPayloads.length = 0;
+    const dupRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: wfId,
+        env: 'DEV',
+        mode: 'full',
+        graphOverride: buildFiveCsvGraph({
+          requestRows: [
+            { 'Reference ID': 'REF-001', Title: 'One' },
+            { 'Reference ID': 'REF-001', Title: 'Duplicate' },
+          ],
+        }),
+      },
+    });
+    const dupDetail = await waitExec(dupRun.json().execution.id);
+    expect(dupDetail.status).toBe('failed');
+    expect(dupDetail.error).toContain('Duplicate primary key');
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    // 4. Strict failure on empty primary key (no HTTP calls sent!)
+    const emptyRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: wfId,
+        env: 'DEV',
+        mode: 'full',
+        graphOverride: buildFiveCsvGraph({
+          requestRows: [{ 'Reference ID': '  ', Title: 'Missing key' }],
+        }),
+      },
+    });
+    const emptyDetail = await waitExec(emptyRun.json().execution.id);
+    expect(emptyDetail.status).toBe('failed');
+    expect(emptyDetail.error).toContain('Empty primary key');
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    // 5. Optional failOnOrphanChildRows=true fails immediately on orphan child rows
+    const orphanFailRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: wfId,
+        env: 'DEV',
+        mode: 'full',
+        graphOverride: buildFiveCsvGraph({ failOnOrphanChildRows: true }),
+      },
+    });
+    const orphanFailDetail = await waitExec(orphanFailRun.json().execution.id);
+    expect(orphanFailDetail.status).toBe('failed');
+    expect(orphanFailDetail.error).toContain('orphan child row');
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    // 6. MCP create_project, preview_field_mapper (by referenceId, zero HTTP calls), and run_workflow_dev dry_run
+    const mcpSettingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = mcpSettingsRes.json().token as string;
+    const callMcp = (method: string, params?: Record<string, unknown>) =>
+      backend.app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { Authorization: `Bearer ${mcpToken}` },
+        payload: { jsonrpc: '2.0', id: Math.floor(Math.random() * 10000), method, params },
+      });
+
+    const mcpToolsList = await callMcp('tools/list');
+    const toolNames = (mcpToolsList.json().result.tools as Array<{ name: string; inputSchema?: { properties?: { mode?: { enum?: string[] } } } }>);
+    expect(toolNames.some((t) => t.name === 'create_project')).toBe(true);
+    expect(toolNames.some((t) => t.name === 'preview_field_mapper')).toBe(true);
+    const runDevTool = toolNames.find((t) => t.name === 'run_workflow_dev');
+    expect(runDevTool?.inputSchema?.properties?.mode?.enum).toContain('dry_run');
+
+    const mcpCreateProj = await callMcp('tools/call', {
+      name: 'create_project',
+      arguments: { name: 'MCP Migration Project', description: 'Created by AI Agent', color: 'violet' },
+    });
+    expect(mcpCreateProj.json().result.isError).toBe(false);
+    const mcpProjId = JSON.parse(mcpCreateProj.json().result.content[0].text).created.id as string;
+
+    // Preview exact Reference ID "00127" via MCP preview_field_mapper (zero HTTP calls!)
+    const mcpPreviewZero = await callMcp('tools/call', {
+      name: 'preview_field_mapper',
+      arguments: { workflowId: wfId, referenceId: '00127' },
+    });
+    expect(mcpPreviewZero.json().result.isError).toBe(false);
+    const previewZeroData = JSON.parse(mcpPreviewZero.json().result.content[0].text);
+    expect(previewZeroData.totalPayloads).toBe(2);
+    expect(previewZeroData.returnedCount).toBe(1);
+    expect(previewZeroData.items[0].referenceId).toBe('00127');
+    expect(previewZeroData.items[0].payload.referenceId).toBe('00127');
+    expect(previewZeroData.items[0].payload.recipients).toEqual([{ name: 'Z', email: 'z@example.com' }]);
+    expect('attachments' in previewZeroData.items[0].payload).toBe(false);
+    expect(previewZeroData.diagnostics.orphanChildRows).toHaveLength(1);
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    // MCP run_workflow_dev with mode=dry_run resolves full HTTP requests with ZERO actual calls
+    const mcpDryRun = await callMcp('tools/call', {
+      name: 'run_workflow_dev',
+      arguments: { workflowId: wfId, env: 'DEV', mode: 'dry_run' },
+    });
+    expect(mcpDryRun.json().result.isError).toBe(false);
+    expect(mockMigrationPayloads).toHaveLength(0);
+
+    await backend.app.inject({ method: 'DELETE', url: `/api/projects/${mcpProjId}` });
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wfId}` });
+  });
+
+  it('exports Multi-CSV Field Mapper directly to Multi-Sheet XLSX, Multi-CSV ZIP, and flat CSV without API calls', async () => {
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Pure Mapping Export (No HTTP)',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'csv_req',
+              type: 'excel_input',
+              position: { x: 40, y: 40 },
+              data: {
+                label: 'Requests CSV',
+                config: {
+                  fileName: 'requests.csv',
+                  columns: ['REQUEST_NO', 'TOPIC', 'HEAD_ID', 'SUPERVISORS'],
+                  rows: [
+                    { REQUEST_NO: 'LGC-01', TOPIC: 'ขอความเห็นสัญญา', HEAD_ID: '01069638', SUPERVISORS: '["Joy","Chanida"]' },
+                    { REQUEST_NO: 'LGC-02', TOPIC: 'Tax Review', HEAD_ID: '00127', SUPERVISORS: '["Kititat"]' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'csv_files',
+              type: 'excel_input',
+              position: { x: 40, y: 220 },
+              data: {
+                label: 'Files CSV',
+                config: {
+                  fileName: 'files.csv',
+                  columns: ['REQUEST_NO', 'SEQ', 'FILE_NAME'],
+                  rows: [
+                    { REQUEST_NO: 'LGC-01', SEQ: '20181127114939663', FILE_NAME: 'contract_th.docx' },
+                    { REQUEST_NO: 'LGC-01', SEQ: '20181127114939664', FILE_NAME: 'appendix.pdf' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'mapper_1',
+              type: 'field_mapper',
+              position: { x: 340, y: 120 },
+              data: {
+                label: 'Join 2 CSVs',
+                config: {
+                  inputPorts: [
+                    { id: 'req', label: 'Requests', color: 'emerald' },
+                    { id: 'files', label: 'Files', color: 'sky' },
+                  ],
+                  primaryPortId: 'req',
+                  primaryKeyColumn: 'REQUEST_NO',
+                  targetFields: [
+                    { path: 'RequestNumber', type: 'string', required: true, included: true },
+                    { path: 'Topic', type: 'string', included: true },
+                    { path: 'ProjectHead._id', type: 'string', included: true },
+                    { path: 'LegalSupervisors', type: 'array', itemType: 'primitive', included: true },
+                    {
+                      path: 'Files',
+                      type: 'array',
+                      itemType: 'object',
+                      included: true,
+                      itemFields: [
+                        { path: 'Seq', type: 'string', included: true },
+                        { path: 'FileName', type: 'string', included: true },
+                      ],
+                    },
+                  ],
+                  mappings: [
+                    { targetPath: 'RequestNumber', sourceMode: 'column', sourceColumn: 'REQUEST_NO' },
+                    { targetPath: 'Topic', sourceMode: 'column', sourceColumn: 'TOPIC' },
+                    { targetPath: 'ProjectHead._id', sourceMode: 'column', sourceColumn: 'HEAD_ID' },
+                    {
+                      targetPath: 'LegalSupervisors',
+                      sourceMode: 'column',
+                      sourceColumn: 'SUPERVISORS',
+                      transforms: { trim: true, caseMode: 'none', castType: 'array', lookupTable: [] },
+                    },
+                  ],
+                  arrayMappings: [
+                    {
+                      targetPath: 'Files',
+                      childPortId: 'files',
+                      parentKeyColumn: 'REQUEST_NO',
+                      childKeyColumn: 'REQUEST_NO',
+                      emptyBehavior: 'empty_array',
+                      itemMode: 'object',
+                      itemMappings: [
+                        { targetPath: 'Seq', sourceMode: 'column', sourceColumn: 'SEQ' },
+                        { targetPath: 'FileName', sourceMode: 'column', sourceColumn: 'FILE_NAME' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'exp_xlsx',
+              type: 'export_excel',
+              position: { x: 660, y: 20 },
+              data: {
+                label: 'Export Multi-Sheet Excel',
+                config: {
+                  dataSource: 'auto',
+                  format: 'xlsx',
+                  fileName: 'Legal_Review',
+                  arrayMode: 'multi_sheet',
+                  parentKeyField: 'RequestNumber',
+                  preserveLeadingZeros: true,
+                },
+              },
+            },
+            {
+              id: 'exp_zip',
+              type: 'export_excel',
+              position: { x: 660, y: 150 },
+              data: {
+                label: 'Export Multi-CSV ZIP',
+                config: {
+                  dataSource: 'upstream_items',
+                  format: 'csv_zip',
+                  fileName: 'Legal_Import_Bundle',
+                  parentKeyField: 'RequestNumber',
+                },
+              },
+            },
+            {
+              id: 'exp_csv',
+              type: 'export_excel',
+              position: { x: 660, y: 280 },
+              data: {
+                label: 'Export Flat CSV',
+                config: {
+                  dataSource: 'upstream_items',
+                  format: 'csv',
+                  fileName: 'Legal_Flat',
+                  arrayMode: 'delimiter',
+                  arrayDelimiter: '; ',
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e1', source: 'csv_req', target: 'mapper_1', targetHandle: 'req' },
+            { id: 'e2', source: 'csv_files', target: 'mapper_1', targetHandle: 'files' },
+            { id: 'e3', source: 'mapper_1', target: 'exp_xlsx' },
+            { id: 'e4', source: 'mapper_1', target: 'exp_zip' },
+            { id: 'e5', source: 'mapper_1', target: 'exp_csv' },
+          ],
+        },
+      },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const execId = runRes.json().execution.id as string;
+
+    let detail: {
+      status: string;
+      itemLogs: unknown[];
+      nodeRuns: Array<{ nodeId: string; output: Record<string, unknown> }>;
+    } | null = null;
+    for (let i = 0; i < 40; i++) {
+      const r = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}` });
+      detail = r.json().item;
+      if (detail && detail.status !== 'running') break;
+      await new Promise((res) => setTimeout(res, 60));
+    }
+    expect(detail?.status).toBe('completed');
+    expect(detail?.itemLogs).toHaveLength(0); // Zero HTTP/DB calls!
+
+    const xlsxOut = detail!.nodeRuns.find((n) => n.nodeId === 'exp_xlsx')?.output as {
+      fileName: string;
+      downloadUrl: string;
+      sheets: Array<{ name: string; rowCount: number }>;
+    };
+    const zipOut = detail!.nodeRuns.find((n) => n.nodeId === 'exp_zip')?.output as {
+      fileName: string;
+      downloadUrl: string;
+      sheets: Array<{ csvFileName: string; rowCount: number }>;
+    };
+    const csvOut = detail!.nodeRuns.find((n) => n.nodeId === 'exp_csv')?.output as {
+      fileName: string;
+      downloadUrl: string;
+      rowCount: number;
+    };
+
+    expect(xlsxOut.fileName).toMatch(/\.xlsx$/);
+    expect(xlsxOut.sheets.map((s) => s.name)).toEqual(['Legal_Review', 'Files']);
+    expect(zipOut.fileName).toMatch(/\.zip$/);
+    expect(zipOut.sheets.map((s) => s.csvFileName)).toEqual(['01_Legal_Import_Bundle.csv', '02_Files.csv']);
+    expect(csvOut.fileName).toMatch(/\.csv$/);
+    expect(csvOut.rowCount).toBe(2);
+
+    // 1. Download & parse Multi-Sheet XLSX back with ExcelJS
+    const dlXlsx = await backend.app.inject({ method: 'GET', url: xlsxOut.downloadUrl });
+    expect(dlXlsx.statusCode).toBe(200);
+    expect(dlXlsx.headers['content-type']).toContain('spreadsheetml.sheet');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(dlXlsx.rawPayload as unknown as ExcelJS.Buffer);
+    expect(wb.worksheets.map((ws) => ws.name)).toEqual(['Legal_Review', 'Files']);
+    const mainWs = wb.getWorksheet('Legal_Review')!;
+    const mainHeaders = (mainWs.getRow(1).values as unknown[]).slice(1);
+    const headIdCol = mainHeaders.indexOf('ProjectHead._id') + 1;
+    expect(mainWs.getRow(2).getCell(headIdCol).value).toBe('01069638');
+    expect(mainWs.getRow(2).getCell(headIdCol).numFmt).toBe('@');
+    expect(mainWs.getRow(3).getCell(headIdCol).value).toBe('00127');
+    const filesWs = wb.getWorksheet('Files')!;
+    expect(filesWs.rowCount).toBe(3); // 1 header + 2 rows
+    expect(filesWs.getRow(2).getCell(1).value).toBe('LGC-01');
+    expect(filesWs.getRow(2).getCell(2).numFmt).toBe('@'); // 17-digit Seq protected as Text!
+
+    // 2. Download Multi-CSV ZIP and verify PKZIP magic header & entries
+    const dlZip = await backend.app.inject({ method: 'GET', url: zipOut.downloadUrl });
+    expect(dlZip.statusCode).toBe(200);
+    expect(dlZip.headers['content-type']).toBe('application/zip');
+    expect(dlZip.rawPayload.subarray(0, 4).toString('hex')).toBe('504b0304');
+    expect(dlZip.rawPayload.includes(Buffer.from('01_Legal_Import_Bundle.csv'))).toBe(true);
+    expect(dlZip.rawPayload.includes(Buffer.from('02_Files.csv'))).toBe(true);
+
+    // 3. Download Flat CSV and verify UTF-8 BOM + Thai + Delimiter join
+    const dlCsv = await backend.app.inject({ method: 'GET', url: csvOut.downloadUrl });
+    expect(dlCsv.statusCode).toBe(200);
+    expect(dlCsv.headers['content-type']).toContain('text/csv');
+    expect(dlCsv.body.startsWith('\uFEFF')).toBe(true);
+    expect(dlCsv.body).toContain('ขอความเห็นสัญญา');
+    expect(dlCsv.body).toContain('contract_th.docx; appendix.pdf');
+    expect(dlCsv.body).toContain('Joy; Chanida');
+
+    // 4. Security check: path traversal or foreign file query MUST be rejected with 404
+    const badFile = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}/export?file=..%2F.secret.key`,
+    });
+    expect(badFile.statusCode).toBe(404);
+
+    // Reveal endpoint rejects foreign/traversal files (404) and non-loopback callers (403)
+    const badRevealFile = await backend.app.inject({
+      method: 'POST',
+      url: `/api/executions/${execId}/export/reveal`,
+      payload: { file: '../.secret.key' },
+    });
+    expect(badRevealFile.statusCode).toBe(404);
+
+    const remoteReveal = await backend.app.inject({
+      method: 'POST',
+      url: `/api/executions/${execId}/export/reveal`,
+      remoteAddress: '10.0.0.55',
+      payload: { file: xlsxOut.fileName },
+    });
+    expect(remoteReveal.statusCode).toBe(403);
+
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wfId}` });
+  });
+
+  it('supports sandboxed Local Path (fileSource=local_path) multipart uploads with allowlist security, Dry-Run missing-file audit, and real binary upload', async () => {
+    // 1. Prepare a local folder with Thai-named attachment + an outside secret file
+    const localRoot = path.join(tempDir, 'legal-local-files');
+    const ctcDir = path.join(localRoot, 'ctc');
+    fs.mkdirSync(ctcDir, { recursive: true });
+    const sampleFilePath = path.join(ctcDir, 'R181100419_สัญญา.doc');
+    fs.writeFileSync(sampleFilePath, 'BINARY_DOC_PAYLOAD_2026', 'utf8');
+    // Also place a protected filename inside root to confirm sensitive denylist
+    fs.writeFileSync(path.join(localRoot, '.secret.key'), 'TOP_SECRET_DO_NOT_READ', 'utf8');
+    const outsideFile = path.join(tempDir, 'outside-secret.txt');
+    fs.writeFileSync(outsideFile, 'OUTSIDE_ROOT_SECRET', 'utf8');
+
+    // 2. Reject relative & bare root paths in PUT /api/files/local-roots
+    const badRel = await backend.app.inject({
+      method: 'PUT',
+      url: '/api/files/local-roots',
+      payload: { roots: ['./relative-dir'] },
+    });
+    expect(badRel.statusCode).toBe(400);
+
+    const driveRoot = path.parse(localRoot).root;
+    const badDrive = await backend.app.inject({
+      method: 'PUT',
+      url: '/api/files/local-roots',
+      payload: { roots: [driveRoot] },
+    });
+    expect(badDrive.statusCode).toBe(400);
+
+    // 3. Configure Allowed Local Folder (including quoted Windows Explorer style paste)
+    const putRoots = await backend.app.inject({
+      method: 'PUT',
+      url: '/api/files/local-roots',
+      payload: { roots: [`"${localRoot}"`] },
+    });
+    expect(putRoots.statusCode).toBe(200);
+    expect(putRoots.json().effectiveRoots.some((r: { path: string; exists: boolean }) => r.path === path.resolve(localRoot) && r.exists)).toBe(true);
+
+    // 4. Test POST /api/files/local-check — valid relative, valid absolute, traversal blocked, outside blocked, sensitive blocked
+    const chkRel = await backend.app.inject({
+      method: 'POST',
+      url: '/api/files/local-check',
+      payload: { localPath: 'ctc/R181100419_สัญญา.doc' },
+    });
+    expect(chkRel.json().ok).toBe(true);
+    expect(chkRel.json().exists).toBe(true);
+    expect(chkRel.json().mimeType).toBe('application/msword');
+    expect(chkRel.json().sizeBytes).toBe(Buffer.byteLength('BINARY_DOC_PAYLOAD_2026'));
+
+    const chkAbs = await backend.app.inject({
+      method: 'POST',
+      url: '/api/files/local-check',
+      payload: { localPath: sampleFilePath },
+    });
+    expect(chkAbs.json().ok).toBe(true);
+
+    const chkTrav = await backend.app.inject({
+      method: 'POST',
+      url: '/api/files/local-check',
+      payload: { localPath: '../outside-secret.txt' },
+    });
+    expect(chkTrav.json().ok).toBe(false);
+    expect(chkTrav.json().error).toContain('Access denied');
+
+    const chkOutside = await backend.app.inject({
+      method: 'POST',
+      url: '/api/files/local-check',
+      payload: { localPath: outsideFile },
+    });
+    expect(chkOutside.json().ok).toBe(false);
+    expect(chkOutside.json().error).toContain('Access denied');
+
+    const chkSensitive = await backend.app.inject({
+      method: 'POST',
+      url: '/api/files/local-check',
+      payload: { localPath: '.secret.key' },
+    });
+    expect(chkSensitive.json().ok).toBe(false);
+    expect(chkSensitive.json().error).toContain('protected application file');
+
+    // 5. Create workflow: Excel (1 existing file + 1 missing file) -> Loop -> HTTP POST multipart (local_path)
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Local Path Attachment Upload Test',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'excel_files',
+              type: 'excel_input',
+              position: { x: 40, y: 100 },
+              data: {
+                label: 'Attachments CSV',
+                config: {
+                  columns: ['Path', 'RefFile', 'FileName'],
+                  rows: [
+                    { Path: 'ctc', RefFile: 'R181100419_สัญญา.doc', FileName: 'Clean_Contract.doc' },
+                    { Path: 'ctc', RefFile: 'missing_file_999.pdf', FileName: 'Missing.pdf' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'loop_files',
+              type: 'loop',
+              position: { x: 300, y: 100 },
+              data: { label: 'Loop Files', config: { concurrency: 1, delayMs: 0, continueOnError: true } },
+            },
+            {
+              id: 'http_attach',
+              type: 'http_request',
+              position: { x: 560, y: 100 },
+              data: {
+                label: 'Upload Attachment',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/attachments',
+                  bodyMode: 'multipart',
+                  multipartFields: [
+                    {
+                      key: 'file',
+                      type: 'file',
+                      enabled: true,
+                      fileSource: 'local_path',
+                      localPath: '{{loop.item.Path}}/{{loop.item.RefFile}}',
+                      fileName: '{{loop.item.FileName}}',
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e1', source: 'excel_files', target: 'loop_files' },
+            { id: 'e2', source: 'loop_files', sourceHandle: 'item', target: 'http_attach' },
+          ],
+        },
+      },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    const waitExec = async (execId: string) => {
+      for (let i = 0; i < 40; i++) {
+        const r = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}` });
+        const d = r.json().item;
+        if (d.status !== 'running') return d;
+        await new Promise((res) => setTimeout(res, 50));
+      }
+      throw new Error('Timed out waiting for execution');
+    };
+
+    // 6. Dry-Run scans disk: Row 0 succeeds (exists=true), Row 1 fails cleanly (missing file), ZERO HTTP calls
+    const dryRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'dry_run' },
+    });
+    expect(dryRes.statusCode).toBe(202);
+    const dryDetail = await waitExec(dryRes.json().execution.id);
+    expect(dryDetail.itemLogs).toHaveLength(2);
+    expect(dryDetail.itemLogs[0].status).toBe('success');
+    expect(dryDetail.itemLogs[0].requestBody.fields[0].exists).toBe(true);
+    expect(dryDetail.itemLogs[0].requestBody.fields[0].fileName).toBe('Clean_Contract.doc');
+    expect(dryDetail.itemLogs[1].status).toBe('failed');
+    expect(dryDetail.itemLogs[1].errorMessage).toContain('Local file not found on disk');
+
+    // 7. Live Run uploads real binary blob to mock /api/v1/attachments with overridden filename & MIME type
+    const liveRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(liveRes.statusCode).toBe(202);
+    const liveDetail = await waitExec(liveRes.json().execution.id);
+    expect(liveDetail.successCount).toBe(1);
+    expect(liveDetail.failedCount).toBe(1);
+    expect(liveDetail.itemLogs[0].httpStatus).toBe(201);
+    expect(liveDetail.itemLogs[0].responseBody.files[0]).toEqual({
+      fieldname: 'file',
+      filename: 'Clean_Contract.doc',
+      mimetype: 'application/msword',
+      size: Buffer.byteLength('BINARY_DOC_PAYLOAD_2026'),
+      contentUtf8: 'BINARY_DOC_PAYLOAD_2026',
+    });
+    // Audit log stores compact metadata only (never raw binary buffer)
+    expect(liveDetail.itemLogs[0].requestBody._multipart).toBe(true);
+    expect(liveDetail.itemLogs[0].requestBody.fields[0].fileSource).toBe('local_path');
+
+    // Reset allowed roots & cleanup workflow
+    await backend.app.inject({
+      method: 'PUT',
+      url: '/api/files/local-roots',
+      payload: { roots: [] },
+    });
+    await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wfId}` });
+  });
+
+  it('auto-seeds default Local Folder File Matcher custom node and matches + routes disk files cleanly', async () => {
+    // 1. Verify default custom node is seeded and approved on boot
+    const listRes = await backend.app.inject({ method: 'GET', url: '/api/custom-nodes' });
+    expect(listRes.statusCode).toBe(200);
+    const items = listRes.json().items as Array<{ id: string; name: string; reviewStatus: string }>;
+    const matcher = items.find((c) => c.id === STARTER_LOCAL_FILE_MATCHER_ID);
+    expect(matcher).toBeDefined();
+    expect(matcher!.name).toBe('Local Folder File Matcher');
+    expect(matcher!.reviewStatus).toBe('approved');
+
+    // 2. Prepare temp folder with nested files + sensitive file that MUST be ignored
+    const scanDir = path.join(tempDir, 'starter-file-matcher');
+    fs.mkdirSync(path.join(scanDir, 'ctc'), { recursive: true });
+    fs.mkdirSync(path.join(scanDir, 'other'), { recursive: true });
+    fs.writeFileSync(path.join(scanDir, 'ctc', 'R181100419_สัญญา.doc'), 'CONTRACT_DOC', 'utf8');
+    fs.writeFileSync(path.join(scanDir, 'other', 'R181100420_appendix.pdf'), 'PDF_APPENDIX', 'utf8');
+    fs.writeFileSync(path.join(scanDir, '.secret.key'), 'IGNORE_ME', 'utf8');
+
+    // 3. Test match_upstream mode with routingRulesJson
+    const matchRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/custom-nodes/${STARTER_LOCAL_FILE_MATCHER_ID}/test`,
+      payload: {
+        params: {
+          folderPath: `"${scanDir}"`,
+          operationMode: 'match_upstream',
+          matchColumn: 'REFERENCE_FILE_SERVER',
+          subFolderColumn: 'path',
+          matchMode: 'exact',
+          recursive: true,
+          onlyMatched: false,
+          defaultRoute: 'Attachment_File',
+          routingRulesJson: JSON.stringify([
+            { keyword: 'สัญญา', route: 'Contract_Attachment' },
+            { ext: '.pdf', route: 'PDF_Attachment' },
+          ]),
+        },
+        sampleInput: [
+          { REQUEST_NO: 'LGC-1', REFERENCE_FILE_SERVER: 'R181100419_สัญญา.doc', path: 'ctc' },
+          { REQUEST_NO: 'LGC-2', REFERENCE_FILE_SERVER: 'R181100420_appendix.pdf', path: 'other' },
+          { REQUEST_NO: 'LGC-3', REFERENCE_FILE_SERVER: 'does_not_exist.docx', path: 'ctc' },
+        ],
+      },
+    });
+    expect(matchRes.statusCode).toBe(200);
+    const matchBody = matchRes.json() as {
+      result: Array<{
+        REQUEST_NO: string;
+        matched: boolean;
+        matchedRelativePath: string;
+        targetRoute: string;
+        matchedSizeBytes: number;
+      }>;
+      logs: string[];
+    };
+    expect(matchBody.result).toHaveLength(3);
+    expect(matchBody.result[0]).toMatchObject({
+      REQUEST_NO: 'LGC-1',
+      matched: true,
+      matchedRelativePath: 'ctc/R181100419_สัญญา.doc',
+      targetRoute: 'Contract_Attachment',
+    });
+    expect(matchBody.result[1]).toMatchObject({
+      REQUEST_NO: 'LGC-2',
+      matched: true,
+      matchedRelativePath: 'other/R181100420_appendix.pdf',
+      targetRoute: 'PDF_Attachment',
+    });
+    expect(matchBody.result[2]).toMatchObject({
+      REQUEST_NO: 'LGC-3',
+      matched: false,
+      matchedRelativePath: '',
+      targetRoute: 'Attachment_File',
+    });
+
+    // 4. Test list_folder_only mode (protected .secret.key MUST NOT be listed)
+    const listModeRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/custom-nodes/${STARTER_LOCAL_FILE_MATCHER_ID}/test`,
+      payload: {
+        params: {
+          folderPath: scanDir,
+          operationMode: 'list_folder_only',
+          recursive: true,
+          defaultRoute: 'Attachment_File',
+          routingRulesJson: JSON.stringify([{ ext: '.pdf', route: 'PDF_Only' }]),
+        },
+        sampleInput: [],
+      },
+    });
+    expect(listModeRes.statusCode).toBe(200);
+    const listed = listModeRes.json().result as Array<{ fileName: string; targetRoute: string }>;
+    expect(listed).toHaveLength(2);
+    expect(listed.some((f) => f.fileName === '.secret.key')).toBe(false);
+    expect(listed.find((f) => f.fileName === 'R181100420_appendix.pdf')?.targetRoute).toBe('PDF_Only');
   });
 });

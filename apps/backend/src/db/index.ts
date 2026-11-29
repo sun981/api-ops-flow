@@ -10,6 +10,7 @@ import { createWorkflowVersion } from '../services/versionService.js';
 import {
   buildDemoCompositeComponents,
   buildDemoWorkflowGraph,
+  buildStarterCustomNodes,
   DEMO_CONNECTION_ID,
   DEMO_DB_CONNECTION_ID,
   DEMO_PRESET_ID,
@@ -97,10 +98,20 @@ function initTables(sqlite: DatabaseSync): void {
       UNIQUE(connection_id, env)
     );
 
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT 'indigo',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS workflows (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
       graph_json TEXT NOT NULL,
       is_locked INTEGER NOT NULL DEFAULT 0,
       default_env TEXT NOT NULL DEFAULT 'DEV',
@@ -164,6 +175,7 @@ function initTables(sqlite: DatabaseSync): void {
       description TEXT NOT NULL DEFAULT '',
       target_fields_json TEXT NOT NULL,
       mappings_json TEXT NOT NULL,
+      array_mappings_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -263,6 +275,8 @@ function initTables(sqlite: DatabaseSync): void {
   `);
 
   // Safe idempotent migrations for existing SQLite databases
+  ensureColumn(sqlite, 'workflows', 'project_id', 'TEXT');
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_workflows_project ON workflows(project_id);');
   ensureColumn(sqlite, 'workflows', 'review_status', "TEXT NOT NULL DEFAULT 'approved'");
   ensureColumn(sqlite, 'workflows', 'review_note', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(sqlite, 'workflows', 'schedule_enabled', 'INTEGER NOT NULL DEFAULT 0');
@@ -283,6 +297,7 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'custom_nodes', 'sub_graph_json', 'TEXT');
 
   ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
+  ensureColumn(sqlite, 'mapping_presets', 'array_mappings_json', "TEXT NOT NULL DEFAULT '[]'");
 }
 
 export async function seedStarterData(ctx: DbContext): Promise<void> {
@@ -468,6 +483,56 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
       .insert(schema.appSettings)
       .values({
         key: 'starter_db_components_seeded',
+        value: '1',
+        updatedAt: now,
+      })
+      .onConflictDoNothing();
+  }
+
+  // Seed Default Starter Code Custom Nodes (e.g. Local Folder File Matcher) once per DB
+  const seededLocalFileNodesFlag = await ctx.db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, 'starter_local_file_nodes_seeded'))
+    .get();
+
+  if (!seededLocalFileNodesFlag) {
+    for (const cnode of buildStarterCustomNodes()) {
+      const existingNode = await ctx.db
+        .select()
+        .from(schema.customNodes)
+        .where(eq(schema.customNodes.id, cnode.id))
+        .get();
+      if (!existingNode) {
+        await ctx.db.insert(schema.customNodes).values({
+          id: cnode.id,
+          name: cnode.name,
+          description: cnode.description,
+          kind: cnode.kind,
+          category: cnode.category,
+          color: cnode.color,
+          language: cnode.language,
+          mode: cnode.mode,
+          timeoutMs: cnode.timeoutMs,
+          paramsSchemaJson: JSON.stringify(cnode.paramsSchema),
+          code: cnode.code,
+          inputPortsJson: '[]',
+          outputPortsJson: '[]',
+          subGraphJson: null,
+          sampleInputJson: JSON.stringify(cnode.sampleInput),
+          lastTestOutputJson: null,
+          reviewStatus: 'approved',
+          createdBy: 'system',
+          reviewNote: 'Built-in Starter Custom Node',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    await ctx.db
+      .insert(schema.appSettings)
+      .values({
+        key: 'starter_local_file_nodes_seeded',
         value: '1',
         updatedAt: now,
       })

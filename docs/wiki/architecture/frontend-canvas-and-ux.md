@@ -1,9 +1,10 @@
 ---
 title: Frontend Canvas & UX
 type: architecture
-updated: 2026-11-28
+updated: 2026-11-29
 source_files:
   - apps/frontend/src/App.tsx
+  - apps/frontend/src/components/ProjectManagerModal.tsx
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/LoopBoundaryLayer.tsx
   - apps/frontend/src/components/NodeInspector.tsx
@@ -29,10 +30,10 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 1. Top-Level Pages (`App.tsx`)
 
-- **Workflows (`canvas`):** Two-tier decluttered chrome — Top Global Navbar (Navigation + Tasks + ENV + Primary `Save`/`Dry-Run`/`Run`, auto-hidden in Subgraph Mode) + Tier-2 Context Bar (Inline-editable Workflow Title + `Versions`/`Triggers`/`Builder`/`Import`/`Export`, seamlessly swapped for the emerald Subgraph Breadcrumb Bar when editing a Component); Collapsible Left Sidebar (`localStorage`-persisted) with inline `+ New` workflow creation, Palette Search, **Components pinned at top** (with hover `Edit Subgraph` & `Settings` buttons), and collapsible Node category groups; Center React Flow Canvas + Floating Live HUD + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`, and semantic color-coded Toasts (`success`/`error`/`warning`/`info`) with zero native `confirm()`/`prompt()` dialogs anywhere in the app
+- **Workflows (`canvas`):** Two-tier decluttered chrome — Top Global Navbar (Navigation + Tasks + ENV + Primary `Save`/`Dry-Run`/`Run`, auto-hidden in Subgraph Mode) + Tier-2 Context Bar (Inline-editable Workflow Title + **Project Selector Pill** + `Versions`/`Triggers`/`Builder`/`Import`/`Export`, seamlessly swapped for the emerald Subgraph Breadcrumb Bar when editing a Component); Collapsible Left Sidebar (`localStorage`-persisted) with **Project Switcher** (`All Projects` / Project list / `Unassigned` + `ProjectManagerModal` for create/edit/color/safe-delete), inline `+ New` workflow creation (auto-assigns active Project), quick hover **Move to Project**, Palette Search, **Components pinned at top** (with hover `Edit Subgraph` & `Settings` buttons), and collapsible Node category groups; Center React Flow Canvas + Floating Live HUD + Bottom `ExecutionDrawer`, Right 3-Tab `NodeInspector`, and semantic color-coded Toasts (`success`/`error`/`warning`/`info`) with zero native `confirm()`/`prompt()` dialogs anywhere in the app
 - **Connections & Auth (`ConnectionsPage.tsx`):** จัดการ `DEV`/`UAT`/`PROD` Base URL + Multi-header secrets (Lazy-loaded)
 - **Custom Nodes & MCP (`CustomNodesAndMcpPage.tsx`):** Author/Test/Approve Custom Nodes, Approve AI Draft Workflows, จัดการ MCP Bearer Token (Lazy-loaded)
-- **Audit Logs (`AuditLogsPage.tsx`):** ดูประวัติ Execution ถาวรทุกครั้ง (พร้อม `triggeredBy`/`triggerType`, Multi-Step Timeline, Virtualized Table, Retry Failed & Resume Remaining) (Lazy-loaded)
+- **Audit Logs (`AuditLogsPage.tsx`):** ดูประวัติ Execution ถาวรทุกครั้งพร้อม **Project Filter** และ Project badge (พร้อม `triggeredBy`/`triggerType`, Multi-Step Timeline, Virtualized Table, Retry Failed & Resume Remaining) (Lazy-loaded)
 - **Team & Access (`UsersAndRbacPage.tsx` + `LoginScreen.tsx`):** จัดการบัญชีผู้ใช้, role matrix (`admin`/`builder`/`operator`) และสวิตช์เปิด-ปิด Auth & RBAC (Lazy-loaded)
 
 ---
@@ -76,7 +77,7 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 ## 4. Specialized Editors & Modals
 
 - **`SyntaxEditor.tsx` (CodeMirror 6 + One Dark):** ใช้แทน `<textarea>` เสมอสำหรับ JavaScript, Python และ JSON; รองรับ `Mod-Enter` shortcut, custom autocomplete (ทั้ง dot-identifier และ `{{...` template), และ imperative `insertAtCursor()`
-- **`FieldMapperModal.tsx`:** GET Schema Discovery + Data Path Picker + SVG Bezier Drag & Drop Mapping + Transforms/Lookup Table + Dry-run JSON Preview + Mapping Presets (ดึงคอลัมน์ต้นทางได้ทั้งจาก Excel, Manual Form, Code, HTTP และ Loop)
+- **`FieldMapperModal.tsx`:** GET Schema Discovery + **Paste Sample JSON** (`SyntaxEditor`) + Data Path Picker + Multi-CSV Named Ports (ตารางหลัก + ตารางลูก 1:N, ขา `+ CSV` ลากปล่อยบนการ์ดโหนด) + Expandable `array[]` item mapping (`object[]` / `primitive[]`, child row filters, `[]` vs `Omit field`) + SVG Bezier Drag & Drop + Transforms/Lookup Table + **Reference ID Live Preview & Key/Orphan Diagnostics** (Zero HTTP calls) + Mapping Presets (ดึงคอลัมน์ต้นทางได้ทั้งจาก Excel/CSV, Manual Form, Code, HTTP และ Loop)
 - **`CodeEditorModal.tsx`:** Dual JS/Python editor + Snippets + Test Run (`Ctrl+Enter`) + ปุ่ม **Insert Upstream Var** แปลงตัวแปรจากโหนดต้นน้ำเป็น JS (`nodes.id?.body?.data?.id`) หรือ Python (`nodes.get("id", {}).get("body")...`) ตรงตำแหน่งเคอร์เซอร์
 - **`ExecutionDrawer.tsx`:** แท็บ `Items` (Inspect Request/Response JSON, Inline Fix Payload + `Retry Failed`, Export `.xlsx`) และแท็บ `Live Node Trace` (chronological trace ทุกโหนด/ทุกแถว) พร้อมป้ายระบุแหล่งที่มา (`MCP Agent`, `Cron`, `Webhook`)
 - **`CurrentTasksMenu.tsx` + Live External Task Banner (`App.tsx`):** ปุ่ม `Tasks` / `N Running` บน Top Navbar ที่เชื่อมต่อ Global SSE (`/api/executions/active/stream`) ตลอดเวลา แสดงรายการงานที่กำลังรันและเพิ่งจบจากทุกแหล่ง (`MCP Agent`, `Cron`, `Webhook`, `Manual`) พร้อมโหนดปัจจุบัน, progress bar, elapsed timer, ปุ่ม **Watch Live** (สลับไป Workflow นั้นและ attach เข้า `/api/executions/:id/stream` เพื่อ replay + ดูสดบน Canvas), ปุ่ม **Stop** ฉุกเฉิน, สวิตช์ **Auto-watch** เมื่อ Workflow ที่เปิดอยู่ถูกรันจากภายนอก, และแถบ Live Progress Banner ใต้ Navbar สำหรับงานที่กำลังรันอยู่บน Workflow/แท็บอื่น

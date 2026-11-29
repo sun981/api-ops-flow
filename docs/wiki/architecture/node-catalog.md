@@ -1,10 +1,11 @@
 ---
 title: Node Catalog (17 Built-in Types)
 type: architecture
-updated: 2026-11-28
+updated: 2026-11-29
 source_files:
   - packages/shared/src/types.ts
   - packages/shared/src/csvParser.ts
+  - packages/shared/src/exportTables.ts
   - packages/shared/src/fieldMapperEngine.ts
   - packages/shared/src/schemaExtractor.ts
   - packages/shared/src/conditionEvaluator.ts
@@ -29,7 +30,7 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Input** | `excel_input` | Excel / CSV Input | Out: default | `fileName`, `sheetName`, `sheets[]`, `columns[]`, `rows[]`, `hasHeader` | `{ fileName, sheetName, columns, rows, items }` — CSV/TSV และ Paste ใช้ RFC 4180 parser ร่วมกัน (`packages/shared/src/csvParser.ts`) รองรับ multi-line quoted cells, mid-field `"`, `sep=`, `;`, Windows-874/UTF-16LE และ deduplicate header |
 | **Input** | `manual_form` | Manual Form Input | Out: default | `mode` (`form`/`json`), `fields[]`, `rawJson` | `{ ...record, item, items: [record], rows: [record] }` (ผสาน `webhookPayload` อัตโนมัติเมื่อถูกทริกเกอร์ผ่าน Webhook) |
-| **Transform** | `field_mapper` | Field Mapper | In / Out | `schemaSource` (GET path, `dataPath`, `candidatePaths`, `sampleResponse`), `targetFields[]`, `mappings[]`, `presetId` | Top-level: `{ ...first, item, items, rows, originalRows, validationErrors }`<br>Loop: `{ ...mapped, item: mapped, items }` |
+| **Transform** | `field_mapper` | Field Mapper | In *(or dynamic Named CSV Ports + `+ Add CSV` drop handle)* / Out | `schemaSource`, `inputPorts[]`, `primaryPortId`, `primaryKeyColumn`, `failOnOrphanChildRows`, `targetFields[]` (รองรับ `itemType`/`itemFields[]`), `mappings[]`, `arrayMappings[]` (1:N child join + `emptyBehavior` + `filters[]` + `itemMappings[]`/`primitiveRule`), `presetId` | Top-level: `{ ...first, item, items, rows, originalRows, validationErrors, diagnostics }`<br>Loop: `{ ...mapped, item: mapped, items }` — ในโหมด Multi-CSV จะ fail ทันทีหากคีย์หลักว่างหรือซ้ำ |
 | **Transform** | `set_fields` | Set / Edit Fields | In / Out | `keepExisting` (merge/replace), `fields[]` (`key` dot-path, `value` with expressions & pipe filters, `valueType`: `auto`/`string`/`number`/`boolean`/`json`) | Top-level: แปลงทุกแถวหากต้นน้ำเป็น array หรือแปลง object เดี่ยว<br>Loop: แปลง object ของรอบปัจจุบัน |
 | **Transform** | `code` | Code (JS / Python) | In / Out | `language` (`javascript`/`python`), `mode` (`all_items`/`per_item`), `timeoutMs`, `code` | Top-level: `{ items, rows, logs, durationMs, language }` (หรือ `{ ...obj, result, item, items }`)<br>Loop: `{ ...resObj, item, result, logs }` |
 | **Transform / Action** | `custom_node` | Custom / Component | In / Out *(dynamic named ports when `kind === 'composite'`)* | `customNodeId`, `customNodeName`, `kind` (`code` \| `composite`), `params` (dynamic from `paramsSchema` with `{{...}}` support) | `code`: เหมือนโหนด `code` + `customNodeName`<br>`composite`: `{ ok, componentId, componentName, activePorts[], portOutputs{}, primaryOutput, item, items, steps[], durationMs }` — รองรับ multi-port routing และบังคับ `reviewStatus === 'approved'` แบบ recursive บน PROD |
@@ -40,7 +41,7 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 | **Control** | `merge` | Merge / Collect | In / Out | `mode` (`collect`/`combine`), `includeOriginalRow`, `extraFields[]` | Loop: `{ ...origRow, ...extra, status, httpStatus }`<br>Top-level: `{ ...extra, items, count, mode }` |
 | **Action** | `http_request` | HTTP Request | In / Out | `connectionId`, `method`, `path`, `queryParams[]`, `headers[]`, `bodyMode` (`mapped`/`json`/`multipart`/`none`), `bodyExpression` (default `{{input}}`), `rawBody`, `multipartFields[]`, `timeoutMs`, `retries`, `retryDelayMs` | `{ ok, status, body, headers, durationMs, url, method, error }` (Smart Retry เฉพาะ network/429/5xx + `Retry-After`) |
 | **Action** | `db_operation` | Database Operation | In / Out | `connectionId` (DB connection), `operation` (`select`/`insert`/`update`/`delete`/`raw_sql`), `table`, `selectColumns`, `columns[]`, `where[]`, `orderBy`, `limit`, `returning`, `allowBulkWithoutWhere`, `rawSql`, `rawParams[]`, `timeoutMs` | `{ ok, operation, dialect, table, sql, params, rows, items, item, rowCount, affectedRows, lastInsertId, durationMs, error }` — Parameterized query 100% รองรับ PostgreSQL / MySQL / SQLite / MSSQL + WHERE guard + PROD 409 guard |
-| **Output** | `export_excel` | Export Excel / CSV | In only | `format` (`xlsx`/`csv`), `fileName`, `includeOriginalFields`, `includeMetaColumns`, `extractResponseFields[]` | `{ fileName, downloadUrl, rowCount, format }` |
+| **Output** | `export_excel` | Export Excel / CSV | In only | `dataSource` (`auto`/`upstream_items`/`execution_logs`), `format` (`xlsx`/`csv`/`csv_zip`), `fileName`, `arrayMode` (`multi_sheet`/`delimiter`/`json`/`explode`), `parentKeyField`, `arrayDelimiter`, `flattenNestedObjects`, `includeArrayCounts`, `explodeField`, `preserveLeadingZeros`, `includeOriginalFields`, `includeMetaColumns`, `extractResponseFields[]` | `{ dataSource, fileName, downloadUrl, format, effectiveArrayMode?, parentKeyField?, rowCount, sheets[]?, warnings[]? }` — รองรับทั้ง Export รายงาน HTTP/DB Logs และ Export ข้อมูลตรงจาก `field_mapper`/`code` โดยไม่ต้องยิง API (Multi-Sheet `.xlsx`, Multi-CSV `.zip`, Flat `.csv` พร้อมป้องกัน Excel ตัดเลข `0` นำหน้าและเลข ID ยาวด้วย `numFmt='@'`) |
 | **Annotation** | `sticky_note` | Sticky Note | None | `title`, `text`, `color` (`amber`/`sky`/`emerald`/`rose`/`violet`), `width`, `height` | **ไม่รันใน Execution Engine และไม่นับเลข `#1..#N`** |
 | **Component** | `component_input` | Component Input | Out: dynamic `ports[]` | `ports[]` (`id`, `label`, `color`), `sampleInput` | ใช้ภายใน Composite Component `subGraph` — ส่งค่าเข้าผ่าน `{{input}}`, `{{ports.<id>}}` และ `{{params.<name>}}` |
 | **Component** | `component_output` | Component Output | In only | `portId`, `portLabel`, `color`, `outputExpression` (default `{{input}}`) | ใช้ภายใน Composite Component `subGraph` — ส่งค่าออกไปเปิดใช้งาน Output Port `portId` ของกล่อง Component ด้านนอก |
@@ -51,10 +52,12 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 
 - **`schemaExtractor.ts`:**
   - `detectCandidateDataPaths(sample)` หาพาธของ record ตัวอย่างอัตโนมัติ (เช่น `data.items[0]`, `data`, `$`)
-  - `extractFieldsFromSample(sample, dataPath)` สกัด nested paths พร้อมทำเครื่องหมาย read-only hint (`id`, `createdAt`, `updatedAt`, ฯลฯ → `included: false`)
+  - `extractFieldsFromSample(sample, dataPath)` สกัด nested paths พร้อมทำเครื่องหมาย read-only hint (`id`, `createdAt`, `updatedAt`, ฯลฯ → `included: false`) และแตก item schema ของฟิลด์ `array` (`itemType: 'object' | 'primitive'`, `itemFields[]` รวม nested object ใน item โดย merge keys ข้ามตัวอย่างแรกไม่เกิน 5 รายการ)
+  - `extractFieldsFromJsonSample(rawJson)` สำหรับ **Paste Sample JSON** ใน UI (เลือก `$` อัตโนมัติเมื่อเป็น payload object ตรง ๆ)
 - **`fieldMapperEngine.ts`:**
-  - `autoMatchColumns()` จับคู่คอลัมน์ภาษาไทย/อังกฤษอัตโนมัติผ่าน `SYNONYM_GROUPS` (เช่น `อีเมลบริษัท` ↔ `email`, `แผนก` ↔ `departmentCode`)
-  - โหมดการ map: `column`, `static`, `concat`, `split` + `defaultValue` + transforms (`trim`, `lookupTable`, `caseMode`, `castType`: `string`/`number`/`boolean`/`array`)
+  - `autoMatchColumns()` และ `autoMatchArrayItemColumns()` จับคู่คอลัมน์ภาษาไทย/อังกฤษอัตโนมัติผ่าน `SYNONYM_GROUPS` (รวม `Reference ID`, `FileName`, `Title`)
+  - โหมดการ map: `column`, `static`, `concat`, `split` + `defaultValue` + transforms (`trim`, `lookupTable`, `caseMode`, `castType`: `string`/`number`/`boolean`/`array`/`json`)
+  - **`applyMultiTableFieldMappings(tables, config)`:** รวมหลาย CSV ด้วย text join key (`normalizeJoinKey` ไม่ cast เป็นตัวเลข จึงรักษา `00127` เสมอ), pre-group แถวลูกแยกแต่ละ `ArrayFieldMappingRule` ก่อนประกอบ payload (ไม่เกิด Cartesian product), รองรับการใช้ตารางลูกเดิมซ้ำคนละฟิลด์พร้อม `filters[]`, รองรับ `object[]` (รวม nested object ใน item) และ `primitive[]`, เลือก `emptyBehavior` เป็น `[]` หรือ `omit`, และคืน `diagnostics` + `fatalKeyErrors` (คีย์หลักว่าง/ซ้ำ, แถวลูก orphan, รายการหลักที่ไม่มีแถวลูก)
 
 ---
 

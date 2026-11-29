@@ -5,6 +5,7 @@ import {
   Edit3,
   Eye,
   FastForward,
+  FolderOpen,
   History,
   Layers,
   RefreshCw,
@@ -13,17 +14,22 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ExecutionDetail, ExecutionItemLog, ExecutionSummary } from '@api-ops/shared';
+import type { ExecutionDetail, ExecutionItemLog, ExecutionSummary, Project } from '@api-ops/shared';
 import { api } from '../api/client';
+import { getProjectColorStyle } from '../components/ProjectManagerModal';
 import { SyntaxEditor } from '../components/SyntaxEditor';
 import { VirtualTable } from '../components/VirtualTable';
 
 interface AuditLogsPageProps {
+  projects?: Project[];
+  initialProjectFilter?: string;
   onRetryFailedFromAudit: (execution: ExecutionDetail) => void;
   onResumeIncompleteFromAudit?: (execution: ExecutionDetail) => void;
 }
 
 export function AuditLogsPage({
+  projects = [],
+  initialProjectFilter = '',
   onRetryFailedFromAudit,
   onResumeIncompleteFromAudit,
 }: AuditLogsPageProps) {
@@ -31,24 +37,35 @@ export function AuditLogsPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ExecutionDetail | null>(null);
   const [envFilter, setEnvFilter] = useState('');
+  const [projectFilter, setProjectFilter] = useState(
+    initialProjectFilter === '__all__' ? '' : initialProjectFilter
+  );
   const [loading, setLoading] = useState(false);
   const [inspectItem, setInspectItem] = useState<ExecutionItemLog | null>(null);
   const [inspectStepIdx, setInspectStepIdx] = useState(0);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
 
+  const projectById = new Map(projects.map((p) => [p.id, p]));
+
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await api.listExecutions(envFilter ? { env: envFilter } : undefined);
+      const filters: { env?: string; projectId?: string } = {};
+      if (envFilter) filters.env = envFilter;
+      if (projectFilter) filters.projectId = projectFilter;
+      const list = await api.listExecutions(
+        Object.keys(filters).length > 0 ? filters : undefined
+      );
       setExecutions(list);
-      if (list.length > 0 && !selectedId) {
-        setSelectedId(list[0].id);
-      }
+      setSelectedId((prev) => {
+        if (prev && list.some((ex) => ex.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
     } finally {
       setLoading(false);
     }
-  }, [envFilter, selectedId]);
+  }, [envFilter, projectFilter]);
 
   useEffect(() => {
     void loadList();
@@ -160,12 +177,34 @@ export function AuditLogsPage({
     <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Left History List */}
       <div className="flex w-96 shrink-0 flex-col border-r border-slate-800 bg-slate-900/70">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
-            <History className="h-4 w-4 text-indigo-400" />
-            Permanent Audit Logs
+        <div className="space-y-2 border-b border-slate-800 px-4 py-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+              <History className="h-4 w-4 text-indigo-400" />
+              Permanent Audit Logs
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadList()}
+              className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
           </div>
           <div className="flex items-center gap-1.5">
+            <select
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
+            >
+              <option value="">All Projects</option>
+              <option value="__unassigned__">Unassigned</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
             <select
               value={envFilter}
               onChange={(e) => setEnvFilter(e.target.value)}
@@ -176,13 +215,6 @@ export function AuditLogsPage({
               <option value="UAT">UAT</option>
               <option value="PROD">PROD</option>
             </select>
-            <button
-              type="button"
-              onClick={() => void loadList()}
-              className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            </button>
           </div>
         </div>
 
@@ -192,7 +224,10 @@ export function AuditLogsPage({
               No execution logs recorded yet.
             </div>
           ) : (
-            executions.map((ex) => (
+            executions.map((ex) => {
+              const proj = ex.projectId ? projectById.get(ex.projectId) : undefined;
+              const projStyle = proj ? getProjectColorStyle(proj.color) : null;
+              return (
               <button
                 key={ex.id}
                 type="button"
@@ -207,17 +242,27 @@ export function AuditLogsPage({
                   <span className="truncate text-xs font-semibold text-white">
                     {ex.workflowName}
                   </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                      ex.env === 'PROD'
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : ex.env === 'UAT'
-                          ? 'bg-amber-500/20 text-amber-300'
-                          : 'bg-emerald-500/20 text-emerald-300'
-                    }`}
-                  >
-                    {ex.env}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {proj && projStyle && (
+                      <span
+                        className={`inline-flex max-w-[110px] items-center gap-1 truncate rounded border px-1.5 py-0.2 text-[9px] font-semibold ${projStyle.badge}`}
+                      >
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${projStyle.dot}`} />
+                        <span className="truncate">{proj.name}</span>
+                      </span>
+                    )}
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        ex.env === 'PROD'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : ex.env === 'UAT'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                      }`}
+                    >
+                      {ex.env}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span>
@@ -235,7 +280,8 @@ export function AuditLogsPage({
                   </div>
                 )}
               </button>
-            ))
+              );
+            })
           )}
         </div>
       </div>
@@ -302,20 +348,67 @@ export function AuditLogsPage({
                     Retry Failed ({detail.failedCount})
                   </button>
                 )}
-                <a
-                  href={api.getExportDownloadUrl(detail.id, 'xlsx')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                >
-                  <Download className="h-3.5 w-3.5 text-emerald-400" />
-                  Excel (.xlsx)
-                </a>
-                <a
-                  href={api.getExportDownloadUrl(detail.id, 'csv')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                >
-                  <Download className="h-3.5 w-3.5 text-sky-400" />
-                  CSV
-                </a>
+                {(() => {
+                  const exportFiles: Array<{ label: string; fileName: string }> = [];
+                  const seen = new Set<string>();
+                  for (const nr of detail.nodeRuns ?? []) {
+                    if (nr.nodeType === 'export_excel' && nr.output && typeof nr.output === 'object') {
+                      const out = nr.output as { fileName?: unknown; _dryRun?: unknown };
+                      if (!out._dryRun && typeof out.fileName === 'string' && out.fileName && !seen.has(out.fileName)) {
+                        seen.add(out.fileName);
+                        exportFiles.push({ label: nr.nodeLabel || out.fileName, fileName: out.fileName });
+                      }
+                    }
+                  }
+                  if (detail.exportFileName && !seen.has(detail.exportFileName)) {
+                    exportFiles.push({ label: detail.exportFileName, fileName: detail.exportFileName });
+                  }
+                  return exportFiles.map((ef) => (
+                    <div key={ef.fileName} className="inline-flex items-center gap-1">
+                      <a
+                        href={api.getExportDownloadUrl(detail.id, undefined, ef.fileName)}
+                        title={ef.fileName}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                      >
+                        <Download className="h-3.5 w-3.5 text-emerald-400" />
+                        {ef.fileName}
+                      </a>
+                      <button
+                        type="button"
+                        title={`เปิดโฟลเดอร์และคัดลอก Path ของ ${ef.fileName}`}
+                        onClick={() => {
+                          void api
+                            .revealExportFile(detail.id, ef.fileName)
+                            .then((r) => {
+                              void navigator.clipboard?.writeText(r.folder).catch(() => {});
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/15 p-1.5 text-amber-200 hover:bg-amber-500/25"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ));
+                })()}
+                {detail.itemLogs.length > 0 && (
+                  <>
+                    <a
+                      href={api.getExportDownloadUrl(detail.id, 'xlsx')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Download className="h-3.5 w-3.5 text-emerald-400" />
+                      Logs (.xlsx)
+                    </a>
+                    <a
+                      href={api.getExportDownloadUrl(detail.id, 'csv')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Download className="h-3.5 w-3.5 text-sky-400" />
+                      Logs (.csv)
+                    </a>
+                  </>
+                )}
               </div>
             </div>
 

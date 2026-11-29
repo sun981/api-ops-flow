@@ -80,3 +80,13 @@ updated: 2026-11-28
   2. เพิ่มโหนด `db_operation` (Parameterized CRUD + `:param` Raw SQL + identifier allowlist + WHERE guard) และขยาย `custom_nodes` ด้วย `kind: 'code' | 'composite'` + `inputPorts` + `outputPorts` + `subGraph` พร้อมโหนดขอบเขต `component_input` / `component_output` ที่รัน recursive ได้ (depth ≤ 6, cycle guard) และรองรับ multi-port branch pruning
   3. อัปเกรด `inspectProdRiskDeep()` และ `assertCustomNodesApprovedRecursive()` ให้สแกนลึกเข้าไปใน `subGraph` ของทุก Composite Component เพื่อไม่ให้ mutating DB/HTTP actions หรือ AI drafts หลุดรอดจาก PROD gate
 - **Consequences:** ผู้ใช้สามารถสร้าง/จัดกลุ่ม Component เฉพาะทาง (เช่น `DB: Add Customer (Safe)`, `DB: Delete Customer by Email`) ดับเบิลคลิกเจาะแก้ไส้ในบน Canvas และต่อสายแบบ ComfyUI multi-port ได้ทันที พร้อม Demo SQLite (`demo-ops.db`) ที่ทดสอบได้ทันทีตั้งแต่เปิดแอป.
+
+---
+
+## ADR-009: Workflow Projects (Global Shared Resources) & Multi-CSV Extension on `field_mapper`
+- **Status:** Accepted (2026-11-29)
+- **Context:** ผู้ใช้ต้องการจัดหมวดหมู่ Workflow ตามโปรเจกต์เพื่อจัดการและกรอง Audit Logs ได้ง่ายโดยไม่ต้องสร้าง Connections/Components ซ้ำทุกโปรเจกต์ และต้องการประกอบ 1 JSON payload ต่อแถวตารางหลักจากหลาย CSV (เช่น 5 ไฟล์) พร้อมฟิลด์ array ลูก (เช่น `recipients[]`, `attachments[]`) โดยไม่ทำให้ workflow เดิมพังและพร้อมรับผลจากโหนด SQL Query ในเฟส 2.
+- **Decision:**
+  1. เพิ่มตาราง `projects` + `workflows.project_id` (nullable, `ON DELETE SET NULL`) โดยคง Connections, Custom Components และ Mapping Presets เป็น Global Shared และลบ Project จะย้าย workflows กลับเป็น `Unassigned` อย่างปลอดภัยเสมอ
+  2. ขยาย `field_mapper` เดิมด้วย optional `inputPorts`, `primaryPortId`, `primaryKeyColumn`, `failOnOrphanChildRows`, `arrayMappings` (และ `itemType`/`itemFields` บน `TargetField`) + shared `applyMultiTableFieldMappings()` ที่ pre-group แต่ละตารางลูกด้วย text key (`normalizeJoinKey` รักษาเลขศูนย์นำหน้า `00127`) ก่อนประกอบ payload เพื่อป้องกัน Cartesian product, รองรับ child reuse + row filter, `[]`/`omit`, และ strict runtime error เมื่อคีย์หลักว่างหรือซ้ำ
+- **Consequences:** Workflow เดิมทำงานเหมือนเดิม 100%, ต่อหลาย CSV เข้า `field_mapper` ผ่านขาพอร์ตที่มีชื่อหรือขา `+ CSV` ได้ทันที, Preview ฝั่ง Frontend กับ Runtime ฝั่ง Backend ใช้ shared engine เดียวกันตรง 100%, และพร้อมต่อ `sql_query` เข้าหลัง/หน้าได้ในเฟส 2.

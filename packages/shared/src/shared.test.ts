@@ -3,18 +3,25 @@ import {
   analyzeLoopScopes,
   analyzeUpstreamContext,
   applyFieldMappings,
+  applyMultiTableFieldMappings,
+  autoMatchArrayItemColumns,
   autoMatchColumns,
+  buildExportTablesFromItems,
   deduplicateColumnNames,
   deriveFlowOutput,
   describeExpressionReferences,
   detectCandidateDataPaths,
   evaluateIfCondition,
   evaluateSwitchNode,
+  extractFieldsFromJsonSample,
   extractFieldsFromSample,
+  FieldMapperConfigSchema,
   getByPath,
   getNextNodeNumber,
+  inferStaticNodeOutput,
   isMutatingDbOperation,
   isMutatingDbSql,
+  normalizeJoinKey,
   parseDelimitedText,
   resolveExpressionValue,
   resolveJsonTemplate,
@@ -755,5 +762,364 @@ describe('@api-ops/shared', () => {
       { viaHandle: 'duplicate', insideLoop: true }
     );
     expect(portFlow).toEqual({ existingId: 7 });
+  });
+
+  it('extracts nested array-of-objects and primitive array schemas from Sample JSON and GET responses', () => {
+    const sampleJson = JSON.stringify({
+      referenceId: 'REF-001',
+      title: 'Access request',
+      recipients: [
+        { name: 'A', contact: { email: 'a@example.com' } },
+        { name: 'B', contact: { email: 'b@example.com', phone: '081-000-0000' } },
+      ],
+      attachments: [{ fileName: 'request.pdf' }],
+      tags: ['urgent', 'it'],
+    });
+
+    const extracted = extractFieldsFromJsonSample(sampleJson);
+    expect(extracted.dataPath).toBe('$');
+
+    const recipientsField = extracted.targetFields.find((f) => f.path === 'recipients');
+    expect(recipientsField?.type).toBe('array');
+    expect(recipientsField?.itemType).toBe('object');
+    expect(recipientsField?.itemFields?.map((i) => i.path)).toEqual([
+      'name',
+      'contact.email',
+      'contact.phone',
+    ]);
+
+    const tagsField = extracted.targetFields.find((f) => f.path === 'tags');
+    expect(tagsField?.type).toBe('array');
+    expect(tagsField?.itemType).toBe('primitive');
+
+    // Static output inference populates array item samples for downstream variable pickers
+    const inferred = inferStaticNodeOutput({
+      id: 'fm_1',
+      type: 'field_mapper',
+      label: 'Mapper',
+      config: { targetFields: extracted.targetFields },
+    }) as { item: { recipients: Array<{ name: unknown; contact: { email: unknown } }> } };
+    expect(Array.isArray(inferred.item.recipients)).toBe(true);
+    expect(inferred.item.recipients[0]?.contact?.email).toBe('a@example.com');
+  });
+
+  it('joins 5 CSV tables by text Reference ID (preserving 00127, no Cartesian product, child reuse + filter, [] vs omit, key & orphan diagnostics)', () => {
+    expect(normalizeJoinKey(' 00127 ')).toBe('00127');
+    expect(normalizeJoinKey(null)).toBe('');
+
+    const requestsCsv = parseDelimitedText(
+      'Reference ID,Title\nREF-001,Access request\n00127,Leading zero request\n127,Numeric lookalike\n'
+    );
+    const recipientsCsv = parseDelimitedText(
+      'Reference ID,Name,Email\nREF-001,A,A@Example.com\nREF-001,B,b@example.com\nREF-001,C,c@example.com\n00127,Zero User,zero@example.com\nREF-ORPHAN,Ghost,ghost@example.com\n,NoKey,nokey@example.com\n'
+    );
+    const attachmentsCsv = parseDelimitedText(
+      'Reference ID,FileName\nREF-001,request.pdf\nREF-001,approval.pdf\n'
+    );
+    // Reused child table filtered into approvers[] vs cc[]
+    const contactsCsv = parseDelimitedText(
+      'Reference ID,Role,Email\nREF-001,APPROVER,boss@example.com\nREF-001,CC,audit@example.com\nREF-001,CC,sec@example.com\n'
+    );
+    const tagsCsv = parseDelimitedText(
+      'Reference ID,Tag\nREF-001, urgent \nREF-001, IT \n'
+    );
+
+    const cfg = FieldMapperConfigSchema.parse({
+      inputPorts: [
+        { id: 'requests', label: 'Requests', color: 'emerald' },
+        { id: 'recipients', label: 'Recipients', color: 'violet' },
+        { id: 'attachments', label: 'Attachments', color: 'sky' },
+        { id: 'contacts', label: 'Contacts', color: 'amber' },
+        { id: 'tags', label: 'Tags', color: 'cyan' },
+      ],
+      primaryPortId: 'requests',
+      primaryKeyColumn: 'Reference ID',
+      targetFields: [
+        { path: 'referenceId', type: 'string', required: true, included: true },
+        { path: 'title', type: 'string', required: true, included: true },
+        {
+          path: 'recipients',
+          type: 'array',
+          required: false,
+          included: true,
+          itemType: 'object',
+          itemFields: [
+            { path: 'name', type: 'string', included: true },
+            { path: 'email', type: 'string', included: true },
+          ],
+        },
+        {
+          path: 'attachments',
+          type: 'array',
+          required: false,
+          included: true,
+          itemType: 'object',
+          itemFields: [{ path: 'fileName', type: 'string', included: true }],
+        },
+        {
+          path: 'approvers',
+          type: 'array',
+          required: false,
+          included: true,
+          itemType: 'object',
+          itemFields: [{ path: 'contact.email', type: 'string', included: true }],
+        },
+        {
+          path: 'cc',
+          type: 'array',
+          required: false,
+          included: true,
+          itemType: 'object',
+          itemFields: [{ path: 'email', type: 'string', included: true }],
+        },
+        {
+          path: 'tags',
+          type: 'array',
+          required: false,
+          included: true,
+          itemType: 'primitive',
+        },
+      ],
+      mappings: [
+        { targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'Reference ID' },
+        { targetPath: 'title', sourceMode: 'column', sourceColumn: 'Title' },
+      ],
+      arrayMappings: [
+        {
+          targetPath: 'recipients',
+          childPortId: 'recipients',
+          childKeyColumn: 'Reference ID',
+          emptyBehavior: 'empty_array',
+          itemMode: 'object',
+          itemMappings: [
+            { targetPath: 'name', sourceMode: 'column', sourceColumn: 'Name' },
+            {
+              targetPath: 'email',
+              sourceMode: 'column',
+              sourceColumn: 'Email',
+              transforms: { trim: true, caseMode: 'lower', castType: 'none', lookupTable: [] },
+            },
+          ],
+        },
+        {
+          targetPath: 'attachments',
+          childPortId: 'attachments',
+          childKeyColumn: 'Reference ID',
+          emptyBehavior: 'omit',
+          itemMode: 'object',
+          itemMappings: [{ targetPath: 'fileName', sourceMode: 'column', sourceColumn: 'FileName' }],
+        },
+        {
+          targetPath: 'approvers',
+          childPortId: 'contacts',
+          childKeyColumn: 'Reference ID',
+          emptyBehavior: 'empty_array',
+          itemMode: 'object',
+          filters: [{ column: 'Role', operator: 'eq', value: 'APPROVER' }],
+          itemMappings: [{ targetPath: 'contact.email', sourceMode: 'column', sourceColumn: 'Email' }],
+        },
+        {
+          targetPath: 'cc',
+          childPortId: 'contacts',
+          childKeyColumn: 'Reference ID',
+          emptyBehavior: 'omit',
+          itemMode: 'object',
+          filters: [{ column: 'Role', operator: 'eq', value: 'CC' }],
+          itemMappings: [{ targetPath: 'email', sourceMode: 'column', sourceColumn: 'Email' }],
+        },
+        {
+          targetPath: 'tags',
+          childPortId: 'tags',
+          childKeyColumn: 'Reference ID',
+          emptyBehavior: 'empty_array',
+          itemMode: 'primitive',
+          primitiveRule: {
+            targetPath: 'tags',
+            sourceMode: 'column',
+            sourceColumn: 'Tag',
+            transforms: { trim: true, caseMode: 'lower', castType: 'string', lookupTable: [] },
+          },
+        },
+      ],
+    });
+
+    const out = applyMultiTableFieldMappings(
+      {
+        requests: { portId: 'requests', label: 'Requests', ...requestsCsv },
+        recipients: { portId: 'recipients', label: 'Recipients', ...recipientsCsv },
+        attachments: { portId: 'attachments', label: 'Attachments', ...attachmentsCsv },
+        contacts: { portId: 'contacts', label: 'Contacts', ...contactsCsv },
+        tags: { portId: 'tags', label: 'Tags', ...tagsCsv },
+      },
+      cfg
+    );
+
+    expect(out.fatalKeyErrors).toHaveLength(0);
+    expect(out.items).toHaveLength(3);
+
+    // 1. REF-001: 3 recipients + 2 attachments (no 3x2 Cartesian product), reused contacts split by filter, primitive tags
+    expect(out.items[0]).toEqual({
+      referenceId: 'REF-001',
+      title: 'Access request',
+      recipients: [
+        { name: 'A', email: 'a@example.com' },
+        { name: 'B', email: 'b@example.com' },
+        { name: 'C', email: 'c@example.com' },
+      ],
+      attachments: [{ fileName: 'request.pdf' }, { fileName: 'approval.pdf' }],
+      approvers: [{ contact: { email: 'boss@example.com' } }],
+      cc: [{ email: 'audit@example.com' }, { email: 'sec@example.com' }],
+      tags: ['urgent', 'it'],
+    });
+
+    // 2. Leading zero "00127" preserved as string and distinct from "127"; omit vs []
+    expect(out.items[1]).toEqual({
+      referenceId: '00127',
+      title: 'Leading zero request',
+      recipients: [{ name: 'Zero User', email: 'zero@example.com' }],
+      approvers: [],
+      tags: [],
+    });
+    expect('attachments' in out.items[1]).toBe(false);
+    expect('cc' in out.items[1]).toBe(false);
+
+    // 3. "127" did NOT match "00127" child row -> recipients defaults to []
+    expect(out.items[2]).toEqual({
+      referenceId: '127',
+      title: 'Numeric lookalike',
+      recipients: [],
+      approvers: [],
+      tags: [],
+    });
+
+    // Diagnostics capture both missing_parent_key ('REF-ORPHAN') and empty_child_key ('')
+    expect(out.diagnostics.orphanChildRows).toHaveLength(2);
+    expect(out.diagnostics.orphanChildRows.some((o) => o.key === 'REF-ORPHAN' && o.reason === 'missing_parent_key')).toBe(true);
+    expect(out.diagnostics.orphanChildRows.some((o) => o.key === '' && o.reason === 'empty_child_key')).toBe(true);
+    expect(out.diagnostics.parentsWithoutChildren.length).toBeGreaterThanOrEqual(4);
+
+    // Auto-match helper for array item columns
+    const matchedItems = autoMatchArrayItemColumns(
+      ['Name', 'Email'],
+      [
+        { path: 'name', type: 'string', required: false, included: true, isReadOnlyHint: false, isCustom: false },
+        { path: 'email', type: 'string', required: false, included: true, isReadOnlyHint: false, isCustom: false },
+      ]
+    );
+    expect(matchedItems.find((m) => m.targetPath === 'email')?.sourceColumn).toBe('Email');
+  });
+
+  it('detects empty and duplicate primary keys in multi-table mode', () => {
+    const cfg = FieldMapperConfigSchema.parse({
+      inputPorts: [{ id: 'req', label: 'Requests' }],
+      primaryPortId: 'req',
+      primaryKeyColumn: 'Reference ID',
+      targetFields: [{ path: 'referenceId', type: 'string', included: true }],
+      mappings: [{ targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'Reference ID' }],
+    });
+
+    const out = applyMultiTableFieldMappings(
+      {
+        req: {
+          portId: 'req',
+          label: 'Requests',
+          columns: ['Reference ID', 'Title'],
+          rows: [
+            { 'Reference ID': 'REF-001', Title: 'First' },
+            { 'Reference ID': '   ', Title: 'Blank key' },
+            { 'Reference ID': 'REF-001', Title: 'Duplicate key' },
+          ],
+        },
+      },
+      cfg
+    );
+
+    expect(out.diagnostics.emptyPrimaryKeys).toHaveLength(1);
+    expect(out.diagnostics.emptyPrimaryKeys[0].rowIndex).toBe(1);
+    expect(out.diagnostics.duplicatePrimaryKeys).toHaveLength(1);
+    expect(out.diagnostics.duplicatePrimaryKeys[0].rowIndex).toBe(2);
+    expect(out.diagnostics.duplicatePrimaryKeys[0].key).toBe('REF-001');
+    expect(out.fatalKeyErrors).toHaveLength(2);
+  });
+
+  it('builds 1:N export tables across multi_sheet, delimiter, json, and explode modes with leading-zero preservation', () => {
+    const sampleItems = [
+      {
+        _id: 'LGC001',
+        RequestNumber: 'LGC001',
+        ProjectHead: { _id: '01069638', Name: 'Torboon' },
+        LegalSupervisors: ['Joy', 'Chanida'],
+        Files: [
+          { FileName: 'a.pdf', Size: 100 },
+          { FileName: 'b.docx', Size: 200 },
+        ],
+        NotifyPersons: [
+          { _id: '01032469', Name: 'Alice', Email: 'alice@corp.th' },
+        ],
+      },
+      {
+        _id: 'LGC002',
+        RequestNumber: 'LGC002',
+        ProjectHead: { _id: '00127', Name: 'Bob' },
+        LegalSupervisors: ['Kititat'],
+        Files: [],
+        NotifyPersons: [],
+      },
+    ];
+
+    // 1. Multi-Sheet (Master + 1 Child sheet per object[])
+    const multi = buildExportTablesFromItems(sampleItems, {
+      format: 'xlsx',
+      fileName: 'Requests',
+      arrayMode: 'multi_sheet',
+      parentKeyField: 'RequestNumber',
+      arrayDelimiter: '; ',
+      flattenNestedObjects: true,
+      includeArrayCounts: true,
+    });
+    expect(multi.effectiveArrayMode).toBe('multi_sheet');
+    expect(multi.sheets.map((s) => s.name)).toEqual(['Requests', 'Files', 'NotifyPersons']);
+    expect(multi.sheets[0].rows).toHaveLength(2);
+    expect(multi.sheets[0].rows[0]['ProjectHead._id']).toBe('01069638');
+    expect(multi.sheets[0].rows[0].LegalSupervisors).toBe('Joy; Chanida');
+    expect(multi.sheets[0].rows[0].Files_count).toBe(2);
+    expect(multi.sheets[0].rows[1].Files_count).toBe(0);
+    expect(multi.sheets[1].columns[0]).toBe('RequestNumber');
+    expect(multi.sheets[1].rows).toHaveLength(2);
+    expect(multi.sheets[1].rows[0]).toEqual({ RequestNumber: 'LGC001', FileName: 'a.pdf', Size: 100 });
+    expect(multi.sheets[2].rows[0]._id).toBe('01032469');
+
+    // 2. Delimiter flat mode (1 row per parent)
+    const delim = buildExportTablesFromItems(sampleItems, {
+      format: 'csv',
+      fileName: 'Flat',
+      arrayMode: 'delimiter',
+      arrayDelimiter: ' | ',
+    });
+    expect(delim.sheets).toHaveLength(1);
+    expect(delim.sheets[0].rows[0].Files).toBe('a.pdf | b.docx');
+    expect(delim.sheets[0].rows[0].NotifyPersons).toBe('Alice (alice@corp.th)');
+
+    // 3. Single CSV fallback when multi_sheet is requested
+    const csvFallback = buildExportTablesFromItems(sampleItems, {
+      format: 'csv',
+      arrayMode: 'multi_sheet',
+    });
+    expect(csvFallback.effectiveArrayMode).toBe('json');
+    expect(csvFallback.warnings.length).toBeGreaterThan(0);
+    expect(JSON.parse(String(csvFallback.sheets[0].rows[0].Files))).toHaveLength(2);
+
+    // 4. Single-field Explode mode (LEFT JOIN keeps LGC002, avoids Cartesian with NotifyPersons)
+    const exploded = buildExportTablesFromItems(sampleItems, {
+      format: 'csv',
+      arrayMode: 'explode',
+      explodeField: 'Files',
+    });
+    expect(exploded.sheets).toHaveLength(1);
+    expect(exploded.sheets[0].rows).toHaveLength(3); // 2 files for LGC001 + 1 empty-file row for LGC002
+    expect(exploded.sheets[0].rows[0]['Files.FileName']).toBe('a.pdf');
+    expect(exploded.sheets[0].rows[1]['Files.FileName']).toBe('b.docx');
+    expect(exploded.sheets[0].rows[2].RequestNumber).toBe('LGC002');
+    expect(JSON.parse(String(exploded.sheets[0].rows[0].NotifyPersons))).toHaveLength(1);
   });
 });

@@ -404,6 +404,60 @@ app.post('/_dashboard/config', async (req) => {
   };
 });
 
+// Migration Requests API (for testing Multi-CSV -> nested JSON array payloads)
+const migrationRequests: Array<Record<string, unknown>> = [
+  {
+    referenceId: 'REF-001',
+    title: 'Access request',
+    recipients: [
+      { name: 'A', email: 'a@example.com' },
+      { name: 'B', email: 'b@example.com' },
+    ],
+    attachments: [{ fileName: 'request.pdf' }],
+    tags: ['urgent', 'it'],
+  },
+];
+
+app.get('/api/v1/migration/requests', async (req) => {
+  const q = req.query as { limit?: string };
+  const limit = Math.max(1, Math.min(200, Number(q.limit ?? 50)));
+  return {
+    status: 'ok',
+    data: {
+      items: migrationRequests.slice(0, limit),
+      total: migrationRequests.length,
+    },
+  };
+});
+
+app.post('/api/v1/migration/requests', async (req, reply) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const refId = String(body.referenceId ?? '').trim();
+  if (!refId) {
+    return reply.code(400).send({ error: 'referenceId is required' });
+  }
+  if (body.recipients !== undefined && !Array.isArray(body.recipients)) {
+    return reply.code(400).send({ error: 'recipients must be a JSON array' });
+  }
+  if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+    return reply.code(400).send({ error: 'attachments must be a JSON array' });
+  }
+  const saved = {
+    ...body,
+    id: `mig_${migrationRequests.length + 1}`,
+    receivedAt: new Date().toISOString(),
+  };
+  migrationRequests.push(saved);
+  return reply.code(201).send({
+    status: 'ok',
+    data: saved,
+    counts: {
+      recipients: Array.isArray(body.recipients) ? body.recipients.length : 0,
+      attachments: Array.isArray(body.attachments) ? body.attachments.length : 0,
+    },
+  });
+});
+
 // Downloadable realistic Thai/English Excel file for testing upload UX!
 app.get('/sample.xlsx', async (_req, reply) => {
   const wb = new ExcelJS.Workbook();

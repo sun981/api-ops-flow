@@ -4,9 +4,12 @@ import type { DbContext } from '../db/index.js';
 import {
   decodeBase64Payload,
   deleteUploadedFile,
+  getLocalFileRootsConfig,
+  inspectLocalFilePath,
   listUploadedFiles,
   readUploadedFile,
   saveUploadedFile,
+  setConfiguredLocalRoots,
 } from '../services/fileStorageService.js';
 
 const JsonUploadBodySchema = z.object({
@@ -15,7 +18,44 @@ const JsonUploadBodySchema = z.object({
   mimeType: z.string().optional(),
 });
 
+const LocalRootsUpdateSchema = z.object({
+  roots: z.array(z.string()),
+});
+
+const LocalCheckSchema = z.object({
+  localPath: z.string(),
+});
+
 export function registerFileRoutes(app: FastifyInstance, ctx: DbContext) {
+  // Local Path Allowed Folders (read-only sandbox allowlist for HTTP multipart local_path)
+  app.get('/api/files/local-roots', async () => {
+    return getLocalFileRootsConfig(ctx);
+  });
+
+  app.put('/api/files/local-roots', async (req, reply) => {
+    const parsed = LocalRootsUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const updated = await setConfiguredLocalRoots(ctx, parsed.data.roots);
+      return updated;
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/files/local-check', async (req, reply) => {
+    const parsed = LocalCheckSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    const result = await inspectLocalFilePath(ctx, parsed.data.localPath);
+    return result;
+  });
+
   app.get('/api/files', async (req) => {
     const q = req.query as { limit?: string };
     const limit = q.limit ? Number(q.limit) : 100;

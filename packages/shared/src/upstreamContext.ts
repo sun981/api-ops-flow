@@ -399,18 +399,37 @@ export function inferStaticNodeOutput(node: UpstreamGraphNode): unknown {
       if (activeFields.length === 0) return undefined;
       const sampleObj: Record<string, unknown> = {};
       for (const f of activeFields) {
-        const val =
-          f.sampleValue !== undefined
-            ? f.sampleValue
-            : f.type === 'number'
-              ? 0
-              : f.type === 'boolean'
-                ? true
-                : f.type === 'array'
-                  ? []
-                  : f.type === 'object'
-                    ? {}
-                    : `(${f.path})`;
+        let val: unknown;
+        if (f.type === 'array' && Array.isArray(f.itemFields) && f.itemFields.length > 0) {
+          const itemSample: Record<string, unknown> = {};
+          for (const itemF of f.itemFields.filter((it) => it.included !== false)) {
+            const iv =
+              itemF.sampleValue !== undefined
+                ? itemF.sampleValue
+                : itemF.type === 'number'
+                  ? 0
+                  : itemF.type === 'boolean'
+                    ? true
+                    : `(${itemF.path})`;
+            setByPath(itemSample, itemF.path, iv);
+          }
+          val = [itemSample];
+        } else {
+          val =
+            f.sampleValue !== undefined
+              ? f.sampleValue
+              : f.type === 'number'
+                ? 0
+                : f.type === 'boolean'
+                  ? true
+                  : f.type === 'array'
+                    ? f.itemType === 'primitive'
+                      ? ['sample']
+                      : []
+                    : f.type === 'object'
+                      ? {}
+                      : `(${f.path})`;
+        }
         setByPath(sampleObj, f.path, val);
       }
       return {

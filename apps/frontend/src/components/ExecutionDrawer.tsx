@@ -10,6 +10,7 @@ import {
   Edit3,
   Eye,
   FastForward,
+  FolderOpen,
   Layers,
   ListChecks,
   Loader2,
@@ -352,7 +353,35 @@ export function ExecutionDrawer({
                 </button>
               )}
 
-              {execution && items.length > 0 && (
+              {execution && execution.exportFileName && (
+                <div className="inline-flex items-center gap-1">
+                  <a
+                    href={api.getExportDownloadUrl(execution.id)}
+                    title={execution.exportFileName}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <Download className="h-3 w-3 text-emerald-400" />
+                    Download {execution.exportFileName.slice(execution.exportFileName.lastIndexOf('.'))}
+                  </a>
+                  <button
+                    type="button"
+                    title="เปิดโฟลเดอร์ที่บันทึกไฟล์ และคัดลอก Path (Open Folder)"
+                    onClick={() => {
+                      void api
+                        .revealExportFile(execution.id, execution.exportFileName!)
+                        .then((r) => {
+                          void navigator.clipboard?.writeText(r.folder).catch(() => {});
+                        })
+                        .catch(() => {});
+                    }}
+                    className="inline-flex items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/15 px-1.5 py-1 text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+
+              {execution && items.length > 0 && !execution.exportFileName && (
                 <a
                   href={api.getExportDownloadUrl(execution.id, 'xlsx')}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"

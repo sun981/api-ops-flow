@@ -19,7 +19,7 @@ import {
   type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { workflows } from '../db/schema.js';
+import { projects, workflows } from '../db/schema.js';
 import { decryptText, encryptText } from '../security/crypto.js';
 import { listConnections } from '../services/connectionService.js';
 import {
@@ -40,6 +40,7 @@ import { startWorkflowExecution } from '../engine/executor.js';
 const CreateWorkflowSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional().default(''),
+  projectId: z.string().nullable().optional().default(null),
   defaultEnv: EnvTypeSchema.optional().default('DEV'),
   isLocked: z.boolean().optional().default(false),
   reviewStatus: ReviewStatusSchema.optional().default('approved'),
@@ -50,6 +51,7 @@ const CreateWorkflowSchema = z.object({
 const UpdateWorkflowSchema = z.object({
   name: z.string().min(1).optional(),
   description: z.string().optional(),
+  projectId: z.string().nullable().optional(),
   defaultEnv: EnvTypeSchema.optional(),
   isLocked: z.boolean().optional(),
   reviewStatus: ReviewStatusSchema.optional(),
@@ -69,6 +71,7 @@ const AutomationSettingsSchema = z.object({
 const ImportWorkflowRequestSchema = z.object({
   bundle: WorkflowExportBundleSchema,
   nameOverride: z.string().optional(),
+  projectId: z.string().nullable().optional().default(null),
   connectionMap: z.record(z.string()).optional().default({}),
   importCustomNodesAsApproved: z.boolean().optional().default(false),
 });
@@ -78,6 +81,7 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
     id: row.id,
     name: row.name,
     description: row.description,
+    projectId: row.projectId ?? null,
     graph: JSON.parse(row.graphJson),
     isLocked: Boolean(row.isLocked),
     defaultEnv: row.defaultEnv as EnvType,
@@ -94,18 +98,40 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
   };
 }
 
+async function resolveValidProjectId(
+  ctx: DbContext,
+  projectId: string | null | undefined
+): Promise<{ ok: true; value: string | null } | { ok: false; error: string }> {
+  if (!projectId) return { ok: true, value: null };
+  const found = await ctx.db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .get();
+  if (!found) {
+    return { ok: false, error: `Project "${projectId}" not found` };
+  }
+  return { ok: true, value: found.id };
+}
+
 function generateWebhookToken(): string {
   return `whk_${crypto.randomBytes(24).toString('hex')}`;
 }
 
 export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
-  app.get('/api/workflows', async () => {
+  app.get('/api/workflows', async (req) => {
+    const q = req.query as { projectId?: string };
     const rows = await ctx.db
       .select()
       .from(workflows)
       .orderBy(desc(workflows.updatedAt))
       .all();
-    return { items: rows.map(rowToWorkflow) };
+    const filtered = rows.filter((r) => {
+      if (!q.projectId || q.projectId === '__all__') return true;
+      if (q.projectId === '__unassigned__') return !r.projectId;
+      return r.projectId === q.projectId;
+    });
+    return { items: filtered.map(rowToWorkflow) };
   });
 
   app.get('/api/workflows/:id', async (req, reply) => {
@@ -120,6 +146,10 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.flatten() });
     }
+    const projCheck = await resolveValidProjectId(ctx, parsed.data.projectId);
+    if (!projCheck.ok) {
+      return reply.code(400).send({ error: projCheck.error });
+    }
     const now = new Date().toISOString();
     const id = `wf_${nanoid(10)}`;
     const actor = req.currentUser?.username ?? 'human';
@@ -129,6 +159,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         id,
         name: parsed.data.name,
         description: parsed.data.description,
+        projectId: projCheck.value,
         graphJson: JSON.stringify(parsed.data.graph),
         isLocked: parsed.data.isLocked,
         defaultEnv: parsed.data.defaultEnv,
@@ -162,6 +193,15 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply.code(400).send({ error: parsed.error.flatten() });
     }
 
+    let nextProjectId = existing.projectId ?? null;
+    if (parsed.data.projectId !== undefined) {
+      const projCheck = await resolveValidProjectId(ctx, parsed.data.projectId);
+      if (!projCheck.ok) {
+        return reply.code(400).send({ error: projCheck.error });
+      }
+      nextProjectId = projCheck.value;
+    }
+
     const now = new Date().toISOString();
     const nextName = parsed.data.name ?? existing.name;
     const nextGraphJson = parsed.data.graph ? JSON.stringify(parsed.data.graph) : existing.graphJson;
@@ -172,6 +212,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       .set({
         name: nextName,
         description: parsed.data.description ?? existing.description,
+        projectId: nextProjectId,
         defaultEnv: parsed.data.defaultEnv ?? existing.defaultEnv,
         isLocked: parsed.data.isLocked !== undefined ? parsed.data.isLocked : existing.isLocked,
         reviewStatus: parsed.data.reviewStatus ?? existing.reviewStatus,
@@ -539,6 +580,16 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         ).filter(Boolean),
       }));
 
+    let projectName: string | null = null;
+    if (row.projectId) {
+      const proj = await ctx.db
+        .select({ name: projects.name })
+        .from(projects)
+        .where(eq(projects.id, row.projectId))
+        .get();
+      projectName = proj?.name ?? null;
+    }
+
     const bundle: WorkflowExportBundle = {
       schemaVersion: '1.0',
       exportedAt: new Date().toISOString(),
@@ -546,6 +597,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       workflow: {
         name: row.name,
         description: row.description,
+        projectName,
         defaultEnv: row.defaultEnv as EnvType,
         graph: sanitizedGraph,
       },
@@ -563,7 +615,12 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply.code(400).send({ error: parsed.error.flatten() });
     }
 
-    const { bundle, nameOverride, connectionMap, importCustomNodesAsApproved } = parsed.data;
+    const { bundle, nameOverride, projectId, connectionMap, importCustomNodesAsApproved } =
+      parsed.data;
+    const projCheck = await resolveValidProjectId(ctx, projectId);
+    if (!projCheck.ok) {
+      return reply.code(400).send({ error: projCheck.error });
+    }
     const localConns = await listConnections(ctx, true);
 
     const effectiveConnMap = new Map<string, string>();
@@ -653,6 +710,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         id,
         name: (nameOverride?.trim() || bundle.workflow.name).slice(0, 120),
         description: bundle.workflow.description,
+        projectId: projCheck.value,
         graphJson: JSON.stringify(remappedGraph),
         isLocked: false,
         defaultEnv: bundle.workflow.defaultEnv ?? 'DEV',
@@ -695,6 +753,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         id: newId,
         name: `${existing.name} (Copy)`,
         description: existing.description,
+        projectId: existing.projectId ?? null,
         graphJson: existing.graphJson,
         isLocked: false,
         defaultEnv: existing.defaultEnv,

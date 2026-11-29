@@ -1,5 +1,5 @@
-import React from 'react';
-import { Handle, Position, type NodeProps } from '@xyflow/react';
+import React, { useEffect } from 'react';
+import { Handle, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -9,9 +9,11 @@ import {
   CheckCircle2,
   Code2,
   Database,
+  Download,
   EyeOff,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   GitBranch,
   GitFork,
   Globe,
@@ -32,10 +34,13 @@ import type {
   ComponentOutputConfig,
   ComponentPort,
   CustomNodeDefinition,
+  FieldMapperConfig,
+  FieldMapperInputPort,
   GraphValidationIssue,
   NodeType,
   SwitchConfig,
 } from '@api-ops/shared';
+import { api } from '../api/client';
 import { getLoopTheme } from './LoopBoundaryLayer';
 
 export interface NodeRuntimeBadge {
@@ -56,6 +61,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   config: Record<string, unknown>;
   customNodeDef?: CustomNodeDefinition | null;
   runtime?: NodeRuntimeBadge;
+  exportDownload?: { url: string; fileName: string } | null;
   validationIssues?: GraphValidationIssue[];
   loopBadge?: 'start' | 'end' | 'start_end';
   loopColorIndex?: number;
@@ -66,6 +72,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onOpenCodeEditor?: (nodeId: string) => void;
   onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInlineUpdateConfig?: (nodeId: string, config: Record<string, unknown>) => void;
+  onNotify?: (message: string) => void;
   onDeleteSelf?: (nodeId: string) => void;
 }
 
@@ -258,14 +265,22 @@ function getNodeSummary(
       return mode === 'JSON' ? 'Raw JSON Payload' : `${fields} form field(s)`;
     }
     case 'field_mapper': {
-      const targets = Array.isArray(config.targetFields)
-        ? (config.targetFields as Array<{ included?: boolean }>).filter((f) => f.included !== false).length
+      const fm = config as Partial<FieldMapperConfig>;
+      const targets = Array.isArray(fm.targetFields)
+        ? fm.targetFields.filter((f) => f.included !== false).length
         : 0;
-      const mapped = Array.isArray(config.mappings)
-        ? (config.mappings as Array<{ sourceColumn?: string; staticValue?: string; splitColumn?: string; concatColumns?: string[] }>).filter(
+      const mapped = Array.isArray(fm.mappings)
+        ? fm.mappings.filter(
             (m) => m.sourceColumn || m.staticValue || m.splitColumn || (m.concatColumns?.length ?? 0) > 0
           ).length
         : 0;
+      const arrCount = Array.isArray(fm.arrayMappings)
+        ? fm.arrayMappings.filter((a) => Boolean(a.childPortId)).length
+        : 0;
+      const portCount = Array.isArray(fm.inputPorts) ? fm.inputPorts.length : 0;
+      if (portCount > 0 || arrCount > 0) {
+        return `${portCount || 1} table(s) · ${arrCount} array(s) · ${mapped + arrCount}/${targets} mapped`;
+      }
       return `${mapped}/${targets} fields mapped`;
     }
     case 'set_fields': {
@@ -341,9 +356,24 @@ function getNodeSummary(
       return tbl;
     }
     case 'export_excel': {
-      const fmt = String(config.format ?? 'xlsx').toUpperCase();
+      const rawFmt = String(config.format ?? 'xlsx');
+      const ext = rawFmt === 'csv_zip' ? 'zip' : rawFmt;
       const fn = String(config.fileName ?? 'report');
-      return `${fn}.${fmt.toLowerCase()}`;
+      const dataSource = String(config.dataSource ?? 'auto');
+      const arrayMode = String(config.arrayMode ?? 'multi_sheet');
+      const tag =
+        dataSource === 'execution_logs'
+          ? 'Logs'
+          : rawFmt === 'csv_zip'
+            ? 'Multi-CSV'
+            : arrayMode === 'multi_sheet' && rawFmt === 'xlsx'
+              ? 'Multi-Sheet'
+              : arrayMode === 'json'
+                ? 'JSON cells'
+                : arrayMode === 'explode'
+                  ? 'Explode'
+                  : 'Delimiter';
+      return `${fn}.${ext} · ${tag}`;
     }
     case 'sticky_note': {
       return String(config.title ?? 'Annotation');
@@ -398,9 +428,23 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const isIf = nodeData.nodeType === 'if_condition';
   const isSwitch = nodeData.nodeType === 'switch';
   const isCompInput = nodeData.nodeType === 'component_input';
+  const isFieldMapper = nodeData.nodeType === 'field_mapper';
   const switchCases = isSwitch
     ? ((nodeData.config as Partial<SwitchConfig>)?.cases ?? [])
     : [];
+
+  const fmConfig = isFieldMapper ? (nodeData.config as Partial<FieldMapperConfig>) : null;
+  const fmInputPorts: FieldMapperInputPort[] =
+    isFieldMapper && Array.isArray(fmConfig?.inputPorts) ? fmConfig!.inputPorts : [];
+  const fmPrimaryPortId = fmConfig?.primaryPortId || fmInputPorts[0]?.id;
+
+  const updateNodeInternals = useUpdateNodeInternals();
+  const fmPortsSig = fmInputPorts.map((p) => p.id).join('|');
+  useEffect(() => {
+    if (isFieldMapper) {
+      updateNodeInternals(id);
+    }
+  }, [fmPortsSig, id, isFieldMapper, updateNodeInternals]);
 
   const compInputPorts: ComponentPort[] = isComposite
     ? def?.inputPorts?.length
@@ -419,6 +463,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     : [];
 
   const multiTargetPorts = isComposite && compInputPorts.length > 1;
+  const fmNamedPorts = isFieldMapper && fmInputPorts.length > 0;
   const multiSourcePorts = isComposite && compOutputPorts.length > 1;
 
   const statusRing = nodeData.isHighlighted
@@ -439,11 +484,13 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     ? switchCases.length + 1
     : isComposite
       ? Math.max(compInputPorts.length, compOutputPorts.length)
-      : isCompInput
-        ? cinPorts.length
-        : 0;
+      : fmNamedPorts
+        ? fmInputPorts.length + 1
+        : isCompInput
+          ? cinPorts.length
+          : 0;
   const minCardHeight =
-    maxPortsCount >= 2 ? Math.max(118, maxPortsCount * 30 + 44) : undefined;
+    maxPortsCount >= 2 ? Math.max(118, maxPortsCount * 28 + 48) : undefined;
 
   const cardBorder = isComposite ? 'border-emerald-400/55' : meta.border;
   const headerBadgeBg = isComposite
@@ -454,7 +501,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     <div
       style={minCardHeight ? { minHeight: minCardHeight } : undefined}
       className={`group relative rounded-xl border bg-slate-900/95 text-slate-100 shadow-md transition-all ${
-        isComposite && (multiTargetPorts || multiSourcePorts) ? 'w-72' : 'w-64'
+        (isComposite && (multiTargetPorts || multiSourcePorts)) || fmNamedPorts ? 'w-72' : 'w-64'
       } ${cardBorder} ${statusRing} ${
         isDisabled ? 'border-dashed opacity-55 grayscale-[45%]' : ''
       }`}
@@ -524,7 +571,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
         </span>
       )}
 
-      {/* Target Handles (Multi-Port for Composite Components, single default otherwise) */}
+      {/* Target Handles (Multi-Port for Composite Components & Multi-CSV Field Mapper, single default otherwise) */}
       {!isInputOnly &&
         (multiTargetPorts ? (
           compInputPorts.map((port, idx, arr) => {
@@ -549,6 +596,84 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               </React.Fragment>
             );
           })
+        ) : fmNamedPorts ? (
+          <>
+            {fmInputPorts.map((port, idx) => {
+              const total = fmInputPorts.length + 1;
+              const pct = Math.round(((idx + 1) / (total + 1)) * 100);
+              const isPrimary = port.id === fmPrimaryPortId;
+              const dotCls = isPrimary
+                ? '!bg-emerald-400'
+                : (PORT_DOT_COLOR[port.color] ?? '!bg-violet-400');
+              const txtCls = isPrimary
+                ? 'text-emerald-300'
+                : (PORT_TEXT_COLOR[port.color] ?? 'text-violet-300');
+              return (
+                <React.Fragment key={port.id}>
+                  <Handle
+                    id={port.id}
+                    type="target"
+                    position={Position.Left}
+                    style={{ top: `${pct}%` }}
+                    className={`!h-3 !w-3 !border-2 !border-slate-900 ${dotCls}`}
+                  />
+                  <span
+                    style={{ top: `calc(${pct}% - 7px)` }}
+                    title={isPrimary ? `${port.label || port.id} (Primary table)` : port.label || port.id}
+                    className={`pointer-events-none absolute left-2.5 max-w-[74px] truncate text-[9px] font-semibold ${txtCls}`}
+                  >
+                    {isPrimary ? '★ ' : ''}
+                    {port.label || port.id}
+                  </span>
+                </React.Fragment>
+              );
+            })}
+            {(() => {
+              const total = fmInputPorts.length + 1;
+              const pct = Math.round((total / (total + 1)) * 100);
+              return (
+                <>
+                  <Handle
+                    id="__add_port__"
+                    type="target"
+                    position={Position.Left}
+                    style={{ top: `${pct}%` }}
+                    title="Drop wire here to add a new CSV input port"
+                    className="!h-3 !w-3 !border-2 !border-dashed !border-violet-400/80 !bg-slate-950 hover:!bg-violet-400"
+                  />
+                  <span
+                    style={{ top: `calc(${pct}% - 7px)` }}
+                    className="pointer-events-none absolute left-2.5 text-[9px] font-semibold text-slate-500"
+                  >
+                    + Add CSV
+                  </span>
+                </>
+              );
+            })()}
+          </>
+        ) : isFieldMapper ? (
+          <>
+            <Handle
+              type="target"
+              position={Position.Left}
+              style={{ top: '38%' }}
+              className="!h-3 !w-3 !border-2 !border-slate-900 !bg-slate-400 hover:!bg-violet-400"
+            />
+            <Handle
+              id="__add_port__"
+              type="target"
+              position={Position.Left}
+              style={{ top: '78%' }}
+              title="Drop another CSV wire here to create named Multi-CSV ports"
+              className="!h-2.5 !w-2.5 !border !border-dashed !border-violet-400/70 !bg-slate-950 opacity-60 transition hover:!bg-violet-400 hover:opacity-100 group-hover:opacity-100"
+            />
+            <span
+              style={{ top: 'calc(78% - 7px)' }}
+              className="pointer-events-none absolute left-2.5 text-[8px] font-semibold text-slate-500 opacity-0 transition group-hover:opacity-100"
+            >
+              + CSV
+            </span>
+          </>
         ) : (
           <Handle
             id={isComposite ? compInputPorts[0]?.id : undefined}
@@ -610,7 +735,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
       <div
         className={`space-y-2 px-3 py-2.5 ${
           isSwitch || multiSourcePorts || (isCompInput && cinPorts.length > 1) ? 'pr-16' : ''
-        } ${multiTargetPorts ? 'pl-14' : ''}`}
+        } ${fmNamedPorts ? 'pl-20' : multiTargetPorts ? 'pl-14' : ''}`}
       >
         <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
           {nodeData.nodeType === 'http_request' && (
@@ -676,6 +801,50 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
             <Blocks className="h-3 w-3" />
             Edit Subgraph Inside
           </button>
+        )}
+
+        {nodeData.nodeType === 'export_excel' && nodeData.exportDownload && (
+          <div className="nodrag flex items-center gap-1">
+            <a
+              href={nodeData.exportDownload.url}
+              download={nodeData.exportDownload.fileName}
+              title={`Download ${nodeData.exportDownload.fileName}`}
+              onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+              <span className="truncate">
+                Download {nodeData.exportDownload.fileName.slice(nodeData.exportDownload.fileName.lastIndexOf('.'))}
+              </span>
+            </a>
+            <button
+              type="button"
+              title="เปิดโฟลเดอร์ที่บันทึกไฟล์ และคัดลอก Path (Open Folder)"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!nodeData.exportDownload) return;
+                void api
+                  .revealExportByDownloadUrl(
+                    nodeData.exportDownload.url,
+                    nodeData.exportDownload.fileName
+                  )
+                  .then((r) => {
+                    void navigator.clipboard?.writeText(r.folder).catch(() => {});
+                    nodeData.onNotify?.(`เปิดโฟลเดอร์ & คัดลอก Path แล้ว: ${r.folder}`);
+                  })
+                  .catch((err) => {
+                    nodeData.onNotify?.(
+                      err instanceof Error ? err.message : 'ไม่สามารถเปิดโฟลเดอร์ได้'
+                    );
+                  });
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              className="flex shrink-0 items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-amber-200 transition hover:bg-amber-500/25"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+          </div>
         )}
 
         {runtime && runtime.status !== 'idle' && (

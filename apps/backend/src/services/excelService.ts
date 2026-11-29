@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import ExcelJS from 'exceljs';
 import {
+  buildExportTablesFromItems,
   deduplicateColumnNames,
   getByPath,
   parseDelimitedText,
   type ExecutionItemLog,
+  type ExportArrayMode,
+  type ExportCellValue,
   type ExportExcelConfig,
+  type ExportFormat,
 } from '@api-ops/shared';
 
 export interface ParsedSheetResult {
@@ -157,7 +162,7 @@ export async function generateExportReport(
 ): Promise<{ fileName: string; filePath: string }> {
   fs.mkdirSync(outputDir, { recursive: true });
 
-  const format = config.format ?? 'xlsx';
+  const format = config.format === 'csv' ? 'csv' : 'xlsx';
   const safeBase = (config.fileName || 'execution-report')
     .replace(/[^a-zA-Z0-9ก-๙_-]+/g, '_')
     .slice(0, 60);
@@ -259,4 +264,300 @@ export async function generateExportReport(
 
   await workbook.xlsx.writeFile(filePath);
   return { fileName, filePath };
+}
+
+const EXCEL_MAX_CELL_CHARS = 32767;
+const LEADING_ZERO_OR_LONG_DIGITS = /^(?:0\d+|\d{12,})$/;
+
+function escapeCsvCell(val: unknown): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function formatSheetToCsvString(
+  columns: string[],
+  rows: Record<string, ExportCellValue>[]
+): string {
+  const lines = [
+    columns.map(escapeCsvCell).join(','),
+    ...rows.map((r) => columns.map((c) => escapeCsvCell(r[c] ?? '')).join(',')),
+  ];
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+/**
+ * Minimal standards-compliant PKZIP builder using Node's built-in zlib (deflateRawSync + crc32).
+ * Sets UTF-8 general-purpose bit 11 (0x0800) so Thai/Unicode file names extract cleanly everywhere.
+ */
+export function createZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localChunks: Buffer[] = [];
+  const centralChunks: Buffer[] = [];
+  let offset = 0;
+
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const uncompressed = entry.data;
+    const compressed = zlib.deflateRawSync(uncompressed, { level: 6 });
+    const crc = zlib.crc32(uncompressed) >>> 0;
+
+    // Local File Header (30 bytes + name)
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0); // signature
+    lfh.writeUInt16LE(20, 4); // version needed (2.0)
+    lfh.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    lfh.writeUInt16LE(8, 8); // compression method: deflate
+    lfh.writeUInt16LE(dosTime, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compressed.length, 18);
+    lfh.writeUInt32LE(uncompressed.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28); // extra len
+
+    localChunks.push(lfh, nameBuf, compressed);
+
+    // Central Directory Header (46 bytes + name)
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0); // signature
+    cdh.writeUInt16LE(20, 4); // version made by
+    cdh.writeUInt16LE(20, 6); // version needed
+    cdh.writeUInt16LE(0x0800, 8); // UTF-8 filename flag
+    cdh.writeUInt16LE(8, 10); // deflate
+    cdh.writeUInt16LE(dosTime, 12);
+    cdh.writeUInt16LE(dosDate, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compressed.length, 20);
+    cdh.writeUInt32LE(uncompressed.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30); // extra len
+    cdh.writeUInt16LE(0, 32); // comment len
+    cdh.writeUInt16LE(0, 34); // disk number
+    cdh.writeUInt16LE(0, 36); // internal attrs
+    cdh.writeUInt32LE(0, 38); // external attrs
+    cdh.writeUInt32LE(offset, 42); // relative offset of local header
+
+    centralChunks.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // start disk
+  eocd.writeUInt16LE(entries.length, 8); // entries on disk
+  eocd.writeUInt16LE(entries.length, 10); // total entries
+  eocd.writeUInt32LE(centralDir.length, 12); // central dir size
+  eocd.writeUInt32LE(offset, 16); // central dir offset
+  eocd.writeUInt16LE(0, 20); // comment len
+
+  return Buffer.concat([...localChunks, centralDir, eocd]);
+}
+
+export interface DataExportSheetSummary {
+  name: string;
+  kind: 'master' | 'child';
+  rowCount: number;
+  columnCount: number;
+  csvFileName?: string;
+}
+
+export interface GeneratedDataExport {
+  fileName: string;
+  filePath: string;
+  format: ExportFormat;
+  effectiveArrayMode: ExportArrayMode;
+  parentKeyField: string;
+  totalRows: number;
+  sheets: DataExportSheetSummary[];
+  warnings: string[];
+}
+
+function sanitizeSafeFileBase(raw: string, fallback = 'export-data'): string {
+  const cleaned = (raw || fallback).replace(/[^a-zA-Z0-9ก-๙_-]+/g, '_').replace(/^_+|_+$/g, '');
+  return (cleaned || fallback).slice(0, 60);
+}
+
+/**
+ * Direct Data Export from mapped/transformed JSON items (no HTTP/DB API calls required).
+ * Supports:
+ * - xlsx (Multi-Sheet 1:N workbook, flat single-sheet delimiter/JSON, or single-field explode)
+ * - csv (Single UTF-8 BOM flat CSV)
+ * - csv_zip (Master CSV + 1 clean Child CSV per 1:N object[] array packed into a .zip bundle)
+ */
+export async function generateDataExport(
+  items: unknown[],
+  config: Partial<ExportExcelConfig>,
+  outputDir: string,
+  executionId: string,
+  uniqueTag?: string
+): Promise<GeneratedDataExport> {
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  const format: ExportFormat = config.format ?? 'xlsx';
+  const preserveLeadingZeros = config.preserveLeadingZeros ?? true;
+  const safeBase = sanitizeSafeFileBase(config.fileName || 'mapped-export', 'mapped-export');
+  const tag = uniqueTag ? `_${sanitizeSafeFileBase(uniqueTag, 'node').slice(0, 16)}` : '';
+  const ext = format === 'csv_zip' ? 'zip' : format;
+  const fileName = `${safeBase}${tag}_${executionId.slice(0, 8)}.${ext}`;
+  const filePath = path.join(outputDir, fileName);
+
+  const plan = buildExportTablesFromItems(items, config);
+  const warnings = [...plan.warnings];
+
+  if (format === 'csv') {
+    const primary = plan.sheets[0] ?? { name: 'Main', kind: 'master' as const, columns: [], rows: [] };
+    const csvContent = formatSheetToCsvString(primary.columns, primary.rows);
+    fs.writeFileSync(filePath, csvContent, 'utf8');
+    return {
+      fileName,
+      filePath,
+      format,
+      effectiveArrayMode: plan.effectiveArrayMode,
+      parentKeyField: plan.parentKeyField,
+      totalRows: primary.rows.length,
+      sheets: [
+        {
+          name: primary.name,
+          kind: primary.kind,
+          rowCount: primary.rows.length,
+          columnCount: primary.columns.length,
+          csvFileName: fileName,
+        },
+      ],
+      warnings,
+    };
+  }
+
+  if (format === 'csv_zip') {
+    const zipEntries: Array<{ name: string; data: Buffer }> = [];
+    const sheetSummaries: DataExportSheetSummary[] = [];
+
+    plan.sheets.forEach((sheet, idx) => {
+      const prefix = String(idx + 1).padStart(2, '0');
+      const csvName = `${prefix}_${sanitizeSafeFileBase(sheet.name, 'sheet')}.csv`;
+      const csvContent = formatSheetToCsvString(sheet.columns, sheet.rows);
+      zipEntries.push({ name: csvName, data: Buffer.from(csvContent, 'utf8') });
+      sheetSummaries.push({
+        name: sheet.name,
+        kind: sheet.kind,
+        rowCount: sheet.rows.length,
+        columnCount: sheet.columns.length,
+        csvFileName: csvName,
+      });
+    });
+
+    const zipBuf = createZipBuffer(zipEntries);
+    fs.writeFileSync(filePath, zipBuf);
+    const totalRows = plan.sheets.reduce((sum, s) => sum + s.rows.length, 0);
+    return {
+      fileName,
+      filePath,
+      format,
+      effectiveArrayMode: plan.effectiveArrayMode,
+      parentKeyField: plan.parentKeyField,
+      totalRows,
+      sheets: sheetSummaries,
+      warnings,
+    };
+  }
+
+  // Excel (.xlsx) workbook — supports multi-sheet or single-sheet flat modes
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'API Ops Flow';
+  workbook.created = new Date();
+
+  let truncatedCount = 0;
+  const sheetSummaries: DataExportSheetSummary[] = [];
+
+  for (const sheetPlan of plan.sheets) {
+    const ws = workbook.addWorksheet(sheetPlan.name, {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+
+    if (sheetPlan.columns.length > 0) {
+      ws.columns = sheetPlan.columns.map((col) => ({
+        header: col,
+        key: col,
+        width: Math.min(44, Math.max(14, col.length + 4)),
+      }));
+
+      const headerRow = ws.getRow(1);
+      headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      headerRow.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: sheetPlan.kind === 'master' ? 'FF1E293B' : 'FF1E3A5F' },
+      };
+
+      ws.autoFilter = {
+        from: { row: 1, column: 1 },
+        to: { row: 1, column: sheetPlan.columns.length },
+      };
+
+      for (const rowObj of sheetPlan.rows) {
+        const sanitizedRow: Record<string, ExportCellValue> = {};
+        const textCols: number[] = [];
+
+        sheetPlan.columns.forEach((col, colIdx) => {
+          let val = rowObj[col] ?? '';
+          if (typeof val === 'string') {
+            if (val.length > EXCEL_MAX_CELL_CHARS) {
+              val = val.slice(0, EXCEL_MAX_CELL_CHARS - 14) + '...[truncated]';
+              truncatedCount++;
+            }
+            if (preserveLeadingZeros && LEADING_ZERO_OR_LONG_DIGITS.test(val)) {
+              textCols.push(colIdx + 1);
+            }
+          }
+          sanitizedRow[col] = val;
+        });
+
+        const added = ws.addRow(sanitizedRow);
+        for (const cIdx of textCols) {
+          added.getCell(cIdx).numFmt = '@';
+        }
+      }
+    }
+
+    sheetSummaries.push({
+      name: sheetPlan.name,
+      kind: sheetPlan.kind,
+      rowCount: sheetPlan.rows.length,
+      columnCount: sheetPlan.columns.length,
+    });
+  }
+
+  if (truncatedCount > 0) {
+    warnings.push(
+      `${truncatedCount} cell(s) exceeded Excel's 32,767 character limit and were truncated (use CSV or Multi-CSV ZIP for unlimited cell text).`
+    );
+  }
+
+  await workbook.xlsx.writeFile(filePath);
+  const totalRows = plan.sheets[0]?.rows.length ?? 0;
+
+  return {
+    fileName,
+    filePath,
+    format,
+    effectiveArrayMode: plan.effectiveArrayMode,
+    parentKeyField: plan.parentKeyField,
+    totalRows,
+    sheets: sheetSummaries,
+    warnings,
+  };
 }

@@ -1,7 +1,7 @@
 ---
 title: Database & Storage
 type: architecture
-updated: 2026-11-28
+updated: 2026-11-29
 source_files:
   - apps/backend/src/db/schema.ts
   - apps/backend/src/db/index.ts
@@ -37,16 +37,17 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (13 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (14 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
+| `projects` | `id` | Workflow organization folders/projects (`name`, `description`, `color`: `indigo`/`emerald`/`sky`/`amber`/`rose`/`violet`/`cyan`/`slate`, timestamps) — ลบ Project จะย้าย workflows ข้างในกลับไป `project_id = NULL` อย่างปลอดภัย |
 | `connections` | `id` | Platform/Database connection profile (`name`, `description`, `kind`: `'http'` \| `'database'`, timestamps) |
 | `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), `db_config_encrypted` (AES-256-GCM สำหรับ PostgreSQL/MySQL/SQLite/MSSQL), FK `connection_id` cascade |
-| `workflows` | `id` | `name`, `description`, `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
+| `workflows` | `id` | `name`, `description`, `project_id` (nullable FK → `projects.id` ON DELETE SET NULL), `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
 | `workflow_versions` | `id` | Immutable workflow snapshots (`workflow_id` FK cascade, `version_number`, `name`, `graph_json`, `change_summary`, `created_by`, `created_at`) สำหรับ Diff & Rollback |
 | `custom_nodes` | `id` | Reusable Code (`JS`/`Python`) และ ComfyUI-style Composite Components (`kind`: `'code'` \| `'composite'`, `language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `input_ports_json`, `output_ports_json`, `sub_graph_json`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
-| `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`) |
+| `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`, `array_mappings_json`) |
 | `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`, `auth_enabled`) |
 | `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `triggered_by`, `trigger_type`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |
 | `execution_node_runs` | `id` | Per-node execution audit (`execution_id` FK cascade, `node_id`, `node_type`, `node_label`, `status`, `item_count`, `output_preview_json`, `output_json`, `error`) |

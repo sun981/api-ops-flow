@@ -11,6 +11,7 @@ import {
 import {
   WorkflowExportBundleSchema,
   type Connection,
+  type Project,
   type Workflow,
   type WorkflowExportBundle,
 } from '@api-ops/shared';
@@ -151,6 +152,8 @@ export function ExportWorkflowModal({
 interface ImportWorkflowModalProps {
   open: boolean;
   connections: Connection[];
+  projects?: Project[];
+  defaultProjectId?: string | null;
   onClose: () => void;
   onImported: (wf: Workflow, stats: { customNodes: number }) => void;
 }
@@ -158,6 +161,8 @@ interface ImportWorkflowModalProps {
 export function ImportWorkflowModal({
   open,
   connections,
+  projects = [],
+  defaultProjectId = null,
   onClose,
   onImported,
 }: ImportWorkflowModalProps) {
@@ -165,6 +170,7 @@ export function ImportWorkflowModal({
   const [parsedBundle, setParsedBundle] = useState<WorkflowExportBundle | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
   const [nameOverride, setNameOverride] = useState('');
+  const [targetProjectId, setTargetProjectId] = useState<string>(defaultProjectId ?? '');
   const [connectionMap, setConnectionMap] = useState<Record<string, string>>({});
   const [autoApproveNodes, setAutoApproveNodes] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -189,6 +195,16 @@ export function ImportWorkflowModal({
       const b = res.data;
       setParsedBundle(b);
       setNameOverride(b.workflow.name);
+      if (defaultProjectId) {
+        setTargetProjectId(defaultProjectId);
+      } else if (b.workflow.projectName) {
+        const matchedProj = projects.find(
+          (p) => p.name.trim().toLowerCase() === b.workflow.projectName!.trim().toLowerCase()
+        );
+        setTargetProjectId(matchedProj?.id ?? '');
+      } else {
+        setTargetProjectId('');
+      }
 
       // Auto-match connections by ID or name
       const map: Record<string, string> = {};
@@ -217,6 +233,7 @@ export function ImportWorkflowModal({
       const res = await api.importWorkflowJson({
         bundle: parsedBundle,
         nameOverride: nameOverride.trim() || undefined,
+        projectId: targetProjectId || null,
         connectionMap,
         importCustomNodesAsApproved: autoApproveNodes,
       });
@@ -284,8 +301,8 @@ export function ImportWorkflowModal({
 
           {parsedBundle && (
             <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950 p-4">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
                   <label className="mb-1 block text-[11px] text-slate-400">Workflow Name</label>
                   <input
                     value={nameOverride}
@@ -293,14 +310,34 @@ export function ImportWorkflowModal({
                     className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                   />
                 </div>
-                <div className="flex items-end gap-2 text-[11px]">
-                  <span className="rounded bg-slate-800 px-2 py-1.5 text-slate-300">
-                    {parsedBundle.workflow.graph.nodes.length} nodes
-                  </span>
-                  <span className="rounded bg-fuchsia-500/15 px-2 py-1.5 text-fuchsia-300">
-                    {parsedBundle.customNodes.length} custom node(s)
-                  </span>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">Project</label>
+                  <select
+                    value={targetProjectId}
+                    onChange={(e) => setTargetProjectId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="">Unassigned</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+              </div>
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="rounded bg-slate-800 px-2 py-1 text-slate-300">
+                  {parsedBundle.workflow.graph.nodes.length} nodes
+                </span>
+                <span className="rounded bg-fuchsia-500/15 px-2 py-1 text-fuchsia-300">
+                  {parsedBundle.customNodes.length} custom node(s)
+                </span>
+                {parsedBundle.workflow.projectName && (
+                  <span className="rounded bg-indigo-500/15 px-2 py-1 text-indigo-300">
+                    Exported from: {parsedBundle.workflow.projectName}
+                  </span>
+                )}
               </div>
 
               {parsedBundle.connectionRefs.length > 0 && (

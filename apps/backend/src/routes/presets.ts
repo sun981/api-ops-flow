@@ -2,7 +2,12 @@ import type { FastifyInstance } from 'fastify';
 import { desc, eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
-import { FieldMappingRuleSchema, TargetFieldSchema, type MappingPreset } from '@api-ops/shared';
+import {
+  ArrayFieldMappingRuleSchema,
+  FieldMappingRuleSchema,
+  TargetFieldSchema,
+  type MappingPreset,
+} from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { mappingPresets } from '../db/schema.js';
 
@@ -11,6 +16,7 @@ const SavePresetSchema = z.object({
   description: z.string().optional().default(''),
   targetFields: z.array(TargetFieldSchema),
   mappings: z.array(FieldMappingRuleSchema),
+  arrayMappings: z.array(ArrayFieldMappingRuleSchema).optional().default([]),
 });
 
 function rowToPreset(row: typeof mappingPresets.$inferSelect): MappingPreset {
@@ -20,6 +26,7 @@ function rowToPreset(row: typeof mappingPresets.$inferSelect): MappingPreset {
     description: row.description,
     targetFields: JSON.parse(row.targetFieldsJson),
     mappings: JSON.parse(row.mappingsJson),
+    arrayMappings: row.arrayMappingsJson ? JSON.parse(row.arrayMappingsJson) : [],
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -50,6 +57,7 @@ export function registerPresetRoutes(app: FastifyInstance, ctx: DbContext) {
         description: parsed.data.description,
         targetFieldsJson: JSON.stringify(parsed.data.targetFields),
         mappingsJson: JSON.stringify(parsed.data.mappings),
+        arrayMappingsJson: JSON.stringify(parsed.data.arrayMappings),
         createdAt: now,
         updatedAt: now,
       })

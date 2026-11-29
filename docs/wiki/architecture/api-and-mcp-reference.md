@@ -1,9 +1,10 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-11-28
+updated: 2026-11-29
 source_files:
   - apps/backend/src/server.ts
+  - apps/backend/src/routes/projects.ts
   - apps/backend/src/routes/connections.ts
   - apps/backend/src/routes/workflows.ts
   - apps/backend/src/routes/executions.ts
@@ -29,6 +30,8 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `POST` | `/api/excel/parse` | Upload `.xlsx`/`.xls`/`.csv`/`.tsv` (optional sheet) → คืน `columns`, `rows`, `sheets` |
 | `GET / POST` | `/api/files` | รายการ / อัปโหลดไฟล์เข้า File Vault (`data/uploads/`, รองรับทั้ง `multipart/form-data` สูงสุด 50 MB และ JSON `contentBase64`) สำหรับแนบส่งผ่าน `http_request` โหมด `multipart` |
 | `GET / DELETE` | `/api/files/:id/download` · `/api/files/:id` | ดาวน์โหลดหรือลบไฟล์จาก File Vault |
+| `GET / PUT` | `/api/files/local-roots` | ดู/กำหนดรายการ Allowed Local Folders (`app_settings.local_file_allowed_roots` + env `LOCAL_FILES_ALLOWED_DIRS`/`MOUNTED_FILES_DIR`) สำหรับ `http_request` multipart โหมด `local_path` (ไม่อนุญาตให้แก้ไขผ่าน MCP, บล็อก bare root และไฟล์ลับของแอป) |
+| `POST` | `/api/files/local-check` | ตรวจสอบว่า Local Path อยู่ใน Allowed Folder และมีไฟล์อยู่จริงบนดิสก์ (คืน `exists`, `sizeBytes`, `mimeType`, `resolvedPath`) |
 | `POST` | `/api/schema/fetch-sample` | ยิง `GET` ผ่าน Connection เพื่อสกัด `targetFields`, `dataPath`, `candidatePaths` (mask secret headers เสมอ) |
 
 ### Connections & Mapping Presets
@@ -41,12 +44,14 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET / POST` | `/api/presets` | แสดงรายการ / บันทึก Field Mapping Preset |
 | `DELETE` | `/api/presets/:id` | ลบ Mapping Preset |
 
-### Workflows & Portable JSON Bundle (`schemaVersion: "1.0"`)
+### Projects, Workflows & Portable JSON Bundle (`schemaVersion: "1.0"`)
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET / POST` | `/api/workflows` | แสดงรายการ / สร้าง Workflow |
-| `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / ลบ Workflow |
-| `POST` | `/api/workflows/:id/duplicate` | คัดลอก Workflow |
+| `GET / POST` | `/api/projects` | แสดงรายการ Project พร้อม `workflowCount` และ `unassignedCount` / สร้าง Project ใหม่ |
+| `PUT / DELETE` | `/api/projects/:id` | แก้ไขชื่อ/สี/คำอธิบาย หรือลบ Project (ย้าย workflows ข้างในกลับไป `Unassigned` อย่างปลอดภัย ไม่ลบ workflow) |
+| `GET / POST` | `/api/workflows` | แสดงรายการ (รองรับ `?projectId=<id>\|__unassigned__`) / สร้าง Workflow (รับ `projectId`) |
+| `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / เปลี่ยน `projectId` / ลบ Workflow |
+| `POST` | `/api/workflows/:id/duplicate` | คัดลอก Workflow (สืบทอด `projectId` เดิม) |
 | `POST` | `/api/workflows/:id/review` | อนุมัติหรือปฏิเสธ AI Draft (`approved` / `rejected` + `reviewNote`) |
 | `GET` | `/api/workflows/:id/versions` | รายการ Version snapshots ทั้งหมดของ Workflow |
 | `GET` | `/api/workflows/:id/versions/diff?from=&to=` | เปรียบเทียบโครงสร้างโหนด/เส้นระหว่าง 2 เวอร์ชัน |
@@ -54,8 +59,8 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET / PUT` | `/api/workflows/:id/automation` | ตั้งค่า Cron Schedule, Incoming Webhook Trigger และ Notification Webhook |
 | `POST` | `/api/workflows/:id/automation/rotate-webhook-token` | หมุนสร้าง `whk_...` Webhook token ใหม่ (เข้ารหัส AES-256-GCM) |
 | `POST` | `/api/hooks/:workflowId` | Public Incoming Webhook Trigger (ตรวจ `X-Webhook-Token` / `Bearer` / `?token=`, ผสาน JSON body เข้า `manual_form`) |
-| `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
-| `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, นำเข้า Custom Nodes และ auto-remap Connections ตาม ID/ชื่อ |
+| `GET` | `/api/workflows/:id/export?stripRows=true` | ส่งออก `.workflow.json` (แนบ `customNodes`, `projectName`, ส่งเฉพาะ `headerKeys` ไม่ส่ง Secret, ล้างแถว Excel PII เมื่อ `stripRows=true`) |
+| `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, กำหนด `projectId` ปลายทาง, นำเข้า Custom Nodes และ auto-remap Connections ตาม ID/ชื่อ |
 
 ### Multi-User Auth & RBAC (Opt-In)
 | Method | Path | Purpose |
@@ -76,7 +81,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET` | `/api/executions/active` | รายการงานที่กำลังรันอยู่ (`active`) และงานที่เพิ่งจบใน 5 นาที (`recent`) พร้อมโหนดปัจจุบัน, `currentRowText`, ตัวนับ items และ `triggerType` |
 | `GET` | `/api/executions/active/stream` | Global SSE stream broadcast (`active:snapshot` / `active:upsert` / `active:removed`) ให้ UI เห็นงานจาก MCP, Cron, Webhook และแท็บอื่นแบบ real-time |
 | `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time (replay event ที่ผ่านมาทั้งหมดเมื่อ attach กลางคัน) |
-| `GET` | `/api/executions` | ประวัติ Execution ทั้งหมด (Audit Logs) |
+| `GET` | `/api/executions` | ประวัติ Execution ทั้งหมด (Audit Logs — รองรับ `?workflowId=&projectId=&env=&status=&limit=`) |
 | `GET` | `/api/executions/:id` | รายละเอียดเต็ม (`nodeRuns` + `itemLogs`) |
 | `PATCH` | `/api/executions/:id/items/:itemId` | แก้ `mappedPayload` ของแถวที่ failed เพื่อเตรียม `retry_failed` |
 | `GET` | `/api/executions/:id/export` | ดาวน์โหลดรายงาน `.xlsx` / `.csv` |
@@ -100,7 +105,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (17 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (20 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -108,18 +113,21 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | :--- | :--- | :--- |
 | `list_connections` | ดู HTTP & Database Connections (`kind`, Base URL, `headerKeys`, DB dialect/host/database) | **ไม่คืนค่า Secret / DB Password / ConnectionString** |
 | `inspect_db_schema` | ดูรายชื่อ Tables และ Columns ของ Database Connection | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
-| `fetch_schema_sample` | ยิง `GET` สกัด Target Fields และ Data Path | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `fetch_schema_sample` | ยิง `GET` สกัด Target Fields (รวม `array[]` itemFields) และ Data Path | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `list_custom_nodes` | ดูรายการ Code Custom Nodes และ Composite Components (กรองตาม `status` ได้) | Read-only |
 | `create_custom_node_draft` | สร้าง Code Node (`JS`/`Python`) หรือ Composite Component (`kind: 'composite'`, `inputPorts`, `outputPorts`, `subGraph`, `paramsSchema`) | บังคับ `reviewStatus = 'pending_review'` |
 | `update_custom_node_draft` | แก้ไขโค้ด/สคีมา/Subgraph/Ports ของ Custom Node หรือ Component | รีเซ็ตเป็น `pending_review` เสมอ |
 | `test_custom_node` | รันทดสอบ Code Node (Sandbox) หรือ Composite Component (`DEV`/`UAT` หรือ `dryRun: true`) | Stripped env + **บล็อก `PROD`** |
-| `list_workflows` | ดูรายการ Workflow | Read-only |
-| `get_workflow` | อ่าน Workflow Graph JSON เต็ม | Read-only |
-| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph | บังคับ `reviewStatus = 'pending_review'` |
+| `list_projects` | ดูรายการ Workflow Projects พร้อม `color` และ `workflowCount` | Read-only |
+| `create_project` | สร้าง Workflow Project ใหม่ (`name`, `description`, `color`) | ตรวจชื่อซ้ำ (409 error) |
+| `list_workflows` | ดูรายการ Workflow (กรองตาม `projectId` ได้) | Read-only |
+| `get_workflow` | อ่าน Workflow Graph JSON เต็ม (พร้อม `projectId`) | Read-only |
+| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph (กำหนด `projectId` และ Multi-CSV `field_mapper` ได้) | บังคับ `reviewStatus = 'pending_review'` |
+| `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`) พร้อม `diagnostics` (คีย์ว่าง/ซ้ำ, orphan) | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
 | `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
 | `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |
-| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`) พร้อมคืน `liveSnapshot` เมื่อ `waitForCompletion: false` หรือ timeout | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`, `dry_run`) พร้อมคืน `liveSnapshot` เมื่อ `waitForCompletion: false` หรือ timeout | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
 | `list_active_executions` | ดูรายการงานที่กำลังรันและเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
 | `patch_execution_item` | แก้ payload แถวที่ failed ก่อน `retry_failed` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |

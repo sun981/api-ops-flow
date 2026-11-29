@@ -1,6 +1,7 @@
 import type {
   ActiveExecutionSnapshot,
   ActiveTasksStreamEvent,
+  ArrayFieldMappingRule,
   CodeExecutionMode,
   CodeLanguage,
   ComponentPort,
@@ -19,8 +20,11 @@ import type {
   ExecutionSummary,
   FieldMappingRule,
   HeaderEntry,
+  LocalFileRootsConfig,
   MappingPreset,
   NotifyOn,
+  Project,
+  ProjectColor,
   ReviewStatus,
   TargetField,
   UploadedFileMeta,
@@ -149,15 +153,53 @@ export const api = {
     });
   },
 
+  // Projects
+  async listProjects(): Promise<{
+    items: Project[];
+    unassignedCount: number;
+    totalWorkflowCount: number;
+  }> {
+    return apiFetch('/api/projects');
+  },
+
+  async createProject(input: {
+    name: string;
+    description?: string;
+    color?: ProjectColor;
+  }): Promise<Project> {
+    const res = await apiFetch<{ item: Project }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async updateProject(
+    id: string,
+    input: { name?: string; description?: string; color?: ProjectColor }
+  ): Promise<Project> {
+    const res = await apiFetch<{ item: Project }>(`/api/projects/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  },
+
+  async deleteProject(id: string): Promise<{ ok: boolean; unassignedWorkflowCount: number }> {
+    return apiFetch(`/api/projects/${id}`, { method: 'DELETE' });
+  },
+
   // Workflows
-  async listWorkflows(): Promise<Workflow[]> {
-    const res = await apiFetch<{ items: Workflow[] }>('/api/workflows');
+  async listWorkflows(projectId?: string): Promise<Workflow[]> {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await apiFetch<{ items: Workflow[] }>(`/api/workflows${qs}`);
     return res.items;
   },
 
   async createWorkflow(input: {
     name: string;
     description?: string;
+    projectId?: string | null;
     defaultEnv?: EnvType;
     graph?: WorkflowGraph;
   }): Promise<Workflow> {
@@ -173,6 +215,7 @@ export const api = {
     input: {
       name?: string;
       description?: string;
+      projectId?: string | null;
       defaultEnv?: EnvType;
       isLocked?: boolean;
       graph?: WorkflowGraph;
@@ -240,6 +283,34 @@ export const api = {
     return `/api/files/${id}/download`;
   },
 
+  // Local Path Allowed Folders (sandbox allowlist for HTTP multipart local_path)
+  async getLocalFileRoots(): Promise<LocalFileRootsConfig> {
+    return apiFetch<LocalFileRootsConfig>('/api/files/local-roots');
+  },
+
+  async updateLocalFileRoots(roots: string[]): Promise<LocalFileRootsConfig> {
+    return apiFetch<LocalFileRootsConfig>('/api/files/local-roots', {
+      method: 'PUT',
+      body: JSON.stringify({ roots }),
+    });
+  },
+
+  async checkLocalFilePath(localPath: string): Promise<{
+    ok: boolean;
+    exists: boolean;
+    resolvedPath: string;
+    matchedRoot: string | null;
+    fileName: string;
+    sizeBytes: number;
+    mimeType: string;
+    error?: string;
+  }> {
+    return apiFetch('/api/files/local-check', {
+      method: 'POST',
+      body: JSON.stringify({ localPath }),
+    });
+  },
+
   // Mapping Presets
   async listPresets(): Promise<MappingPreset[]> {
     const res = await apiFetch<{ items: MappingPreset[] }>('/api/presets');
@@ -251,6 +322,7 @@ export const api = {
     description?: string;
     targetFields: TargetField[];
     mappings: FieldMappingRule[];
+    arrayMappings?: ArrayFieldMappingRule[];
   }): Promise<MappingPreset> {
     const res = await apiFetch<{ item: MappingPreset }>('/api/presets', {
       method: 'POST',
@@ -301,11 +373,13 @@ export const api = {
 
   async listExecutions(filters?: {
     workflowId?: string;
+    projectId?: string;
     env?: string;
     status?: string;
   }): Promise<ExecutionSummary[]> {
     const params = new URLSearchParams();
     if (filters?.workflowId) params.set('workflowId', filters.workflowId);
+    if (filters?.projectId) params.set('projectId', filters.projectId);
     if (filters?.env) params.set('env', filters.env);
     if (filters?.status) params.set('status', filters.status);
     const qs = params.toString() ? `?${params.toString()}` : '';
@@ -387,10 +461,36 @@ export const api = {
     return () => es.close();
   },
 
-  getExportDownloadUrl(executionId: string, format?: 'xlsx' | 'csv'): string {
-    return format
-      ? `/api/executions/${executionId}/export?format=${format}`
+  getExportDownloadUrl(executionId: string, format?: 'xlsx' | 'csv', file?: string): string {
+    const qs = new URLSearchParams();
+    if (format) qs.set('format', format);
+    if (file) qs.set('file', file);
+    const s = qs.toString();
+    return s
+      ? `/api/executions/${executionId}/export?${s}`
       : `/api/executions/${executionId}/export`;
+  },
+
+  async revealExportFile(
+    executionId: string,
+    file?: string
+  ): Promise<{ ok: boolean; path: string; folder: string }> {
+    return apiFetch(`/api/executions/${executionId}/export/reveal`, {
+      method: 'POST',
+      body: JSON.stringify(file ? { file } : {}),
+    });
+  },
+
+  async revealExportByDownloadUrl(
+    downloadUrl: string,
+    fallbackFileName?: string
+  ): Promise<{ ok: boolean; path: string; folder: string }> {
+    const match = /^\/api\/executions\/([^/?]+)\/export(?:\?(.*))?$/.exec(downloadUrl);
+    if (!match) throw new Error('Invalid export download URL');
+    const execId = decodeURIComponent(match[1]);
+    const params = new URLSearchParams(match[2] ?? '');
+    const file = params.get('file') || fallbackFileName || undefined;
+    return this.revealExportFile(execId, file);
   },
 
   // Code Node (JavaScript / Python)
@@ -438,6 +538,7 @@ export const api = {
   async importWorkflowJson(params: {
     bundle: WorkflowExportBundle;
     nameOverride?: string;
+    projectId?: string | null;
     connectionMap?: Record<string, string>;
     importCustomNodesAsApproved?: boolean;
   }): Promise<{

@@ -62,6 +62,8 @@ function collectNodeExpressionFields(node: UpstreamGraphNode): Array<{ field: st
               list.push({ field: `File "${mf.key}" Base64`, value: mf.base64Data });
             } else if (mf.fileSource === 'url' && mf.fileUrl) {
               list.push({ field: `File "${mf.key}" URL`, value: mf.fileUrl });
+            } else if (mf.fileSource === 'local_path' && mf.localPath) {
+              list.push({ field: `File "${mf.key}" Local Path`, value: mf.localPath });
             }
           }
         }
@@ -255,20 +257,28 @@ export function validateWorkflowGraph(
       }
     }
 
-    // 4. Field Mapper required target fields check
+    // 4. Field Mapper required target fields & multi-table array join check
     if (node.type === 'field_mapper') {
       const cfg = node.config as Partial<FieldMapperConfig>;
       const mappings = cfg.mappings ?? [];
+      const arrayMappings = cfg.arrayMappings ?? [];
+      const arrayByTarget = new Map(arrayMappings.map((a) => [a.targetPath, a]));
+
       for (const tf of cfg.targetFields ?? []) {
         if (!tf.included || !tf.required) continue;
+        const arrRule = arrayByTarget.get(tf.path);
+        const mappedByArray = Boolean(arrRule && arrRule.childPortId && arrRule.childKeyColumn);
         const rule = mappings.find((m) => m.targetPath === tf.path);
         const mapped =
-          rule &&
-          (rule.sourceColumn ||
-            (rule.staticValue !== undefined && rule.staticValue !== '') ||
-            rule.splitColumn ||
-            (rule.concatColumns?.length ?? 0) > 0 ||
-            (rule.defaultValue !== undefined && rule.defaultValue !== ''));
+          mappedByArray ||
+          Boolean(
+            rule &&
+              (rule.sourceColumn ||
+                (rule.staticValue !== undefined && rule.staticValue !== '') ||
+                rule.splitColumn ||
+                (rule.concatColumns?.length ?? 0) > 0 ||
+                (rule.defaultValue !== undefined && rule.defaultValue !== ''))
+          );
         if (!mapped) {
           issues.push({
             nodeId: node.id,
@@ -277,6 +287,24 @@ export function validateWorkflowGraph(
             code: 'unmapped_required',
             field: tf.path,
             message: `Required field "${tf.path}" ยังไม่ได้ map ค่า`,
+          });
+        }
+      }
+
+      for (const arrRule of arrayMappings) {
+        const tf = (cfg.targetFields ?? []).find((f) => f.path === arrRule.targetPath);
+        if (tf && !tf.included) continue;
+        if (!arrRule.childPortId) continue;
+        const parentKey = (arrRule.parentKeyColumn || cfg.primaryKeyColumn || '').trim();
+        const childKey = (arrRule.childKeyColumn || '').trim();
+        if (!parentKey || !childKey) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'warning',
+            code: 'unmapped_required',
+            field: arrRule.targetPath,
+            message: `Array "${arrRule.targetPath}[]" ยังไม่ได้ระบุคอลัมน์คีย์เชื่อม (Primary Key / Child Key)`,
           });
         }
       }

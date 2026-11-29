@@ -15,8 +15,11 @@ services:
       - APP_SECRET_KEY=${APP_SECRET_KEY:-change-me-in-production-32chars}
       # Points starter Demo Connection to the bundled mock-lowcode-api container
       - DEMO_API_BASE_URL=http://mock-lowcode-api:4100
+      # Optional: allow HTTP Request (Form/File -> Local Path) to read mounted folders (read-only recommended)
+      # - LOCAL_FILES_ALLOWED_DIRS=/app/mounted_files
     volumes:
       - api_ops_data:/app/data
+      # - D:/LegalAdviceFiles:/app/mounted_files:ro
     depends_on:
       mock-lowcode-api:
         condition: service_healthy

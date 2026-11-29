@@ -8,6 +8,7 @@ import fastifyStatic from '@fastify/static';
 import { createDatabase, seedStarterData, type DbContext } from './db/index.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerConnectionRoutes } from './routes/connections.js';
+import { registerProjectRoutes } from './routes/projects.js';
 import { registerWorkflowRoutes } from './routes/workflows.js';
 import { registerPresetRoutes } from './routes/presets.js';
 import { registerExcelRoutes } from './routes/excel.js';
@@ -93,6 +94,7 @@ export async function buildApp(options?: {
 
   registerAuthRoutes(app, dbCtx);
   registerConnectionRoutes(app, dbCtx);
+  registerProjectRoutes(app, dbCtx);
   registerWorkflowRoutes(app, dbCtx);
   registerPresetRoutes(app, dbCtx);
   registerExcelRoutes(app);

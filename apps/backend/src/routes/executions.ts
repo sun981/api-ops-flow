@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -14,7 +15,7 @@ import {
   type TriggerType,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { executionItemLogs, executions } from '../db/schema.js';
+import { executionItemLogs, executions, workflows } from '../db/schema.js';
 import {
   getExecutionDetail,
   inspectProdRiskDeep,
@@ -47,11 +48,15 @@ const PatchItemBodySchema = z.object({
   originalRow: z.record(z.unknown()).optional(),
 });
 
-function rowToSummary(row: typeof executions.$inferSelect): ExecutionSummary {
+function rowToSummary(
+  row: typeof executions.$inferSelect,
+  projectIdByWorkflowId?: Map<string, string | null>
+): ExecutionSummary {
   return {
     id: row.id,
     workflowId: row.workflowId,
     workflowName: row.workflowName,
+    projectId: projectIdByWorkflowId ? (projectIdByWorkflowId.get(row.workflowId) ?? null) : null,
     env: row.env as EnvType,
     mode: row.mode as ExecutionMode,
     targetNodeId: row.targetNodeId,
@@ -202,21 +207,36 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
   });
 
   app.get('/api/executions', async (req) => {
-    const q = req.query as { workflowId?: string; env?: string; status?: string; limit?: string };
+    const q = req.query as {
+      workflowId?: string;
+      projectId?: string;
+      env?: string;
+      status?: string;
+      limit?: string;
+    };
     const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50)));
-    const rows = await ctx.db
-      .select()
-      .from(executions)
-      .orderBy(desc(executions.startedAt))
-      .all();
+    const [rows, wfRows] = await Promise.all([
+      ctx.db.select().from(executions).orderBy(desc(executions.startedAt)).all(),
+      ctx.db.select({ id: workflows.id, projectId: workflows.projectId }).from(workflows).all(),
+    ]);
+
+    const projectIdByWorkflowId = new Map<string, string | null>(
+      wfRows.map((w) => [w.id, w.projectId ?? null])
+    );
 
     const filtered = rows
       .filter((r) => !q.workflowId || r.workflowId === q.workflowId)
+      .filter((r) => {
+        if (!q.projectId || q.projectId === '__all__') return true;
+        const projId = projectIdByWorkflowId.get(r.workflowId) ?? null;
+        if (q.projectId === '__unassigned__') return !projId;
+        return projId === q.projectId;
+      })
       .filter((r) => !q.env || r.env === q.env)
       .filter((r) => !q.status || r.status === q.status)
       .slice(0, limit);
 
-    return { items: filtered.map(rowToSummary) };
+    return { items: filtered.map((r) => rowToSummary(r, projectIdByWorkflowId)) };
   });
 
   app.get('/api/executions/:id', async (req, reply) => {
@@ -278,17 +298,42 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
 
   app.get('/api/executions/:id/export', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const q = req.query as { format?: 'xlsx' | 'csv' };
+    const q = req.query as { format?: 'xlsx' | 'csv'; file?: string };
     const detail = await getExecutionDetail(ctx, id);
     if (!detail) return reply.code(404).send({ error: 'Execution not found' });
 
     const exportDir = path.join(ctx.dataDir, 'exports');
     let filePath: string | null = null;
-    let fileName: string | null = detail.exportFileName;
+    let fileName: string | null = null;
 
-    if (fileName && !q.format) {
-      const candidate = path.join(exportDir, fileName);
-      if (fs.existsSync(candidate)) filePath = candidate;
+    // Collect every export file produced by this execution (supports multiple export_excel nodes safely)
+    const allowedFiles = new Set<string>();
+    if (detail.exportFileName) allowedFiles.add(path.basename(detail.exportFileName));
+    for (const nr of detail.nodeRuns) {
+      if (nr.nodeType === 'export_excel' && nr.output && typeof nr.output === 'object') {
+        const fn = (nr.output as { fileName?: unknown }).fileName;
+        if (typeof fn === 'string' && fn.trim()) allowedFiles.add(path.basename(fn));
+      }
+    }
+
+    if (q.file) {
+      const requested = path.basename(q.file);
+      if (!allowedFiles.has(requested)) {
+        return reply.code(404).send({ error: 'Export file not found for this execution' });
+      }
+      const candidate = path.join(exportDir, requested);
+      if (!fs.existsSync(candidate)) {
+        return reply.code(404).send({ error: 'Export file is no longer available on disk' });
+      }
+      fileName = requested;
+      filePath = candidate;
+    } else if (detail.exportFileName && !q.format) {
+      const candidateName = path.basename(detail.exportFileName);
+      const candidate = path.join(exportDir, candidateName);
+      if (fs.existsSync(candidate)) {
+        fileName = candidateName;
+        filePath = candidate;
+      }
     }
 
     if (!filePath) {
@@ -311,10 +356,103 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     const mime =
       ext === '.csv'
         ? 'text/csv; charset=utf-8'
-        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        : ext === '.zip'
+          ? 'application/zip'
+          : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
     reply.header('Content-Type', mime);
     reply.header('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName!)}"`);
     return reply.send(fs.readFileSync(filePath));
+  });
+
+  // Reveal exported file in the local OS File Explorer / Finder (loopback desktop only)
+  app.post('/api/executions/:id/export/reveal', async (req, reply) => {
+    const ip = (req.ip || '').trim();
+    const isLoopback =
+      ip === '127.0.0.1' ||
+      ip === '::1' ||
+      ip === '::ffff:127.0.0.1' ||
+      ip === 'localhost';
+    if (!isLoopback) {
+      return reply.code(403).send({
+        error: 'Open Folder is only available when accessing API Ops Flow locally (localhost). Use Download instead.',
+      });
+    }
+    if (fs.existsSync('/.dockerenv')) {
+      return reply.code(400).send({
+        error: 'Running inside Docker container — cannot open host File Explorer. Use Download instead.',
+      });
+    }
+
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { file?: string };
+    const detail = await getExecutionDetail(ctx, id);
+    if (!detail) return reply.code(404).send({ error: 'Execution not found' });
+
+    const exportDir = path.resolve(ctx.dataDir, 'exports');
+    const allowedFiles = new Set<string>();
+    if (detail.exportFileName) allowedFiles.add(path.basename(detail.exportFileName));
+    for (const nr of detail.nodeRuns) {
+      if (nr.nodeType === 'export_excel' && nr.output && typeof nr.output === 'object') {
+        const fn = (nr.output as { fileName?: unknown }).fileName;
+        if (typeof fn === 'string' && fn.trim()) allowedFiles.add(path.basename(fn));
+      }
+    }
+
+    let targetPath: string = exportDir;
+    const requested = typeof body.file === 'string' && body.file.trim()
+      ? path.basename(body.file.trim())
+      : detail.exportFileName
+        ? path.basename(detail.exportFileName)
+        : null;
+
+    if (requested) {
+      if (!allowedFiles.has(requested)) {
+        return reply.code(404).send({ error: 'Export file not found for this execution' });
+      }
+      const candidate = path.resolve(exportDir, requested);
+      const rel = path.relative(exportDir, candidate);
+      if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(candidate)) {
+        return reply.code(404).send({ error: 'Export file is no longer available on disk' });
+      }
+      targetPath = candidate;
+    } else if (!fs.existsSync(exportDir)) {
+      return reply.code(404).send({ error: 'Exports folder does not exist yet' });
+    }
+
+    if (targetPath.includes('"') || targetPath.includes('\0')) {
+      return reply.code(400).send({ error: 'Invalid export path' });
+    }
+
+    try {
+      const isFile = fs.statSync(targetPath).isFile();
+      if (process.platform === 'win32') {
+        const args = isFile ? [`/select,"${targetPath}"`] : [`"${targetPath}"`];
+        const child = spawn('explorer.exe', args, {
+          detached: true,
+          stdio: 'ignore',
+          shell: false,
+          windowsVerbatimArguments: true,
+        });
+        child.unref();
+      } else if (process.platform === 'darwin') {
+        const args = isFile ? ['-R', targetPath] : [targetPath];
+        const child = spawn('open', args, { detached: true, stdio: 'ignore', shell: false });
+        child.unref();
+      } else {
+        const dirToOpen = isFile ? path.dirname(targetPath) : targetPath;
+        const child = spawn('xdg-open', [dirToOpen], {
+          detached: true,
+          stdio: 'ignore',
+          shell: false,
+        });
+        child.unref();
+      }
+      return { ok: true, path: targetPath, folder: isFile ? path.dirname(targetPath) : targetPath };
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : 'Failed to open local folder',
+      });
+    }
   });
 }

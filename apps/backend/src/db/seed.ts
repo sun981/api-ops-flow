@@ -6,6 +6,7 @@ export const DEMO_WORKFLOW_ID = 'wf_demo_add_users';
 export const DEMO_PRESET_ID = 'preset_hr_users';
 export const DEMO_COMP_ADD_CUSTOMER_ID = 'comp_demo_add_customer';
 export const DEMO_COMP_DELETE_CUSTOMER_ID = 'comp_demo_delete_customer';
+export const STARTER_LOCAL_FILE_MATCHER_ID = 'cnode_local_file_matcher';
 
 export function buildDemoCompositeComponents(): Array<{
   id: string;
@@ -649,4 +650,403 @@ export function buildDemoWorkflowGraph(): WorkflowGraph {
       { id: 'e_loop_export', source: 'loop_1', sourceHandle: 'done', target: 'export_1', label: 'Done' },
     ],
   };
+}
+
+const LOCAL_FILE_MATCHER_CODE = `const fs = await import('node:fs');
+const path = await import('node:path');
+
+const stripQuotes = (s) => {
+  const t = String(s ?? '').trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+};
+
+const folderPath = stripQuotes(params.folderPath);
+if (!folderPath) {
+  throw new Error('กรุณาระบุ Folder Path (เช่น D:\\\\LegalAdviceFiles หรือ /app/mounted_files)');
+}
+const rootDir = path.resolve(folderPath);
+if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+  throw new Error('ไม่พบโฟลเดอร์บนดิสก์: ' + rootDir);
+}
+
+const operationMode = String(params.operationMode || 'match_upstream').trim();
+const matchMode = String(params.matchMode || 'exact').trim();
+const recursive = params.recursive !== false && String(params.recursive).toLowerCase() !== 'false';
+const onlyMatched = params.onlyMatched === true || String(params.onlyMatched).toLowerCase() === 'true';
+const defaultRoute = String(params.defaultRoute || 'Attachment_File').trim() || 'Attachment_File';
+
+const extFilter = new Set(
+  String(params.extensions || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+    .map((e) => (e.startsWith('.') ? e : '.' + e))
+);
+
+let routingRules = [];
+if (params.routingRulesJson) {
+  if (Array.isArray(params.routingRulesJson)) {
+    routingRules = params.routingRulesJson;
+  } else if (typeof params.routingRulesJson === 'string' && params.routingRulesJson.trim()) {
+    try {
+      const parsed = JSON.parse(params.routingRulesJson);
+      if (Array.isArray(parsed)) routingRules = parsed;
+    } catch (err) {
+      console.warn('Invalid routingRulesJson ignored:', err.message);
+    }
+  }
+}
+
+const isProtectedName = (name) => {
+  const lower = name.toLowerCase();
+  return (
+    lower === '.secret.key' ||
+    lower === '.env' ||
+    lower.startsWith('.env.') ||
+    lower === 'api-ops.db' ||
+    lower.startsWith('api-ops.db-') ||
+    lower === 'api-ops-flow.db' ||
+    lower.startsWith('api-ops-flow.db-')
+  );
+};
+
+// 1. Scan folder metadata only (no binary read into RAM)
+const MAX_FILES = 200000;
+const scannedFiles = [];
+const walk = (dir) => {
+  if (scannedFiles.length >= MAX_FILES) return;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const ent of entries) {
+    if (scannedFiles.length >= MAX_FILES) break;
+    if (isProtectedName(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (recursive) walk(full);
+    } else if (ent.isFile()) {
+      const ext = path.extname(ent.name).toLowerCase();
+      if (extFilter.size > 0 && !extFilter.has(ext)) continue;
+      const st = fs.statSync(full);
+      const rel = path.relative(rootDir, full).split(path.sep).join('/');
+      const relFolder = path.dirname(rel) === '.' ? '' : path.dirname(rel);
+      scannedFiles.push({
+        fileName: ent.name,
+        fileNameLower: ent.name.toLowerCase(),
+        stem: path.basename(ent.name, ext),
+        ext,
+        folder: relFolder,
+        folderLower: relFolder.toLowerCase(),
+        relativePath: rel,
+        fullPath: full,
+        sizeBytes: st.size,
+        modifiedAt: st.mtime.toISOString(),
+      });
+    }
+  }
+};
+walk(rootDir);
+
+const resolveRoute = (fileObj, row) => {
+  const hayName = (fileObj?.fileName || '').toLowerCase();
+  const hayRel = (fileObj?.relativePath || '').toLowerCase();
+  const hayRowName = String(row?.FILE_NAME ?? row?.FileName ?? row?.DESCP ?? row?.Description ?? '').toLowerCase();
+  for (const rule of routingRules) {
+    if (!rule || typeof rule !== 'object' || !rule.route) continue;
+    let ok = true;
+    if (rule.ext) {
+      const wantExt = String(rule.ext).toLowerCase();
+      const normExt = wantExt.startsWith('.') ? wantExt : '.' + wantExt;
+      if ((fileObj?.ext || '') !== normExt) ok = false;
+    }
+    if (ok && rule.keyword) {
+      const kw = String(rule.keyword).toLowerCase();
+      if (!hayName.includes(kw) && !hayRel.includes(kw) && !hayRowName.includes(kw)) ok = false;
+    }
+    if (ok && rule.folder) {
+      const fld = String(rule.folder).toLowerCase();
+      if (!(fileObj?.folderLower || '').includes(fld)) ok = false;
+    }
+    if (ok && rule.regex) {
+      try {
+        const re = new RegExp(String(rule.regex), 'i');
+        if (!re.test(fileObj?.fileName || '') && !re.test(fileObj?.relativePath || '')) ok = false;
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) return String(rule.route);
+  }
+  return defaultRoute;
+};
+
+// Mode A: List all files in folder directly (standalone Input / Scanner)
+if (operationMode === 'list_folder_only') {
+  const routeStats = {};
+  const listOut = scannedFiles.map((f) => {
+    const targetRoute = resolveRoute(f, null);
+    routeStats[targetRoute] = (routeStats[targetRoute] || 0) + 1;
+    return {
+      fileName: f.fileName,
+      stem: f.stem,
+      ext: f.ext,
+      folder: f.folder,
+      relativePath: f.relativePath,
+      fullPath: f.fullPath,
+      sizeBytes: f.sizeBytes,
+      modifiedAt: f.modifiedAt,
+      targetRoute,
+    };
+  });
+  console.log(
+    'Listed ' + listOut.length + ' file(s) from ' + rootDir + ' | Routes: ' + JSON.stringify(routeStats)
+  );
+  return listOut;
+}
+
+// Mode B: Match upstream rows (CSV / Field Mapper) against scanned disk files
+const byNameExact = new Map();
+for (const f of scannedFiles) {
+  const list = byNameExact.get(f.fileNameLower);
+  if (list) list.push(f);
+  else byNameExact.set(f.fileNameLower, [f]);
+}
+
+const matchCols = String(
+  params.matchColumn || 'REFERENCE_FILE_SERVER,ReferenceFileServer,FILE_NAME,FileName'
+)
+  .split(',')
+  .map((c) => c.trim())
+  .filter(Boolean);
+const subFolderCols = String(params.subFolderColumn || 'path,Path')
+  .split(',')
+  .map((c) => c.trim())
+  .filter(Boolean);
+
+const pickFirstVal = (row, cols) => {
+  if (!row || typeof row !== 'object') return '';
+  for (const c of cols) {
+    const v = row[c];
+    if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+  }
+  return '';
+};
+
+let matchedCountTotal = 0;
+let missingCountTotal = 0;
+const routeStats = {};
+const results = [];
+
+for (const rawRow of items) {
+  const row = rawRow && typeof rawRow === 'object' ? rawRow : { value: rawRow };
+  const key = pickFirstVal(row, matchCols);
+  const keyLower = key.toLowerCase();
+  const folderHint = pickFirstVal(row, subFolderCols).replace(/\\\\/g, '/').replace(/^\\/+|\\/+$/g, '').toLowerCase();
+
+  let candidates = [];
+  if (key) {
+    if (matchMode === 'exact') {
+      candidates = byNameExact.get(keyLower) || [];
+    } else if (matchMode === 'starts_with') {
+      candidates = scannedFiles.filter((f) => f.fileNameLower.startsWith(keyLower));
+    } else if (matchMode === 'contains') {
+      candidates = scannedFiles.filter(
+        (f) => f.fileNameLower.includes(keyLower) || f.relativePath.toLowerCase().includes(keyLower)
+      );
+    } else if (matchMode === 'regex') {
+      try {
+        const re = new RegExp(key, 'i');
+        candidates = scannedFiles.filter((f) => re.test(f.fileName) || re.test(f.relativePath));
+      } catch {
+        candidates = [];
+      }
+    }
+  }
+
+  let best = null;
+  if (candidates.length > 0) {
+    if (folderHint) {
+      best =
+        candidates.find((c) => c.folderLower === folderHint || c.folderLower.endsWith('/' + folderHint)) ||
+        candidates[0];
+    } else {
+      best = candidates[0];
+    }
+  }
+
+  const matched = Boolean(best);
+  if (matched) matchedCountTotal++;
+  else missingCountTotal++;
+
+  if (onlyMatched && !matched) continue;
+
+  const targetRoute = resolveRoute(best, row);
+  routeStats[targetRoute] = (routeStats[targetRoute] || 0) + 1;
+
+  results.push({
+    ...row,
+    matched,
+    matchedCount: candidates.length,
+    matchedFileName: best?.fileName ?? '',
+    matchedExt: best?.ext ?? '',
+    matchedRelativePath: best?.relativePath ?? '',
+    matchedFullPath: best?.fullPath ?? '',
+    matchedSizeBytes: best?.sizeBytes ?? 0,
+    targetRoute,
+  });
+}
+
+console.log(
+  'Scanned ' +
+    scannedFiles.length +
+    ' disk file(s) in ' +
+    rootDir +
+    ' | Matched: ' +
+    matchedCountTotal +
+    '/' +
+    items.length +
+    ' | Missing: ' +
+    missingCountTotal +
+    ' | Routes: ' +
+    JSON.stringify(routeStats)
+);
+return results;
+`;
+
+export function buildStarterCustomNodes(): Array<{
+  id: string;
+  name: string;
+  description: string;
+  kind: 'code';
+  category: 'Input' | 'Transform' | 'Action';
+  color: string;
+  language: 'javascript' | 'python';
+  mode: 'all_items' | 'per_item';
+  timeoutMs: number;
+  paramsSchema: CustomNodeParam[];
+  code: string;
+  sampleInput: unknown[];
+}> {
+  return [
+    {
+      id: STARTER_LOCAL_FILE_MATCHER_ID,
+      name: 'Local Folder File Matcher',
+      description:
+        'สแกนรายชื่อไฟล์ในโฟลเดอร์บนเครื่อง (รองรับ subfolder) เพื่อจับคู่ชื่อไฟล์กับแถว CSV/API หรือลิสต์ไฟล์ทั้งหมด พร้อมกำหนด Routing Rule ตามชื่อ/นามสกุลไฟล์ แล้วส่งต่อ matchedFullPath / matchedRelativePath เข้าโหนด HTTP Request (Form / File → Local Path)',
+      kind: 'code',
+      category: 'Input',
+      color: 'amber',
+      language: 'javascript',
+      mode: 'all_items',
+      timeoutMs: 30000,
+      paramsSchema: [
+        {
+          name: 'folderPath',
+          label: 'Source Folder Path',
+          type: 'string',
+          required: true,
+          defaultValue: '',
+          description:
+            'โฟลเดอร์ไฟล์ต้นทางบนเครื่อง เช่น D:\\LegalAdviceFiles หรือ /app/mounted_files (วางแบบมี "..." จาก Copy as path ได้)',
+          options: [],
+        },
+        {
+          name: 'operationMode',
+          label: 'Mode',
+          type: 'select',
+          required: true,
+          defaultValue: 'match_upstream',
+          description:
+            'match_upstream = เทียบชื่อไฟล์กับแถวจาก CSV/Mapper · list_folder_only = ดึงรายชื่อไฟล์ทั้งหมดในโฟลเดอร์ออกมาเป็นแถว',
+          options: ['match_upstream', 'list_folder_only'],
+        },
+        {
+          name: 'matchColumn',
+          label: 'Match Filename Column(s)',
+          type: 'string',
+          required: false,
+          defaultValue: 'REFERENCE_FILE_SERVER,ReferenceFileServer,FILE_NAME,FileName',
+          description:
+            'ชื่อคอลัมน์จากต้นน้ำที่ใช้เทียบชื่อไฟล์ (คั่นด้วย , เพื่อตั้งชื่อสำรองหลายคอลัมน์ได้)',
+          options: [],
+        },
+        {
+          name: 'subFolderColumn',
+          label: 'Subfolder Hint Column',
+          type: 'string',
+          required: false,
+          defaultValue: 'path,Path',
+          description:
+            'คอลัมน์ระบุโฟลเดอร์ย่อย เช่น ctc (ช่วยแยกกรณีมีชื่อไฟล์ซ้ำคนละโฟลเดอร์)',
+          options: [],
+        },
+        {
+          name: 'matchMode',
+          label: 'Match Mode',
+          type: 'select',
+          required: false,
+          defaultValue: 'exact',
+          description: 'วิธีเทียบชื่อไฟล์ (ไม่สนตัวพิมพ์เล็ก-ใหญ่)',
+          options: ['exact', 'starts_with', 'contains', 'regex'],
+        },
+        {
+          name: 'extensions',
+          label: 'Filter Extensions (optional)',
+          type: 'string',
+          required: false,
+          defaultValue: '',
+          description: 'กรองเฉพาะนามสกุลที่ต้องการ เช่น .pdf,.docx,.doc (เว้นว่าง = ทุกไฟล์)',
+          options: [],
+        },
+        {
+          name: 'recursive',
+          label: 'Scan Subfolders Recursively',
+          type: 'boolean',
+          required: false,
+          defaultValue: 'true',
+          description: 'สแกนเข้าไปในโฟลเดอร์ย่อยทุกชั้น',
+          options: [],
+        },
+        {
+          name: 'onlyMatched',
+          label: 'Drop Unmatched Rows',
+          type: 'boolean',
+          required: false,
+          defaultValue: 'false',
+          description:
+            'ปิดไว้ (แนะนำ) จะเก็บทุกแถวพร้อม matched=true/false เพื่อเอาไปแยกสาย If หรือ Export รายชื่อไฟล์หาย',
+          options: [],
+        },
+        {
+          name: 'defaultRoute',
+          label: 'Default Target Route / Field ID',
+          type: 'string',
+          required: false,
+          defaultValue: 'Attachment_File',
+          description: 'ค่า targetRoute เริ่มต้นเมื่อไม่มีกฎใน Routing Rules ตรงเงื่อนไข',
+          options: [],
+        },
+        {
+          name: 'routingRulesJson',
+          label: 'Routing Rules (JSON, optional)',
+          type: 'json',
+          required: false,
+          defaultValue: '[]',
+          description:
+            'กำหนดเงื่อนไขแยกปลายทาง เช่น [{"keyword":"สัญญา","route":"Contract_File"},{"ext":".pdf","route":"PDF_File"}]',
+          options: [],
+        },
+      ],
+      code: LOCAL_FILE_MATCHER_CODE,
+      sampleInput: [
+        {
+          REQUEST_NO: 'LGC181100274',
+          REFERENCE_FILE_SERVER: 'R181100419_สัญญา.doc',
+          FILE_NAME: 'สัญญา.doc',
+          path: 'ctc',
+        },
+      ],
+    },
+  ];
 }

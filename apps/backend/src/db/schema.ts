@@ -21,10 +21,20 @@ export const connectionEnvs = sqliteTable('connection_envs', {
   updatedAt: text('updated_at').notNull(),
 });
 
+export const projects = sqliteTable('projects', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  color: text('color').notNull().default('indigo'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
 export const workflows = sqliteTable('workflows', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   description: text('description').notNull().default(''),
+  projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
   graphJson: text('graph_json').notNull(),
   isLocked: integer('is_locked', { mode: 'boolean' }).notNull().default(false),
   defaultEnv: text('default_env').notNull().default('DEV'),
@@ -90,6 +100,7 @@ export const mappingPresets = sqliteTable('mapping_presets', {
   description: text('description').notNull().default(''),
   targetFieldsJson: text('target_fields_json').notNull(),
   mappingsJson: text('mappings_json').notNull(),
+  arrayMappingsJson: text('array_mappings_json').notNull().default('[]'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });

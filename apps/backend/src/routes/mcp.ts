@@ -1,20 +1,27 @@
 import type { FastifyInstance } from 'fastify';
-import { desc, eq } from 'drizzle-orm';
+import { asc, desc, eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
+  applyFieldMappings,
+  applyMultiTableFieldMappings,
   CodeExecutionModeSchema,
   CodeLanguageSchema,
   ComponentPortSchema,
   CustomNodeKindSchema,
   CustomNodeParamSchema,
   ExcelInputConfigSchema,
+  FieldMapperConfigSchema,
+  ManualFormConfigSchema,
+  normalizeJoinKey,
+  ProjectColorSchema,
   WorkflowGraphSchema,
   type EnvType,
+  type MapperTableInput,
   type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { workflows } from '../db/schema.js';
+import { projects, workflows } from '../db/schema.js';
 import {
   fetchSchemaSampleViaGet,
   listConnections,
@@ -197,9 +204,40 @@ export const MCP_TOOLS_CATALOG = [
     },
   },
   {
-    name: 'list_workflows',
-    description: 'List saved workflows with their IDs, names, defaultEnv, and reviewStatus.',
+    name: 'list_projects',
+    description: 'List workflow projects (folders/groups) with their IDs, names, colors, and workflow counts.',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'create_project',
+    description:
+      'Create a new workflow Project (folder/group) to organize workflows and filter audit logs. Connections and Custom Nodes remain globally shared.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Unique project name (1-80 chars)' },
+        description: { type: 'string', description: 'Optional project description' },
+        color: {
+          type: 'string',
+          enum: ['indigo', 'emerald', 'sky', 'amber', 'rose', 'violet', 'cyan', 'slate'],
+          default: 'indigo',
+        },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'list_workflows',
+    description: 'List saved workflows with their IDs, names, projectId, defaultEnv, and reviewStatus.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: {
+          type: 'string',
+          description: 'Optional project ID filter (use "__unassigned__" for workflows without a project)',
+        },
+      },
+    },
   },
   {
     name: 'get_workflow',
@@ -213,13 +251,17 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI.',
+      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For pure mapping-to-file workflows (no API calls): wire field_mapper/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Optional existing workflow ID to update' },
         name: { type: 'string' },
         description: { type: 'string' },
+        projectId: {
+          type: ['string', 'null'],
+          description: 'Optional Project ID to assign this workflow to (null for Unassigned)',
+        },
         graph: {
           type: 'object',
           description: 'Valid WorkflowGraph with nodes[] and edges[]',
@@ -234,9 +276,34 @@ export const MCP_TOOLS_CATALOG = [
     },
   },
   {
+    name: 'preview_field_mapper',
+    description:
+      'Pure zero-HTTP preview of a field_mapper node (including Multi-CSV joins by Reference ID) without creating an execution log or calling any external API. Returns assembled JSON payloads (optionally filtered to a single referenceId), key/orphan diagnostics (emptyPrimaryKeys, duplicatePrimaryKeys, orphanChildRows, parentsWithoutChildren), fatalKeyErrors, and validationErrors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string', description: 'Target workflow ID' },
+        nodeId: {
+          type: 'string',
+          description: 'Optional field_mapper node ID (auto-detected if the workflow has exactly one field_mapper node)',
+        },
+        referenceId: {
+          type: 'string',
+          description: 'Optional exact primary key / Reference ID (e.g. "REF-001" or "00127") to inspect one payload in full',
+        },
+        limit: {
+          type: 'number',
+          default: 20,
+          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-100)',
+        },
+      },
+      required: ['workflowId'],
+    },
+  },
+  {
     name: 'run_workflow_dev',
     description:
-      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked). Supports modes: run_to_node, test_first_row, full, retry_failed. Waits for completion by default and returns node outputs and masked item logs.',
+      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked). Supports modes: run_to_node, test_first_row, full, retry_failed, dry_run (zero HTTP calls). Waits for completion by default and returns node outputs and masked item logs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -244,7 +311,7 @@ export const MCP_TOOLS_CATALOG = [
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
         mode: {
           type: 'string',
-          enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed'],
+          enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed', 'dry_run'],
           default: 'run_to_node',
         },
         targetNodeId: { type: 'string', description: 'Required when mode=run_to_node' },
@@ -527,17 +594,91 @@ async function executeMcpTool(
       return res;
     }
 
+    case 'list_projects': {
+      const [projRows, wfRows] = await Promise.all([
+        ctx.db.select().from(projects).orderBy(asc(projects.name)).all(),
+        ctx.db.select({ projectId: workflows.projectId }).from(workflows).all(),
+      ]);
+      const counts = new Map<string, number>();
+      let unassignedCount = 0;
+      for (const w of wfRows) {
+        if (w.projectId) counts.set(w.projectId, (counts.get(w.projectId) ?? 0) + 1);
+        else unassignedCount += 1;
+      }
+      return {
+        items: projRows.map((p) => ({
+          id: p.id,
+          name: p.name,
+          description: p.description,
+          color: p.color,
+          workflowCount: counts.get(p.id) ?? 0,
+        })),
+        unassignedCount,
+      };
+    }
+
+    case 'create_project': {
+      const parsed = z
+        .object({
+          name: z.string().trim().min(1).max(80),
+          description: z.string().max(400).optional().default(''),
+          color: ProjectColorSchema.optional().default('indigo'),
+        })
+        .parse(args);
+
+      const existingAll = await ctx.db.select().from(projects).all();
+      const dup = existingAll.find(
+        (p) => p.name.trim().toLowerCase() === parsed.name.trim().toLowerCase()
+      );
+      if (dup) {
+        throw new Error(`Project "${parsed.name}" already exists (id: ${dup.id})`);
+      }
+
+      const now = new Date().toISOString();
+      const id = `proj_${nanoid(10)}`;
+      await ctx.db
+        .insert(projects)
+        .values({
+          id,
+          name: parsed.name,
+          description: parsed.description,
+          color: parsed.color,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      return {
+        created: {
+          id,
+          name: parsed.name,
+          description: parsed.description,
+          color: parsed.color,
+          workflowCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+      };
+    }
+
     case 'list_workflows': {
+      const projectFilter = typeof args.projectId === 'string' ? args.projectId.trim() : '';
       const rows = await ctx.db
         .select()
         .from(workflows)
         .orderBy(desc(workflows.updatedAt))
         .all();
+      const filtered = rows.filter((r) => {
+        if (!projectFilter || projectFilter === '__all__') return true;
+        if (projectFilter === '__unassigned__') return !r.projectId;
+        return r.projectId === projectFilter;
+      });
       return {
-        items: rows.map((r) => ({
+        items: filtered.map((r) => ({
           id: r.id,
           name: r.name,
           description: r.description,
+          projectId: r.projectId ?? null,
           defaultEnv: r.defaultEnv,
           reviewStatus: r.reviewStatus,
           createdBy: r.createdBy,
@@ -554,6 +695,7 @@ async function executeMcpTool(
         id: row.id,
         name: row.name,
         description: row.description,
+        projectId: row.projectId ?? null,
         defaultEnv: row.defaultEnv,
         reviewStatus: row.reviewStatus,
         reviewNote: row.reviewNote,
@@ -568,9 +710,19 @@ async function executeMcpTool(
           id: z.string().optional(),
           name: z.string().min(1),
           description: z.string().optional().default(''),
+          projectId: z.string().nullable().optional(),
           graph: WorkflowGraphSchema,
         })
         .parse(args);
+
+      if (parsed.projectId) {
+        const proj = await ctx.db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.id, parsed.projectId))
+          .get();
+        if (!proj) throw new Error(`Project "${parsed.projectId}" not found`);
+      }
 
       const now = new Date().toISOString();
       if (parsed.id) {
@@ -585,6 +737,7 @@ async function executeMcpTool(
           .set({
             name: parsed.name,
             description: parsed.description,
+            projectId: parsed.projectId !== undefined ? parsed.projectId : existing.projectId,
             graphJson: JSON.stringify(parsed.graph),
             reviewStatus: 'pending_review',
             reviewNote: 'Updated by AI Agent via MCP — awaiting human review',
@@ -595,6 +748,7 @@ async function executeMcpTool(
         return {
           id: parsed.id,
           name: parsed.name,
+          projectId: parsed.projectId !== undefined ? parsed.projectId : (existing.projectId ?? null),
           reviewStatus: 'pending_review',
           message: 'Workflow updated as AI Draft for human review.',
         };
@@ -607,6 +761,7 @@ async function executeMcpTool(
           id,
           name: parsed.name,
           description: parsed.description,
+          projectId: parsed.projectId ?? null,
           graphJson: JSON.stringify(parsed.graph),
           isLocked: false,
           defaultEnv: 'DEV',
@@ -621,8 +776,182 @@ async function executeMcpTool(
       return {
         id,
         name: parsed.name,
+        projectId: parsed.projectId ?? null,
         reviewStatus: 'pending_review',
         message: 'Workflow created as AI Draft. Open API Ops Flow UI to visually inspect, test on DEV, and approve.',
+      };
+    }
+
+    case 'preview_field_mapper': {
+      const workflowId = String(args.workflowId ?? '').trim();
+      if (!workflowId) throw new Error('workflowId is required');
+
+      const wfRow = await ctx.db.select().from(workflows).where(eq(workflows.id, workflowId)).get();
+      if (!wfRow) throw new Error(`Workflow "${workflowId}" not found`);
+
+      const graph = JSON.parse(wfRow.graphJson) as WorkflowGraph;
+      const mapperNodes = graph.nodes.filter((n) => n.type === 'field_mapper');
+      const requestedNodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : '';
+
+      const mapperNode = requestedNodeId
+        ? graph.nodes.find((n) => n.id === requestedNodeId)
+        : mapperNodes.length === 1
+          ? mapperNodes[0]
+          : undefined;
+
+      if (!mapperNode) {
+        throw new Error(
+          mapperNodes.length === 0
+            ? `Workflow "${workflowId}" has no field_mapper node`
+            : `Workflow "${workflowId}" has ${mapperNodes.length} field_mapper nodes (${mapperNodes.map((n) => n.id).join(', ')}). Specify nodeId explicitly.`
+        );
+      }
+      if (mapperNode.type !== 'field_mapper') {
+        throw new Error(`Node "${mapperNode.id}" is "${mapperNode.type}", expected "field_mapper"`);
+      }
+
+      const cfg = FieldMapperConfigSchema.parse(mapperNode.data.config);
+      const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+      const incomingEdges = graph.edges.filter((e) => e.target === mapperNode.id);
+
+      const dynamicSourcesSkipped: Array<{ nodeId: string; type: string; label: string }> = [];
+      const extractStaticTable = (
+        srcNode: WorkflowGraph['nodes'][number] | undefined
+      ): { columns: string[]; rows: Record<string, unknown>[] } => {
+        if (!srcNode) return { columns: [], rows: [] };
+        if (srcNode.type === 'excel_input') {
+          const exCfg = ExcelInputConfigSchema.parse(srcNode.data.config);
+          return { columns: exCfg.columns, rows: exCfg.rows };
+        }
+        if (srcNode.type === 'manual_form') {
+          const mfCfg = ManualFormConfigSchema.parse(srcNode.data.config);
+          let record: Record<string, unknown> = {};
+          if (mfCfg.mode === 'json') {
+            try {
+              const parsed = JSON.parse(mfCfg.rawJson || '{}');
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                record = parsed as Record<string, unknown>;
+              }
+            } catch {
+              record = {};
+            }
+          } else {
+            for (const f of mfCfg.fields) {
+              if (!f.name.trim()) continue;
+              if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
+              else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
+              else record[f.name] = f.value;
+            }
+          }
+          return { columns: Object.keys(record), rows: [record] };
+        }
+        dynamicSourcesSkipped.push({
+          nodeId: srcNode.id,
+          type: srcNode.type,
+          label: srcNode.data.label,
+        });
+        return { columns: [], rows: [] };
+      };
+
+      const isMultiTableMode =
+        cfg.inputPorts.length > 0 ||
+        cfg.arrayMappings.length > 0 ||
+        Boolean(cfg.primaryKeyColumn?.trim());
+
+      const limit = Math.min(100, Math.max(1, Number(args.limit ?? 20)));
+      const requestedRefId =
+        typeof args.referenceId === 'string' && args.referenceId.trim() !== ''
+          ? normalizeJoinKey(args.referenceId)
+          : null;
+
+      if (isMultiTableMode) {
+        const tables: Record<string, MapperTableInput> = {};
+        for (const port of cfg.inputPorts) {
+          tables[port.id] = {
+            portId: port.id,
+            label: port.label || port.id,
+            columns: [],
+            rows: [],
+          };
+        }
+
+        for (const edge of incomingEdges) {
+          const srcNode = nodeById.get(edge.source);
+          const { columns, rows } = extractStaticTable(srcNode);
+          const targetPortId =
+            (edge.targetHandle && edge.targetHandle !== '__add_port__'
+              ? edge.targetHandle
+              : undefined) ??
+            cfg.primaryPortId ??
+            cfg.inputPorts[0]?.id ??
+            edge.source;
+          const portMeta = cfg.inputPorts.find((p) => p.id === targetPortId);
+          const existing = tables[targetPortId];
+          if (existing) {
+            existing.rows = [...existing.rows, ...rows];
+            existing.columns = Array.from(new Set([...existing.columns, ...columns]));
+          } else {
+            tables[targetPortId] = {
+              portId: targetPortId,
+              label: portMeta?.label || srcNode?.data.label || targetPortId,
+              columns,
+              rows,
+            };
+          }
+        }
+
+        const mapped = applyMultiTableFieldMappings(tables, cfg);
+        const matchedEntries = requestedRefId
+          ? mapped.results.filter((r) => r.primaryKey === requestedRefId)
+          : mapped.results.slice(0, limit);
+
+        return {
+          workflowId,
+          nodeId: mapperNode.id,
+          nodeLabel: mapperNode.data.label,
+          mode: 'multi_table',
+          referenceIdFilter: requestedRefId,
+          totalPayloads: mapped.items.length,
+          returnedCount: matchedEntries.length,
+          items: matchedEntries.map((r) => ({
+            rowIndex: r.rowIndex,
+            referenceId: r.primaryKey,
+            arrayCounts: r.arrayCounts,
+            validationErrors: r.validationErrors,
+            payload: r.payload,
+          })),
+          fatalKeyErrors: mapped.fatalKeyErrors,
+          validationErrors: mapped.validationErrors,
+          diagnostics: mapped.diagnostics,
+          ...(dynamicSourcesSkipped.length > 0
+            ? {
+                warning:
+                  'Some upstream nodes are dynamic and were not executed in static preview; use run_workflow_dev with mode=run_to_node to execute dynamic upstream nodes.',
+                dynamicSourcesSkipped,
+              }
+            : {}),
+        };
+      }
+
+      const firstIncoming = incomingEdges[0];
+      const { rows } = extractStaticTable(firstIncoming ? nodeById.get(firstIncoming.source) : undefined);
+      const mapped = applyFieldMappings(rows, cfg);
+      const sliced = mapped.results.slice(0, limit);
+      return {
+        workflowId,
+        nodeId: mapperNode.id,
+        nodeLabel: mapperNode.data.label,
+        mode: 'single_table',
+        totalPayloads: mapped.items.length,
+        returnedCount: sliced.length,
+        items: sliced.map((r) => ({
+          rowIndex: r.rowIndex,
+          validationErrors: r.validationErrors,
+          payload: r.payload,
+        })),
+        fatalKeyErrors: [],
+        validationErrors: mapped.validationErrors,
+        ...(dynamicSourcesSkipped.length > 0 ? { dynamicSourcesSkipped } : {}),
       };
     }
 

@@ -17,6 +17,7 @@ import {
   Eye,
   EyeOff,
   FileUp,
+  FolderOpen,
   GripVertical,
   Maximize2,
   Minimize2,
@@ -35,6 +36,7 @@ import {
   describeExpressionReferences,
   parseDelimitedText,
   resolveJsonTemplate,
+  resolveTemplateString,
   type CodeNodeConfig,
   type ComponentInputConfig,
   type ComponentOutputConfig,
@@ -47,11 +49,14 @@ import {
   type ExcelInputConfig,
   type ExportExcelConfig,
   type FieldMapperConfig,
+  type FieldMapperInputPort,
   type GraphValidationIssue,
   type HttpRequestConfig,
   type IfConditionConfig,
+  type LocalFileRootsConfig,
   type LoopConfig,
   type ManualFormConfig,
+  type MapperTableInput,
   type MergeConfig,
   type MultipartField,
   type NodeType,
@@ -87,6 +92,8 @@ interface NodeInspectorProps {
   customNodes: CustomNodeDefinition[];
   upstreamAnalysis: UpstreamAnalysisResult;
   editingComponentPorts?: { inputPorts: ComponentPort[]; outputPorts: ComponentPort[] } | null;
+  mapperSourceTables?: Record<string, MapperTableInput>;
+  onRemoveMapperPort?: (portId: string) => void;
   isLocked: boolean;
   onChangeLabel: (label: string) => void;
   onChangeConfig: (config: Record<string, unknown>) => void;
@@ -126,6 +133,8 @@ export function NodeInspector({
   customNodes,
   upstreamAnalysis,
   editingComponentPorts,
+  mapperSourceTables = {},
+  onRemoveMapperPort,
   isLocked,
   onChangeLabel,
   onChangeConfig,
@@ -206,6 +215,24 @@ export function NodeInspector({
   const [pinError, setPinError] = useState<string | null>(null);
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFileMeta[]>([]);
   const [uploadingFieldIdx, setUploadingFieldIdx] = useState<number | null>(null);
+  const [localRootsCfg, setLocalRootsCfg] = useState<LocalFileRootsConfig | null>(null);
+  const [newLocalRootInput, setNewLocalRootInput] = useState('');
+  const [savingLocalRoots, setSavingLocalRoots] = useState(false);
+  const [localRootsError, setLocalRootsError] = useState<string | null>(null);
+  const [localCheckState, setLocalCheckState] = useState<
+    Record<
+      number,
+      {
+        checking: boolean;
+        ok?: boolean;
+        exists?: boolean;
+        resolvedPath?: string;
+        sizeBytes?: number;
+        mimeType?: string;
+        error?: string;
+      }
+    >
+  >({});
   const lastUploadedFileRef = useRef<File | null>(null);
   const jsonEditorRef = useRef<SyntaxEditorHandle | null>(null);
 
@@ -218,6 +245,10 @@ export function NodeInspector({
     void api
       .listUploadedFiles(100)
       .then(setUploadedFiles)
+      .catch(() => {});
+    void api
+      .getLocalFileRoots()
+      .then(setLocalRootsCfg)
       .catch(() => {});
   }, [isMultipartHttp, nodeId]);
 
@@ -1074,6 +1105,37 @@ export function NodeInspector({
       {nodeType === 'field_mapper' && (() => {
         const cfg = config as unknown as FieldMapperConfig;
         const activeTargets = (cfg.targetFields ?? []).filter((f) => f.included);
+        const inputPorts: FieldMapperInputPort[] = Array.isArray(cfg.inputPorts) ? cfg.inputPorts : [];
+        const primaryPortId = cfg.primaryPortId || inputPorts[0]?.id || '';
+        const primaryTable = primaryPortId
+          ? mapperSourceTables[primaryPortId]
+          : Object.values(mapperSourceTables)[0];
+        const primaryCols = primaryTable?.columns ?? [];
+        const activeArrayCount = (cfg.arrayMappings ?? []).filter((a) => Boolean(a.childPortId)).length;
+        const portPalette = ['emerald', 'violet', 'sky', 'amber', 'cyan', 'fuchsia', 'indigo', 'rose'];
+
+        const addInputPort = () => {
+          const used = new Set(inputPorts.map((p) => p.id));
+          let idx = inputPorts.length + 1;
+          let nextId = idx === 1 ? 'requests' : `table_${idx}`;
+          while (used.has(nextId)) {
+            idx += 1;
+            nextId = `table_${idx}`;
+          }
+          const nextPort: FieldMapperInputPort = {
+            id: nextId,
+            label: idx === 1 ? 'Requests' : `Table ${idx}`,
+            description: '',
+            color: portPalette[inputPorts.length % portPalette.length],
+          };
+          const nextPorts = [...inputPorts, nextPort];
+          onChangeConfig({
+            ...cfg,
+            inputPorts: nextPorts,
+            primaryPortId: cfg.primaryPortId || nextPorts[0].id,
+          });
+        };
+
         return (
           <div className="space-y-3">
             <button
@@ -1085,10 +1147,176 @@ export function NodeInspector({
               Open Visual Drag & Drop Mapper
             </button>
 
+            {/* Named Input Ports (Multi-CSV) */}
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
+                  Input Ports (Multi-CSV)
+                </span>
+                <button
+                  type="button"
+                  disabled={configReadOnly}
+                  onClick={addInputPort}
+                  className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-45"
+                >
+                  <Plus className="h-3 w-3" /> Add Port
+                </button>
+              </div>
+
+              {inputPorts.length === 0 ? (
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  โหมด 1 ตาราง (Single Input) — กด <strong className="text-violet-300">+ Add Port</strong> หรือลากสาย CSV มาปล่อยที่ขา <span className="font-mono text-violet-300">+ CSV</span> บนการ์ดโหนดเพื่อรวมหลาย CSV ด้วย Reference ID
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {inputPorts.map((port) => {
+                    const isPrimary = port.id === primaryPortId;
+                    const tbl = mapperSourceTables[port.id];
+                    return (
+                      <div
+                        key={port.id}
+                        className={`space-y-1 rounded-lg border px-2 py-1.5 ${
+                          isPrimary
+                            ? 'border-emerald-500/45 bg-emerald-950/20'
+                            : 'border-slate-800 bg-slate-900/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            value={port.label}
+                            disabled={configReadOnly}
+                            onChange={(e) => {
+                              const nextPorts = inputPorts.map((p) =>
+                                p.id === port.id ? { ...p, label: e.target.value } : p
+                              );
+                              onChangeConfig({ ...cfg, inputPorts: nextPorts });
+                            }}
+                            placeholder={port.id}
+                            className="min-w-0 flex-1 rounded border border-slate-700/80 bg-slate-950 px-1.5 py-0.5 text-[11px] font-semibold text-slate-100 outline-none focus:border-violet-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={configReadOnly || isPrimary}
+                            onClick={() => onChangeConfig({ ...cfg, primaryPortId: port.id })}
+                            title={isPrimary ? 'Primary Table (1 payload per row)' : 'Set as Primary Table'}
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold transition ${
+                              isPrimary
+                                ? 'bg-emerald-500/25 text-emerald-300'
+                                : 'border border-slate-700 text-slate-400 hover:border-emerald-500/50 hover:text-emerald-300'
+                            }`}
+                          >
+                            {isPrimary ? '★ Primary' : 'Set Primary'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={configReadOnly}
+                            title="Remove port"
+                            onClick={() => {
+                              if (onRemoveMapperPort) {
+                                onRemoveMapperPort(port.id);
+                              } else {
+                                const nextPorts = inputPorts.filter((p) => p.id !== port.id);
+                                onChangeConfig({
+                                  ...cfg,
+                                  inputPorts: nextPorts,
+                                  primaryPortId:
+                                    cfg.primaryPortId === port.id
+                                      ? nextPorts[0]?.id
+                                      : cfg.primaryPortId,
+                                  arrayMappings: (cfg.arrayMappings ?? []).filter(
+                                    (a) => a.childPortId !== port.id
+                                  ),
+                                });
+                              }
+                            }}
+                            className="shrink-0 rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-slate-400">
+                          <span className="font-mono text-slate-500">port: {port.id}</span>
+                          {tbl && (tbl.rows.length > 0 || tbl.columns.length > 0) ? (
+                            <span className="text-emerald-300">
+                              {tbl.rows.length} rows · {tbl.columns.length} cols
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Not connected</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(inputPorts.length > 0 || Boolean(cfg.primaryKeyColumn)) && (
+                <div className="space-y-2 border-t border-slate-800 pt-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                      Primary Key Column (Reference ID)
+                    </label>
+                    {primaryCols.length > 0 ? (
+                      <select
+                        value={cfg.primaryKeyColumn ?? ''}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            primaryKeyColumn: e.target.value || undefined,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                      >
+                        <option value="">-- Select Primary Key Column --</option>
+                        {primaryCols.map((col) => (
+                          <option key={col} value={col}>
+                            {col}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={cfg.primaryKeyColumn ?? ''}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            primaryKeyColumn: e.target.value || undefined,
+                          })
+                        }
+                        placeholder="e.g. Reference ID"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                      />
+                    )}
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      เก็บคีย์เป็นข้อความเพื่อรักษาเลขศูนย์นำหน้า (เช่น 00127) และ Fail ทันทีหากคีย์ว่างหรือซ้ำตอนรัน
+                    </p>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(cfg.failOnOrphanChildRows)}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...cfg,
+                          failOnOrphanChildRows: e.target.checked,
+                        })
+                      }
+                      className="accent-amber-500"
+                    />
+                    Fail execution if orphan child rows exist
+                  </label>
+                </div>
+              )}
+            </div>
+
             <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
               <div className="flex justify-between text-slate-400">
                 <span>GET Schema Path:</span>
-                <span className="font-mono text-emerald-300">{cfg.schemaSource?.path || '-'}</span>
+                <span className="truncate font-mono text-emerald-300">{cfg.schemaSource?.path || '-'}</span>
               </div>
               <div className="flex justify-between text-slate-400">
                 <span>Data Path:</span>
@@ -1099,8 +1327,10 @@ export function NodeInspector({
                 <span className="font-semibold text-slate-200">{activeTargets.length}</span>
               </div>
               <div className="flex justify-between text-slate-400">
-                <span>Mapped Rules:</span>
-                <span className="font-semibold text-violet-300">{cfg.mappings?.length ?? 0}</span>
+                <span>Mapped Rules / Array Joins:</span>
+                <span className="font-semibold text-violet-300">
+                  {cfg.mappings?.length ?? 0} scalar · {activeArrayCount} array
+                </span>
               </div>
             </div>
           </div>
@@ -2199,6 +2429,7 @@ export function NodeInspector({
                             mimeType: '',
                             base64Data: '',
                             fileUrl: '',
+                            localPath: '',
                           };
                           onChangeConfig({ ...cfg, bodyMode: bm, multipartFields: [defaultField] });
                         } else {
@@ -2427,7 +2658,7 @@ export function NodeInspector({
                         <span className="inline-flex items-center gap-1 font-medium text-sky-300">
                           <Paperclip className="h-3 w-3" /> multipart/form-data (auto boundary)
                         </span>
-                        <span>รองรับไฟล์อัปโหลด, Base64, URL และ {'{{expr}}'}</span>
+                        <span>รองรับ Local Path, อัปโหลด, Base64, URL และ {'{{expr}}'}</span>
                       </div>
 
                       {mpFields.length === 0 && (
@@ -2515,9 +2746,10 @@ export function NodeInspector({
                                 <div className="flex rounded-md border border-slate-800 bg-slate-950 p-0.5 text-[10px]">
                                   {(
                                     [
-                                      { id: 'uploaded', label: 'Uploaded File' },
-                                      { id: 'base64', label: 'Base64 / Expr' },
-                                      { id: 'url', label: 'From URL' },
+                                      { id: 'uploaded', label: 'Uploaded' },
+                                      { id: 'local_path', label: 'Local Path' },
+                                      { id: 'base64', label: 'Base64' },
+                                      { id: 'url', label: 'URL' },
                                     ] as const
                                   ).map((src) => (
                                     <button
@@ -2646,6 +2878,220 @@ export function NodeInspector({
                                   />
                                 )}
 
+                                {mf.fileSource === 'local_path' && (() => {
+                                  const chk = localCheckState[idx];
+                                  const effectiveRoots = localRootsCfg?.effectiveRoots ?? [];
+                                  const handleAddRoot = async () => {
+                                    const raw = newLocalRootInput.trim();
+                                    if (!raw) return;
+                                    setSavingLocalRoots(true);
+                                    setLocalRootsError(null);
+                                    try {
+                                      const nextRoots = [
+                                        ...(localRootsCfg?.configuredRoots ?? []),
+                                        raw,
+                                      ];
+                                      const updated = await api.updateLocalFileRoots(nextRoots);
+                                      setLocalRootsCfg(updated);
+                                      setNewLocalRootInput('');
+                                      onNotify?.(`Added allowed folder: ${raw}`);
+                                    } catch (err) {
+                                      setLocalRootsError(
+                                        err instanceof Error ? err.message : String(err)
+                                      );
+                                    } finally {
+                                      setSavingLocalRoots(false);
+                                    }
+                                  };
+                                  const handleRemoveRoot = async (targetPath: string) => {
+                                    setSavingLocalRoots(true);
+                                    setLocalRootsError(null);
+                                    try {
+                                      const nextRoots = (localRootsCfg?.configuredRoots ?? []).filter(
+                                        (r) => r !== targetPath
+                                      );
+                                      const updated = await api.updateLocalFileRoots(nextRoots);
+                                      setLocalRootsCfg(updated);
+                                    } catch (err) {
+                                      setLocalRootsError(
+                                        err instanceof Error ? err.message : String(err)
+                                      );
+                                    } finally {
+                                      setSavingLocalRoots(false);
+                                    }
+                                  };
+                                  const handleTestLocalPath = async () => {
+                                    const rawExpr = (mf.localPath ?? '').trim();
+                                    if (!rawExpr) return;
+                                    const resolvedExpr = rawExpr.includes('{{')
+                                      ? resolveTemplateString(rawExpr, upstreamAnalysis.previewContext)
+                                      : rawExpr;
+                                    setLocalCheckState((prev) => ({
+                                      ...prev,
+                                      [idx]: { checking: true },
+                                    }));
+                                    try {
+                                      const res = await api.checkLocalFilePath(resolvedExpr);
+                                      setLocalCheckState((prev) => ({
+                                        ...prev,
+                                        [idx]: { checking: false, ...res },
+                                      }));
+                                    } catch (err) {
+                                      setLocalCheckState((prev) => ({
+                                        ...prev,
+                                        [idx]: {
+                                          checking: false,
+                                          ok: false,
+                                          exists: false,
+                                          error: err instanceof Error ? err.message : String(err),
+                                        },
+                                      }));
+                                    }
+                                  };
+
+                                  return (
+                                    <div className="space-y-2">
+                                      <div className="flex items-start gap-1.5">
+                                        <div className="min-w-0 flex-1">
+                                          <ExpressionInput
+                                            value={mf.localPath ?? ''}
+                                            disabled={configReadOnly}
+                                            onChange={(next) => updateMpField(idx, { localPath: next })}
+                                            analysis={upstreamAnalysis}
+                                            onRunUpstreamNode={onRunUpstreamNode}
+                                            onHoverNode={onHoverNode}
+                                            placeholder="D:\LegalFiles\{{loop.item.Path}}\{{loop.item.ReferenceFileServer}} หรือ {{loop.item.Path}}/{{loop.item.ReferenceFileServer}}"
+                                            buttonLabel="{x}"
+                                            inputClassName="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-amber-200 outline-none focus:border-amber-500"
+                                          />
+                                        </div>
+                                        <button
+                                          type="button"
+                                          disabled={chk?.checking || !(mf.localPath ?? '').trim()}
+                                          onClick={handleTestLocalPath}
+                                          title="ตรวจสอบว่าไฟล์นี้มีอยู่จริงบนดิสก์และอยู่ใน Allowed Folder หรือไม่"
+                                          className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-45"
+                                        >
+                                          {chk?.checking ? 'Checking...' : 'Test Path'}
+                                        </button>
+                                      </div>
+
+                                      {chk && !chk.checking && (
+                                        <div
+                                          className={`rounded-md border px-2 py-1 text-[10px] ${
+                                            chk.ok && chk.exists
+                                              ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-200'
+                                              : 'border-rose-500/35 bg-rose-950/35 text-rose-200'
+                                          }`}
+                                        >
+                                          {chk.ok && chk.exists ? (
+                                            <div>
+                                              ✓ Found · <strong>{formatBytes(chk.sizeBytes ?? 0)}</strong> ·{' '}
+                                              <span className="font-mono">{chk.mimeType}</span>
+                                              {chk.resolvedPath && (
+                                                <div className="truncate font-mono text-[9.5px] text-emerald-300/80">
+                                                  {chk.resolvedPath}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <div>✗ {chk.error || 'File not found'}</div>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      {/* Allowed Local Folders Sandbox Box */}
+                                      <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/90 p-2 text-[10px]">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="inline-flex items-center gap-1 font-semibold text-amber-300">
+                                            <FolderOpen className="h-3 w-3" />
+                                            Allowed Local Folders (Read-Only Sandbox)
+                                          </span>
+                                          <span className="text-slate-500">
+                                            max {localRootsCfg?.maxFileMb ?? 100} MB/file
+                                          </span>
+                                        </div>
+
+                                        {effectiveRoots.length === 0 ? (
+                                          <div className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-200">
+                                            วิธีเลือกโฟลเดอร์ต้นทาง: เปิดโฟลเดอร์ไฟล์ใน Windows Explorer → คัดลอก Path จากช่อง Address Bar (เช่น{' '}
+                                            <span className="font-mono">D:\LegalAdviceFiles</span>) มาวางด้านล่างแล้วกด <strong>+ Allow Folder</strong>
+                                          </div>
+                                        ) : (
+                                          <div className="space-y-1">
+                                            {effectiveRoots.map((rt) => (
+                                              <div
+                                                key={`${rt.source}_${rt.path}`}
+                                                className="flex items-center justify-between gap-1.5 rounded border border-slate-800 bg-slate-900/90 px-2 py-1"
+                                              >
+                                                <div className="flex min-w-0 items-center gap-1.5">
+                                                  <span
+                                                    title={rt.exists ? 'Folder exists' : 'Folder not found on disk'}
+                                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                                      rt.exists ? 'bg-emerald-400' : 'bg-rose-400'
+                                                    }`}
+                                                  />
+                                                  <span className="truncate font-mono text-slate-200" title={rt.path}>
+                                                    {rt.path}
+                                                  </span>
+                                                  {rt.source === 'env' && (
+                                                    <span className="rounded bg-slate-800 px-1 text-[9px] text-slate-400">
+                                                      env
+                                                    </span>
+                                                  )}
+                                                </div>
+                                                {rt.source === 'settings' && !configReadOnly && (
+                                                  <button
+                                                    type="button"
+                                                    disabled={savingLocalRoots}
+                                                    onClick={() => handleRemoveRoot(rt.path)}
+                                                    title="Remove allowed folder"
+                                                    className="shrink-0 text-slate-500 hover:text-rose-400"
+                                                  >
+                                                    <X className="h-3 w-3" />
+                                                  </button>
+                                                )}
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
+
+                                        {!configReadOnly && (
+                                          <div className="flex items-center gap-1 pt-0.5">
+                                            <input
+                                              type="text"
+                                              value={newLocalRootInput}
+                                              onChange={(e) => setNewLocalRootInput(e.target.value)}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  void handleAddRoot();
+                                                }
+                                              }}
+                                              placeholder="D:\LegalAdviceFiles หรือ \\NAS\share\files"
+                                              className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-amber-500"
+                                            />
+                                            <button
+                                              type="button"
+                                              disabled={savingLocalRoots || !newLocalRootInput.trim()}
+                                              onClick={() => void handleAddRoot()}
+                                              className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-45"
+                                            >
+                                              + Allow Folder
+                                            </button>
+                                          </div>
+                                        )}
+
+                                        {localRootsError && (
+                                          <div className="text-[10px] text-rose-300">
+                                            ⚠ {localRootsError}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
+
                                 {mf.fileSource === 'url' && (
                                   <ExpressionInput
                                     value={mf.fileUrl ?? ''}
@@ -2718,6 +3164,7 @@ export function NodeInspector({
                                     mimeType: '',
                                     base64Data: '',
                                     fileUrl: '',
+                                    localPath: '',
                                   } satisfies MultipartField,
                                 ],
                               })
@@ -2744,6 +3191,7 @@ export function NodeInspector({
                                     mimeType: '',
                                     base64Data: '',
                                     fileUrl: '',
+                                    localPath: '',
                                   } satisfies MultipartField,
                                 ],
                               })
@@ -3091,23 +3539,72 @@ export function NodeInspector({
         );
       })()}
 
-      {/* 8. EXPORT EXCEL */}
+      {/* 8. EXPORT EXCEL / CSV / MULTI-CSV ZIP */}
       {nodeType === 'export_excel' && (() => {
         const cfg = config as unknown as ExportExcelConfig;
         const extracts = cfg.extractResponseFields ?? [];
+        const dataSource = cfg.dataSource ?? 'auto';
+        const format = cfg.format ?? 'xlsx';
+        const arrayMode = cfg.arrayMode ?? 'multi_sheet';
+        const isLogsOnly = dataSource === 'execution_logs';
+        const isDataOnly = dataSource === 'upstream_items';
+
+        const outObj =
+          lastOutput && typeof lastOutput === 'object'
+            ? (lastOutput as {
+                _dryRun?: boolean;
+                fileName?: string;
+                downloadUrl?: string;
+                rowCount?: number;
+                dataSource?: string;
+                sheets?: Array<{
+                  name: string;
+                  kind: string;
+                  rowCount: number;
+                  columnCount: number;
+                  csvFileName?: string;
+                }>;
+                warnings?: string[];
+              })
+            : null;
+
         return (
           <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Export Data Source</label>
+              <select
+                value={dataSource}
+                disabled={configReadOnly}
+                onChange={(e) => onChangeConfig({ ...cfg, dataSource: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+              >
+                <option value="auto">Auto (Logs if API ran, else Mapped Data)</option>
+                <option value="upstream_items">Mapped Data Directly (No API calls needed)</option>
+                <option value="execution_logs">Execution Report (HTTP/DB Item Logs)</option>
+              </select>
+            </div>
+
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">Format</label>
                 <select
-                  value={cfg.format ?? 'xlsx'}
+                  value={format}
                   disabled={configReadOnly}
-                  onChange={(e) => onChangeConfig({ ...cfg, format: e.target.value })}
+                  onChange={(e) => {
+                    const nextFmt = e.target.value;
+                    const nextArrayMode =
+                      nextFmt === 'csv' && arrayMode === 'multi_sheet'
+                        ? 'delimiter'
+                        : nextFmt === 'csv_zip'
+                          ? 'multi_sheet'
+                          : arrayMode;
+                    onChangeConfig({ ...cfg, format: nextFmt, arrayMode: nextArrayMode });
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                 >
                   <option value="xlsx">Excel (.xlsx)</option>
-                  <option value="csv">CSV (.csv)</option>
+                  <option value="csv">Single CSV (.csv)</option>
+                  {!isLogsOnly && <option value="csv_zip">Multi-CSV Bundle (.zip)</option>}
                 </select>
               </div>
               <div>
@@ -3121,120 +3618,331 @@ export function NodeInspector({
               </div>
             </div>
 
-            <label className="flex items-center gap-2 text-slate-300">
-              <input
-                type="checkbox"
-                checked={cfg.includeOriginalFields ?? true}
-                disabled={configReadOnly}
-                onChange={(e) =>
-                  onChangeConfig({ ...cfg, includeOriginalFields: e.target.checked })
-                }
-                className="accent-pink-500"
-              />
-              Include Original Excel Columns
-            </label>
+            {/* Direct Data Export Options (1:N Array Handling) */}
+            {!isLogsOnly && (
+              <div className="space-y-2.5 rounded-xl border border-pink-500/25 bg-pink-500/5 p-2.5">
+                <div className="text-[11px] font-semibold text-pink-300">
+                  1:N Array & Nested Data Export Options
+                </div>
 
-            <label className="flex items-center gap-2 text-slate-300">
-              <input
-                type="checkbox"
-                checked={cfg.includeMetaColumns ?? true}
-                disabled={configReadOnly}
-                onChange={(e) =>
-                  onChangeConfig({ ...cfg, includeMetaColumns: e.target.checked })
-                }
-                className="accent-pink-500"
-              />
-              Include Status, HTTP Code, Error Columns
-            </label>
+                {format === 'csv_zip' ? (
+                  <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200">
+                    Exports <strong>Master CSV + 1 clean Child CSV per array[]</strong> inside a single{' '}
+                    <span className="font-mono">.zip</span> archive (UTF-8 BOM, zero Cartesian row explosion).
+                  </div>
+                ) : (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      1:N Array Handling
+                    </label>
+                    <select
+                      value={arrayMode}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, arrayMode: e.target.value })}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                    >
+                      {format === 'xlsx' && (
+                        <option value="multi_sheet">
+                          Multi-Sheet Workbook (1 tab per array[] — Best for Excel)
+                        </option>
+                      )}
+                      <option value="delimiter">
+                        Join into 1 Cell with Delimiter (1 row/parent)
+                      </option>
+                      <option value="json">
+                        JSON String in Cell (1 row/parent — Best for System Import)
+                      </option>
+                      <option value="explode">
+                        Explode 1 Array Field (repeat parent row per child)
+                      </option>
+                    </select>
+                  </div>
+                )}
 
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <span className="text-[11px] text-slate-400">
-                  Extract Response Fields to Columns
-                </span>
-                {!configReadOnly && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChangeConfig({
-                        ...cfg,
-                        extractResponseFields: [
-                          ...extracts,
-                          { columnName: 'Created ID', path: 'body.data.id' },
-                        ],
-                      })
+                {(format === 'csv_zip' || (format === 'xlsx' && arrayMode === 'multi_sheet')) && (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Parent Link Key Column (placed in Col 1 of every Child sheet/CSV)
+                    </label>
+                    <input
+                      value={cfg.parentKeyField ?? ''}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, parentKeyField: e.target.value })}
+                      placeholder="Auto-detect (e.g. RequestNumber, _id, referenceId)"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {arrayMode === 'explode' && format !== 'csv_zip' && (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Array Field to Explode (single field only to avoid Cartesian explosion)
+                    </label>
+                    <input
+                      value={cfg.explodeField ?? ''}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, explodeField: e.target.value })}
+                      placeholder="Auto-pick first array (e.g. Files or NotifyPersons)"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {arrayMode !== 'json' && (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Array Value Delimiter (used for string[] / Delimiter mode)
+                    </label>
+                    <input
+                      value={cfg.arrayDelimiter ?? '; '}
+                      disabled={configReadOnly}
+                      onChange={(e) => onChangeConfig({ ...cfg, arrayDelimiter: e.target.value })}
+                      placeholder="; "
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100"
+                    />
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-[11px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={cfg.flattenNestedObjects ?? true}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({ ...cfg, flattenNestedObjects: e.target.checked })
                     }
-                    className="text-[11px] text-pink-400"
-                  >
-                    + Add Column
-                  </button>
+                    className="accent-pink-500"
+                  />
+                  Flatten nested objects into columns (e.g. RequestedBy.Name)
+                </label>
+
+                {(format === 'csv_zip' || (format === 'xlsx' && arrayMode === 'multi_sheet')) && (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={cfg.includeArrayCounts ?? true}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, includeArrayCounts: e.target.checked })
+                      }
+                      className="accent-pink-500"
+                    />
+                    Include child count columns on Master table (e.g. Files_count)
+                  </label>
+                )}
+
+                {format === 'xlsx' && (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={cfg.preserveLeadingZeros ?? true}
+                      disabled={configReadOnly}
+                      onChange={(e) =>
+                        onChangeConfig({ ...cfg, preserveLeadingZeros: e.target.checked })
+                      }
+                      className="accent-pink-500"
+                    />
+                    Protect leading zeros & long numeric IDs as Text (01069638)
+                  </label>
                 )}
               </div>
-              {extracts.map((ex, idx) => (
-                <div key={idx} className="mb-1.5 flex items-center gap-1">
-                  <input
-                    value={ex.columnName}
-                    disabled={configReadOnly}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...cfg,
-                        extractResponseFields: extracts.map((it, i) =>
-                          i === idx ? { ...it, columnName: e.target.value } : it
-                        ),
-                      })
-                    }
-                    placeholder="Column title"
-                    className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
-                  />
-                  <input
-                    value={ex.path}
-                    disabled={configReadOnly}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...cfg,
-                        extractResponseFields: extracts.map((it, i) =>
-                          i === idx ? { ...it, path: e.target.value } : it
-                        ),
-                      })
-                    }
-                    placeholder="body.data.id"
-                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
-                  />
-                  <VariablePickerPopover
-                    groups={upstreamAnalysis.groups}
-                    chainPath={upstreamAnalysis.chainPath}
-                    onHoverNode={onHoverNode}
-                    disabled={configReadOnly}
-                    buttonLabel="{x}"
-                    onInsert={(expr) => {
-                      const cleaned = expr.replace(/^\{\{\s*|\s*\}\}$/g, '');
-                      const dotIdx = cleaned.indexOf('.');
-                      const relPath = dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
-                      onChangeConfig({
-                        ...cfg,
-                        extractResponseFields: extracts.map((it, i) =>
-                          i === idx ? { ...it, path: relPath } : it
-                        ),
-                      });
-                    }}
-                  />
-                  {!configReadOnly && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChangeConfig({
-                          ...cfg,
-                          extractResponseFields: extracts.filter((_, i) => i !== idx),
-                        })
-                      }
-                      className="text-slate-500 hover:text-rose-400"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+            )}
+
+            {/* Instant Download Card when this node has produced a file */}
+            {outObj && outObj.fileName && (
+              <div className="space-y-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-[11px] font-semibold text-emerald-200">
+                      {outObj.fileName}
+                    </div>
+                    <div className="text-[10px] text-emerald-300/80">
+                      {outObj._dryRun ? 'Dry-Run Preview · ' : ''}
+                      {outObj.rowCount ?? 0} row(s)
+                      {Array.isArray(outObj.sheets) && outObj.sheets.length > 1
+                        ? ` · ${outObj.sheets.length} tables`
+                        : ''}
+                    </div>
+                  </div>
+                  {!outObj._dryRun && outObj.downloadUrl && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <a
+                        href={outObj.downloadUrl}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                      >
+                        <Download className="h-3 w-3" />
+                        Download
+                      </a>
+                      <button
+                        type="button"
+                        title="เปิดโฟลเดอร์ที่บันทึกไฟล์ และคัดลอก Path (Open Folder)"
+                        onClick={() => {
+                          void api
+                            .revealExportByDownloadUrl(outObj.downloadUrl!, outObj.fileName)
+                            .then((r) => {
+                              void navigator.clipboard?.writeText(r.folder).catch(() => {});
+                              onNotify?.(`เปิดโฟลเดอร์ & คัดลอก Path แล้ว: ${r.folder}`);
+                            })
+                            .catch((err) =>
+                              onNotify?.(
+                                err instanceof Error ? err.message : 'Cannot open local folder'
+                              )
+                            );
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        Open Folder
+                      </button>
+                    </div>
                   )}
                 </div>
-              ))}
-            </div>
+                {Array.isArray(outObj.sheets) && outObj.sheets.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {outObj.sheets.map((s) => (
+                      <span
+                        key={s.name}
+                        className="rounded border border-emerald-500/25 bg-slate-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-200"
+                      >
+                        {s.csvFileName || s.name}: {s.rowCount}r × {s.columnCount}c
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {Array.isArray(outObj.warnings) && outObj.warnings.length > 0 && (
+                  <div className="space-y-0.5 pt-1 text-[10px] text-amber-300">
+                    {outObj.warnings.map((w, i) => (
+                      <div key={i}>⚠ {w}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Execution Logs Report Options */}
+            {!isDataOnly && (
+              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-2.5">
+                <div className="text-[11px] font-semibold text-slate-400">
+                  Execution Report Options (when exporting API/DB logs)
+                </div>
+
+                <label className="flex items-center gap-2 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={cfg.includeOriginalFields ?? true}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({ ...cfg, includeOriginalFields: e.target.checked })
+                    }
+                    className="accent-pink-500"
+                  />
+                  Include Original Excel Columns
+                </label>
+
+                <label className="flex items-center gap-2 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={cfg.includeMetaColumns ?? true}
+                    disabled={configReadOnly}
+                    onChange={(e) =>
+                      onChangeConfig({ ...cfg, includeMetaColumns: e.target.checked })
+                    }
+                    className="accent-pink-500"
+                  />
+                  Include Status, HTTP Code, Error Columns
+                </label>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[11px] text-slate-400">
+                      Extract Response Fields to Columns
+                    </span>
+                    {!configReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...cfg,
+                            extractResponseFields: [
+                              ...extracts,
+                              { columnName: 'Created ID', path: 'body.data.id' },
+                            ],
+                          })
+                        }
+                        className="text-[11px] text-pink-400"
+                      >
+                        + Add Column
+                      </button>
+                    )}
+                  </div>
+                  {extracts.map((ex, idx) => (
+                    <div key={idx} className="mb-1.5 flex items-center gap-1">
+                      <input
+                        value={ex.columnName}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            extractResponseFields: extracts.map((it, i) =>
+                              i === idx ? { ...it, columnName: e.target.value } : it
+                            ),
+                          })
+                        }
+                        placeholder="Column title"
+                        className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
+                      />
+                      <input
+                        value={ex.path}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            extractResponseFields: extracts.map((it, i) =>
+                              i === idx ? { ...it, path: e.target.value } : it
+                            ),
+                          })
+                        }
+                        placeholder="body.data.id"
+                        className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-pink-200"
+                      />
+                      <VariablePickerPopover
+                        groups={upstreamAnalysis.groups}
+                        chainPath={upstreamAnalysis.chainPath}
+                        onHoverNode={onHoverNode}
+                        disabled={configReadOnly}
+                        buttonLabel="{x}"
+                        onInsert={(expr) => {
+                          const cleaned = expr.replace(/^\{\{\s*|\s*\}\}$/g, '');
+                          const dotIdx = cleaned.indexOf('.');
+                          const relPath = dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
+                          onChangeConfig({
+                            ...cfg,
+                            extractResponseFields: extracts.map((it, i) =>
+                              i === idx ? { ...it, path: relPath } : it
+                            ),
+                          });
+                        }}
+                      />
+                      {!configReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeConfig({
+                              ...cfg,
+                              extractResponseFields: extracts.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="text-slate-500 hover:text-rose-400"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}
