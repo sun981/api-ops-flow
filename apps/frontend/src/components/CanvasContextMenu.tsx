@@ -7,6 +7,7 @@ import {
   Code2,
   Copy,
   CopyPlus,
+  DatabaseZap,
   Eye,
   EyeOff,
   Frame,
@@ -50,6 +51,7 @@ interface CanvasContextMenuProps {
   onGroupSelected: () => void;
   onWrapSelectedInSection: (nodeIds: string[]) => void;
   onOpenMapper: (nodeId: string) => void;
+  onOpenSqlEditor: (nodeId: string) => void;
   onOpenCodeEditor: (nodeId: string) => void;
   onOpenComponentSubgraph: (customNodeId: string) => void;
   onInspectComponentSettings: (customNodeId: string) => void;
@@ -88,6 +90,7 @@ export function CanvasContextMenu({
   onGroupSelected,
   onWrapSelectedInSection,
   onOpenMapper,
+  onOpenSqlEditor,
   onOpenCodeEditor,
   onOpenComponentSubgraph,
   onInspectComponentSettings,
@@ -275,6 +278,18 @@ export function CanvasContextMenu({
             >
               <span className="inline-flex items-center gap-2">
                 <ArrowRightLeft className="h-3.5 w-3.5 text-violet-400" /> Open Field Mapper
+              </span>
+            </button>
+          )}
+
+          {node.data.nodeType === 'sql_query' && (
+            <button
+              type="button"
+              onClick={() => run(() => onOpenSqlEditor(node.id))}
+              className={itemCls}
+            >
+              <span className="inline-flex items-center gap-2">
+                <DatabaseZap className="h-3.5 w-3.5 text-cyan-400" /> Open SQL Editor & Preview
               </span>
             </button>
           )}

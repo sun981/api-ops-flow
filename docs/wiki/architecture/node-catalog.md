@@ -1,24 +1,27 @@
 ---
-title: Node Catalog (17 Built-in Types)
+title: Node Catalog (18 Built-in Types)
 type: architecture
-updated: 2026-11-29
+updated: 2026-11-30
 source_files:
   - packages/shared/src/types.ts
   - packages/shared/src/csvParser.ts
   - packages/shared/src/exportTables.ts
   - packages/shared/src/fieldMapperEngine.ts
+  - packages/shared/src/sqlQueryUtils.ts
   - packages/shared/src/schemaExtractor.ts
   - packages/shared/src/conditionEvaluator.ts
   - apps/backend/src/services/excelService.ts
   - apps/backend/src/services/dbDriverService.ts
+  - apps/backend/src/services/sqlQueryRunner.ts
   - apps/backend/src/engine/executor.ts
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/StickyNoteNode.tsx
   - apps/frontend/src/components/NodeInspector.tsx
+  - apps/frontend/src/components/SqlQueryModal.tsx
   - apps/frontend/src/components/DbOperationInspectorSection.tsx
 ---
 
-# Node Catalog (17 Built-in Node Types)
+# Node Catalog (18 Built-in Node Types)
 
 Schema ของทุกโหนดนิยามด้วย Zod ใน `packages/shared/src/types.ts` และมี default factory `createDefaultNodeConfig(type)` ทุกโหนดรองรับ `data.disabled` (Mute/Bypass) และ `data.pinnedOutput` (Pin Sample Data บน DEV/UAT)
 
@@ -31,6 +34,7 @@ Schema ของทุกโหนดนิยามด้วย Zod ใน `pac
 | **Input** | `excel_input` | Excel / CSV Input | Out: default | `fileName`, `sheetName`, `sheets[]`, `columns[]`, `rows[]`, `hasHeader` | `{ fileName, sheetName, columns, rows, items }` — CSV/TSV และ Paste ใช้ RFC 4180 parser ร่วมกัน (`packages/shared/src/csvParser.ts`) รองรับ multi-line quoted cells, mid-field `"`, `sep=`, `;`, Windows-874/UTF-16LE และ deduplicate header |
 | **Input** | `manual_form` | Manual Form Input | Out: default | `mode` (`form`/`json`), `fields[]`, `rawJson` | `{ ...record, item, items: [record], rows: [record] }` (ผสาน `webhookPayload` อัตโนมัติเมื่อถูกทริกเกอร์ผ่าน Webhook) |
 | **Transform** | `field_mapper` | Field Mapper | In *(or dynamic Named CSV Ports + `+ Add CSV` drop handle)* / Out | `schemaSource`, `inputPorts[]`, `primaryPortId`, `primaryKeyColumn`, `failOnOrphanChildRows`, `targetFields[]` (รองรับ `itemType`/`itemFields[]`), `mappings[]`, `arrayMappings[]` (1:N child join + `emptyBehavior` + `filters[]` + `itemMappings[]`/`primitiveRule`), `presetId` | Top-level: `{ ...first, item, items, rows, originalRows, validationErrors, diagnostics }`<br>Loop: `{ ...mapped, item: mapped, items }` — ในโหมด Multi-CSV จะ fail ทันทีหากคีย์หลักว่างหรือซ้ำ |
+| **Transform** | `sql_query` | SQL Query | In *(dynamic Named CSV Table Alias Ports + `+ Add CSV` drop handle)* / Out | `dialect` (`sqlite`), `inputPorts[]` (`id`, `alias`, `label`, `joinKeyColumn`), `primaryPortId`, `primaryKeyColumn`, `outputKeyColumn`, `failOnKeyErrors`, `failOnOrphanChildRows`, `sql` (read-only `SELECT`/`WITH` + `json_group_array`/`json_object`), `parseJsonColumns`, `omitNullFields`, `timeoutMs`, `maxRows` | `{ ...first, item, items, rows, columns, rowCount, durationMs, dialect, originalRows, diagnostics }` — รันใน isolated child-process `:memory:` SQLite 3.53 (`PRAGMA query_only = ON` + `setAuthorizer` + stripped env), รักษาคีย์เลขศูนย์นำหน้า (`00127`) และแปลงคอลัมน์ JSON array/object กลับเป็น JSON จริงตลอดทางไปยัง `field_mapper` / `loop` / `http_request` / `export_excel` |
 | **Transform** | `set_fields` | Set / Edit Fields | In / Out | `keepExisting` (merge/replace), `fields[]` (`key` dot-path, `value` with expressions & pipe filters, `valueType`: `auto`/`string`/`number`/`boolean`/`json`) | Top-level: แปลงทุกแถวหากต้นน้ำเป็น array หรือแปลง object เดี่ยว<br>Loop: แปลง object ของรอบปัจจุบัน |
 | **Transform** | `code` | Code (JS / Python) | In / Out | `language` (`javascript`/`python`), `mode` (`all_items`/`per_item`), `timeoutMs`, `code` | Top-level: `{ items, rows, logs, durationMs, language }` (หรือ `{ ...obj, result, item, items }`)<br>Loop: `{ ...resObj, item, result, logs }` |
 | **Transform / Action** | `custom_node` | Custom / Component | In / Out *(dynamic named ports when `kind === 'composite'`)* | `customNodeId`, `customNodeName`, `kind` (`code` \| `composite`), `params` (dynamic from `paramsSchema` with `{{...}}` support) | `code`: เหมือนโหนด `code` + `customNodeName`<br>`composite`: `{ ok, componentId, componentName, activePorts[], portOutputs{}, primaryOutput, item, items, steps[], durationMs }` — รองรับ multi-port routing และบังคับ `reviewStatus === 'approved'` แบบ recursive บน PROD |

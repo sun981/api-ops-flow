@@ -10,6 +10,7 @@ import {
   CodeNodeConfigSchema,
   ComponentInputConfigSchema,
   ComponentOutputConfigSchema,
+  computeSqlQueryDiagnostics,
   CustomNodeInstanceConfigSchema,
   DbOperationConfigSchema,
   deriveFlowOutput,
@@ -29,7 +30,9 @@ import {
   resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
+  sanitizeSqlAlias,
   SetFieldsConfigSchema,
+  SqlQueryConfigSchema,
   SwitchConfigSchema,
   WaitConfigSchema,
   type ActiveExecutionSnapshot,
@@ -49,6 +52,7 @@ import {
   type HttpRequestConfig,
   type MapperTableInput,
   type SetFieldsConfig,
+  type SqlTableInput,
   type TriggerType,
   type WorkflowGraph,
   type WorkflowNode,
@@ -68,6 +72,7 @@ import {
 } from '../services/connectionService.js';
 import { buildParameterizedSql, executeSqlAgainstDatabase } from '../services/dbDriverService.js';
 import { runUserCode } from '../services/codeRunner.js';
+import { runSandboxedSqlQuery } from '../services/sqlQueryRunner.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateDataExport, generateExportReport } from '../services/excelService.js';
 import {
@@ -1666,6 +1671,62 @@ async function executeCompositeComponentNode(
         break;
       }
 
+      case 'sql_query': {
+        const sqlCfg = SqlQueryConfigSchema.parse(sNode.data.config);
+        const rowsArr: unknown[] = Array.isArray(stepInput)
+          ? stepInput
+          : stepInput && typeof stepInput === 'object' && Array.isArray((stepInput as { items?: unknown }).items)
+            ? ((stepInput as { items: unknown[] }).items)
+            : stepInput && typeof stepInput === 'object' && Array.isArray((stepInput as { rows?: unknown }).rows)
+              ? ((stepInput as { rows: unknown[] }).rows)
+              : [];
+        const srcRows: Record<string, unknown>[] =
+          rowsArr.length > 0
+            ? rowsArr.map((r: unknown) =>
+                r && typeof r === 'object' && !Array.isArray(r)
+                  ? (r as Record<string, unknown>)
+                  : { value: r }
+              )
+            : stepInput && typeof stepInput === 'object' && !Array.isArray(stepInput)
+              ? [stepInput as Record<string, unknown>]
+              : [];
+        const firstPort = sqlCfg.inputPorts[0];
+        const alias = firstPort?.alias || 'requests';
+        const cols = Array.from(new Set(srcRows.slice(0, 10).flatMap((r) => Object.keys(r))));
+        const sqlRes = await runSandboxedSqlQuery({
+          sql: sqlCfg.sql,
+          tables: [
+            {
+              portId: firstPort?.id || 'in',
+              alias,
+              label: firstPort?.label || alias,
+              columns: cols,
+              rows: srcRows,
+              joinKeyColumn: firstPort?.joinKeyColumn,
+            },
+          ],
+          dialect: sqlCfg.dialect,
+          parseJsonColumns: sqlCfg.parseJsonColumns,
+          omitNullFields: sqlCfg.omitNullFields,
+          timeoutMs: sqlCfg.timeoutMs,
+          maxRows: sqlCfg.maxRows,
+          signal: options.signal,
+        });
+        const firstRow = sqlRes.items[0];
+        const sqlOut = {
+          ...(firstRow ?? {}),
+          item: firstRow,
+          items: sqlRes.items,
+          rows: sqlRes.items,
+          columns: sqlRes.columns,
+          rowCount: sqlRes.rowCount,
+          durationMs: sqlRes.durationMs,
+          dialect: sqlRes.dialect,
+        };
+        recordSubOut(sNode, sqlOut, firstRow ?? sqlOut);
+        break;
+      }
+
       case 'if_condition': {
         const ifCfg = IfConditionConfigSchema.parse(sNode.data.config);
         const passed = evaluateIfCondition(ifCfg, subCtx);
@@ -2632,6 +2693,94 @@ async function executeGraphAsync(
               durationMs: Date.now() - stepStartedMs,
               dataPreview: summarizeDataPreview(mappedItem),
             });
+          } else if (bNode.type === 'sql_query') {
+            const sqlCfg = SqlQueryConfigSchema.parse(bNode.data.config);
+            try {
+              const rowsArr = extractArrayFromOutput(stepInput);
+              const srcRows: Record<string, unknown>[] =
+                rowsArr.length > 0
+                  ? rowsArr.map((r) =>
+                      r && typeof r === 'object' && !Array.isArray(r)
+                        ? (r as Record<string, unknown>)
+                        : { value: r }
+                    )
+                  : stepInput && typeof stepInput === 'object' && !Array.isArray(stepInput)
+                    ? [stepInput as Record<string, unknown>]
+                    : [];
+              const firstPort = sqlCfg.inputPorts[0];
+              const alias = firstPort?.alias || 'requests';
+              const cols = Array.from(new Set(srcRows.slice(0, 10).flatMap((r) => Object.keys(r))));
+              const sqlRes = await runSandboxedSqlQuery({
+                sql: sqlCfg.sql,
+                tables: [
+                  {
+                    portId: firstPort?.id || 'in',
+                    alias,
+                    label: firstPort?.label || alias,
+                    columns: cols,
+                    rows: srcRows,
+                    joinKeyColumn: firstPort?.joinKeyColumn,
+                  },
+                ],
+                dialect: sqlCfg.dialect,
+                parseJsonColumns: sqlCfg.parseJsonColumns,
+                omitNullFields: sqlCfg.omitNullFields,
+                timeoutMs: sqlCfg.timeoutMs,
+                maxRows: sqlCfg.maxRows,
+                signal,
+              });
+              const firstRow = sqlRes.items[0];
+              const sqlOut = {
+                ...(firstRow ?? {}),
+                item: firstRow,
+                items: sqlRes.items,
+                rows: sqlRes.items,
+                columns: sqlRes.columns,
+                rowCount: sqlRes.rowCount,
+                durationMs: sqlRes.durationMs,
+                dialect: sqlRes.dialect,
+              };
+              recordIterOutput(bNode, sqlOut, firstRow ?? sqlOut);
+              bumpNestedStat(bNode.id, false, sqlOut);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'success',
+                durationMs: Date.now() - stepStartedMs,
+                dataPreview: summarizeDataPreview(firstRow ?? sqlOut),
+              });
+            } catch (sqlErr) {
+              const errMsg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
+              const errOut = { error: errMsg, items: [], rows: [], rowCount: 0 };
+              recordIterOutput(bNode, errOut, errOut);
+              bumpNestedStat(bNode.id, true, errOut);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                error: errMsg,
+              });
+              itemFailed = true;
+              itemError = errMsg;
+              break;
+            }
           } else if (bNode.type === 'code') {
             const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
             try {
@@ -3399,6 +3548,144 @@ async function executeGraphAsync(
             };
             nodeOriginalRows[node.id] = rows;
             itemCount = mapped.items.length;
+            break;
+          }
+
+          case 'sql_query': {
+            const cfg = SqlQueryConfigSchema.parse(node.data.config);
+            const extractTableFromOutput = (
+              srcOut: unknown
+            ): { rows: Record<string, unknown>[]; columns: string[] } => {
+              const extractedArr = extractArrayFromOutput(srcOut);
+              let extractedRows: Record<string, unknown>[] = [];
+              if (extractedArr.length > 0) {
+                extractedRows = extractedArr.map((r) =>
+                  r && typeof r === 'object' && !Array.isArray(r)
+                    ? (r as Record<string, unknown>)
+                    : { value: r }
+                );
+              } else if (srcOut && typeof srcOut === 'object') {
+                const srcObj = srcOut as Record<string, unknown>;
+                if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
+                  extractedRows = [srcObj.body as Record<string, unknown>];
+                } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
+                  extractedRows = [srcObj.item as Record<string, unknown>];
+                }
+              }
+              const explicitCols =
+                srcOut &&
+                typeof srcOut === 'object' &&
+                Array.isArray((srcOut as { columns?: unknown }).columns)
+                  ? (srcOut as { columns: unknown[] }).columns.map(String)
+                  : Array.from(
+                      new Set(extractedRows.slice(0, 10).flatMap((r) => Object.keys(r)))
+                    );
+              return { rows: extractedRows, columns: explicitCols };
+            };
+
+            const tablesByPort = new Map<string, SqlTableInput>();
+            const usedAliases = new Set<string>();
+
+            for (const port of cfg.inputPorts) {
+              const alias = port.alias.trim() || sanitizeSqlAlias(port.label || port.id, usedAliases);
+              usedAliases.add(alias.toLowerCase());
+              tablesByPort.set(port.id, {
+                portId: port.id,
+                alias,
+                label: port.label || alias,
+                columns: [],
+                rows: [],
+                joinKeyColumn: port.joinKeyColumn,
+              });
+            }
+
+            for (const edge of incomingEdges) {
+              const targetPortId =
+                (edge.targetHandle && edge.targetHandle !== '__add_port__'
+                  ? edge.targetHandle
+                  : undefined) ??
+                cfg.primaryPortId ??
+                cfg.inputPorts[0]?.id ??
+                edge.source;
+              const srcOut = nodeOutputs[edge.source];
+              const { rows: portRows, columns: portCols } = extractTableFromOutput(srcOut);
+              const srcNodeLabel = nodeById.get(edge.source)?.data.label;
+              const existingTable = tablesByPort.get(targetPortId);
+              if (existingTable) {
+                existingTable.rows = [...existingTable.rows, ...portRows];
+                existingTable.columns = Array.from(
+                  new Set([...existingTable.columns, ...portCols])
+                );
+              } else {
+                const derivedAlias = sanitizeSqlAlias(srcNodeLabel || targetPortId, usedAliases);
+                usedAliases.add(derivedAlias.toLowerCase());
+                tablesByPort.set(targetPortId, {
+                  portId: targetPortId,
+                  alias: derivedAlias,
+                  label: srcNodeLabel || derivedAlias,
+                  columns: portCols,
+                  rows: portRows,
+                });
+              }
+            }
+
+            const tables = Array.from(tablesByPort.values());
+            const sqlRes = await runSandboxedSqlQuery({
+              sql: cfg.sql,
+              tables,
+              dialect: cfg.dialect,
+              parseJsonColumns: cfg.parseJsonColumns,
+              omitNullFields: cfg.omitNullFields,
+              timeoutMs: cfg.timeoutMs,
+              maxRows: cfg.maxRows,
+              signal,
+            });
+
+            const { diagnostics, fatalKeyErrors } = computeSqlQueryDiagnostics(
+              tables,
+              cfg,
+              sqlRes.items
+            );
+
+            if (cfg.failOnKeyErrors && fatalKeyErrors.length > 0) {
+              const previewErrs = fatalKeyErrors.slice(0, 5).join('; ');
+              throw new Error(
+                `SQL Query key validation failed (${fatalKeyErrors.length} error(s)): ${previewErrs}`
+              );
+            }
+            if (cfg.failOnOrphanChildRows && diagnostics.orphanChildRows.length > 0) {
+              const sampleOrphans = diagnostics.orphanChildRows
+                .slice(0, 5)
+                .map(
+                  (o) =>
+                    `${o.childPortLabel}[row ${o.rowIndex + 1}] key="${o.key || '(empty)'}"`
+                )
+                .join(', ');
+              throw new Error(
+                `SQL Query found ${diagnostics.orphanChildRows.length} orphan child row(s) with no matching primary key: ${sampleOrphans}`
+              );
+            }
+
+            const primaryTable =
+              (cfg.primaryPortId ? tablesByPort.get(cfg.primaryPortId) : undefined) ?? tables[0];
+            const firstItem = sqlRes.items[0];
+            output = {
+              ...(firstItem ?? {}),
+              item: firstItem,
+              items: sqlRes.items,
+              rows: sqlRes.items,
+              columns: sqlRes.columns,
+              rowCount: sqlRes.rowCount,
+              durationMs: sqlRes.durationMs,
+              dialect: sqlRes.dialect,
+              originalRows: primaryTable?.rows ?? sqlRes.items,
+              diagnostics,
+            };
+            nodeOriginalRows[node.id] =
+              primaryTable && primaryTable.rows.length === sqlRes.items.length
+                ? primaryTable.rows
+                : sqlRes.items;
+            itemCount = sqlRes.items.length;
             break;
           }
 

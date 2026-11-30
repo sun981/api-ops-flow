@@ -36,7 +36,8 @@ function getNodeSize(n: Node<CanvasNodeData> | undefined): { w: number; h: numbe
         Math.max(90, Math.min(1800, Number(cfg.height ?? (isSec ? 340 : 160)))));
     return { w, h };
   }
-  const fallbackW = n.data.nodeType === 'field_mapper' ? 280 : DEFAULT_NODE_W;
+  const fallbackW =
+    n.data.nodeType === 'field_mapper' || n.data.nodeType === 'sql_query' ? 280 : DEFAULT_NODE_W;
   const w = n.measured?.width ?? fallbackW;
   const h = n.measured?.height ?? DEFAULT_NODE_H;
   return { w, h };
@@ -61,7 +62,7 @@ function getTargetPortIndex(
 ): number | null {
   if (!targetNode) return null;
   const tType = targetNode.data.nodeType;
-  if (tType === 'field_mapper') {
+  if (tType === 'field_mapper' || tType === 'sql_query') {
     const ports = Array.isArray((targetNode.data.config as { inputPorts?: unknown })?.inputPorts)
       ? ((targetNode.data.config as { inputPorts: Array<{ id: string }> }).inputPorts)
       : [];

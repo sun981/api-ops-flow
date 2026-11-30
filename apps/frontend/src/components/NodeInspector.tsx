@@ -13,6 +13,7 @@ import {
   Code2,
   Copy,
   CopyPlus,
+  DatabaseZap,
   Download,
   ExternalLink,
   Eye,
@@ -36,9 +37,13 @@ import {
 import type { Completion } from '@codemirror/autocomplete';
 import {
   describeExpressionReferences,
+  generateMigrationSqlTemplate,
+  isValidSqlAlias,
   parseDelimitedText,
   resolveJsonTemplate,
   resolveTemplateString,
+  sanitizeSqlAlias,
+  validateReadOnlySqlQuery,
   type CodeNodeConfig,
   type ComponentInputConfig,
   type ComponentOutputConfig,
@@ -63,6 +68,9 @@ import {
   type MultipartField,
   type NodeType,
   type SetFieldsConfig,
+  type SqlQueryConfig,
+  type SqlQueryInputPort,
+  type SqlTableInput,
   type StickyNoteConfig,
   type StickyNoteFontSize,
   type StickyNoteVariant,
@@ -114,6 +122,8 @@ interface NodeInspectorProps {
   editingComponentPorts?: { inputPorts: ComponentPort[]; outputPorts: ComponentPort[] } | null;
   mapperSourceTables?: Record<string, MapperTableInput>;
   onRemoveMapperPort?: (portId: string) => void;
+  sqlSourceTables?: Record<string, SqlTableInput>;
+  onRemoveSqlPort?: (portId: string) => void;
   isLocked: boolean;
   onChangeLabel: (label: string) => void;
   onChangeConfig: (config: Record<string, unknown>) => void;
@@ -130,6 +140,7 @@ interface NodeInspectorProps {
   onRunUpstreamNode: (targetNodeId: string) => void;
   onHoverNode?: (nodeId: string | null) => void;
   onOpenMapper: () => void;
+  onOpenSqlEditor?: () => void;
   onOpenCodeEditor: () => void;
   onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInspectCustomNodeDef: (customNodeId: string) => void;
@@ -169,6 +180,8 @@ export function NodeInspector({
   editingComponentPorts,
   mapperSourceTables = {},
   onRemoveMapperPort,
+  sqlSourceTables = {},
+  onRemoveSqlPort,
   isLocked,
   onChangeLabel,
   onChangeConfig,
@@ -185,6 +198,7 @@ export function NodeInspector({
   onRunUpstreamNode,
   onHoverNode,
   onOpenMapper,
+  onOpenSqlEditor,
   onOpenCodeEditor,
   onOpenComponentSubgraph,
   onInspectCustomNodeDef,
@@ -1378,6 +1392,342 @@ export function NodeInspector({
                   {cfg.mappings?.length ?? 0} scalar · {activeArrayCount} array
                 </span>
               </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 3a. SQL QUERY NODE (Sandboxed Multi-CSV SQLite) */}
+      {nodeType === 'sql_query' && (() => {
+        const cfg = config as unknown as SqlQueryConfig;
+        const inputPorts: SqlQueryInputPort[] = Array.isArray(cfg.inputPorts) ? cfg.inputPorts : [];
+        const primaryPortId = cfg.primaryPortId || inputPorts[0]?.id || '';
+        const primaryTable = primaryPortId
+          ? sqlSourceTables[primaryPortId]
+          : Object.values(sqlSourceTables)[0];
+        const primaryCols = primaryTable?.columns ?? [];
+        const sqlCheck = validateReadOnlySqlQuery(cfg.sql ?? '');
+        const portPalette = ['emerald', 'cyan', 'sky', 'violet', 'amber', 'fuchsia', 'rose'];
+
+        const effectiveTables: SqlTableInput[] = inputPorts.map((p) => ({
+          portId: p.id,
+          alias: p.alias,
+          label: p.label || p.alias,
+          columns: sqlSourceTables[p.id]?.columns ?? [],
+          rows: sqlSourceTables[p.id]?.rows ?? [],
+          joinKeyColumn: p.joinKeyColumn,
+        }));
+
+        const addSqlPort = () => {
+          const existingAliases = inputPorts.map((p) => p.alias);
+          const alias = sanitizeSqlAlias(
+            inputPorts.length === 0 ? 'requests' : `table_${inputPorts.length + 1}`,
+            existingAliases
+          );
+          const nextId = `port_${alias}_${Date.now().toString(36).slice(-4)}`;
+          const nextPort: SqlQueryInputPort = {
+            id: nextId,
+            alias,
+            label: alias,
+            description: '',
+            color: portPalette[inputPorts.length % portPalette.length],
+          };
+          const nextPorts = [...inputPorts, nextPort];
+          onChangeConfig({
+            ...cfg,
+            inputPorts: nextPorts,
+            primaryPortId: cfg.primaryPortId || nextPorts[0].id,
+          });
+        };
+
+        return (
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={onOpenSqlEditor}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-600 px-4 py-3 text-xs font-semibold text-white shadow-lg shadow-cyan-950/40 transition hover:bg-cyan-500"
+            >
+              <DatabaseZap className="h-4 w-4" />
+              Open SQL Editor & Zero-HTTP Preview
+            </button>
+
+            {/* Input Tables & Aliases */}
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                  Input CSV Tables & Aliases
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={configReadOnly || effectiveTables.length === 0}
+                    onClick={() => {
+                      const generated = generateMigrationSqlTemplate(effectiveTables, cfg);
+                      onChangeConfig({
+                        ...cfg,
+                        primaryPortId: primaryPortId || cfg.primaryPortId,
+                        primaryKeyColumn:
+                          cfg.primaryKeyColumn ||
+                          primaryCols.find((c) => /ref|key|id/i.test(c)) ||
+                          primaryCols[0],
+                        sql: generated,
+                      });
+                    }}
+                    title="Auto-generate CTE pre-aggregation + LEFT JOIN SQL"
+                    className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
+                  >
+                    <Sparkles className="h-3 w-3" /> CTE SQL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={configReadOnly}
+                    onClick={addSqlPort}
+                    className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" /> Add Port
+                  </button>
+                </div>
+              </div>
+
+              {inputPorts.length === 0 ? (
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  ลากสายจาก <strong className="text-emerald-300">Excel / CSV Input</strong> มาต่อที่ขา{' '}
+                  <span className="font-mono text-cyan-300">+ CSV</span> บนการ์ดโหนด หรือกด{' '}
+                  <strong className="text-cyan-300">+ Add Port</strong> เพื่อตั้ง table alias เช่น{' '}
+                  <code className="text-cyan-200">requests</code>, <code className="text-cyan-200">recipients</code>,{' '}
+                  <code className="text-cyan-200">attachments</code>
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {inputPorts.map((port) => {
+                    const isPrimary = port.id === primaryPortId;
+                    const tbl = sqlSourceTables[port.id];
+                    const aliasValid = isValidSqlAlias(port.alias ?? '');
+                    return (
+                      <div
+                        key={port.id}
+                        className={`space-y-1.5 rounded-lg border px-2 py-1.5 ${
+                          isPrimary
+                            ? 'border-emerald-500/45 bg-emerald-950/20'
+                            : 'border-slate-800 bg-slate-900/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            value={port.alias}
+                            disabled={configReadOnly}
+                            onChange={(e) => {
+                              const nextPorts = inputPorts.map((p) =>
+                                p.id === port.id ? { ...p, alias: e.target.value } : p
+                              );
+                              onChangeConfig({ ...cfg, inputPorts: nextPorts });
+                            }}
+                            placeholder="table_alias"
+                            className={`min-w-0 flex-1 rounded border bg-slate-950 px-1.5 py-0.5 font-mono text-[11px] font-semibold outline-none ${
+                              aliasValid.valid
+                                ? 'border-slate-700/80 text-cyan-200 focus:border-cyan-500'
+                                : 'border-rose-500 text-rose-300'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            disabled={configReadOnly || isPrimary}
+                            onClick={() => onChangeConfig({ ...cfg, primaryPortId: port.id })}
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold transition ${
+                              isPrimary
+                                ? 'bg-emerald-500/25 text-emerald-300'
+                                : 'border border-slate-700 text-slate-400 hover:border-emerald-500/50 hover:text-emerald-300'
+                            }`}
+                          >
+                            {isPrimary ? '★ Primary' : 'Set Primary'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={configReadOnly}
+                            title="Remove port"
+                            onClick={() => {
+                              if (onRemoveSqlPort) {
+                                onRemoveSqlPort(port.id);
+                              } else {
+                                const nextPorts = inputPorts.filter((p) => p.id !== port.id);
+                                onChangeConfig({
+                                  ...cfg,
+                                  inputPorts: nextPorts,
+                                  primaryPortId:
+                                    cfg.primaryPortId === port.id
+                                      ? nextPorts[0]?.id
+                                      : cfg.primaryPortId,
+                                });
+                              }
+                            }}
+                            className="shrink-0 rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                        {!aliasValid.valid && (
+                          <div className="text-[10px] text-rose-400">{aliasValid.reason}</div>
+                        )}
+                        <div className="flex items-center justify-between text-[10px] text-slate-400">
+                          <span className="truncate">{tbl?.label || port.label || port.id}</span>
+                          {tbl && (tbl.rows.length > 0 || tbl.columns.length > 0) ? (
+                            <span className="shrink-0 text-emerald-300">
+                              {tbl.rows.length} rows · {tbl.columns.length} cols
+                            </span>
+                          ) : (
+                            <span className="shrink-0 text-slate-500">Not connected</span>
+                          )}
+                        </div>
+                        {!isPrimary && (tbl?.columns.length ?? 0) > 0 && (
+                          <select
+                            value={port.joinKeyColumn ?? ''}
+                            disabled={configReadOnly}
+                            onChange={(e) => {
+                              const nextPorts = inputPorts.map((p) =>
+                                p.id === port.id
+                                  ? { ...p, joinKeyColumn: e.target.value || undefined }
+                                  : p
+                              );
+                              onChangeConfig({ ...cfg, inputPorts: nextPorts });
+                            }}
+                            className="w-full rounded border border-slate-700/80 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300"
+                          >
+                            <option value="">Join Key: Auto-match Primary Key</option>
+                            {tbl!.columns.map((c) => (
+                              <option key={c} value={c}>
+                                Join Key: {c}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(inputPorts.length > 0 || Boolean(cfg.primaryKeyColumn)) && (
+                <div className="space-y-2 border-t border-slate-800 pt-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                      Primary Key Column (Reference ID · Text)
+                    </label>
+                    {primaryCols.length > 0 ? (
+                      <select
+                        value={cfg.primaryKeyColumn ?? ''}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            primaryKeyColumn: e.target.value || undefined,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                      >
+                        <option value="">(None / Ad-hoc query)</option>
+                        {primaryCols.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={cfg.primaryKeyColumn ?? ''}
+                        disabled={configReadOnly}
+                        onChange={(e) =>
+                          onChangeConfig({
+                            ...cfg,
+                            primaryKeyColumn: e.target.value || undefined,
+                          })
+                        }
+                        placeholder="e.g. reference_id"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Inline SQL Editor */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-semibold text-slate-300">
+                  SQL Query (SQLite Read-Only)
+                </label>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-300">
+                  In-Memory Sandbox
+                </span>
+              </div>
+              <div className="overflow-hidden rounded-xl border border-slate-700">
+                <SyntaxEditor
+                  language="sql"
+                  value={cfg.sql ?? ''}
+                  onChange={(val) => onChangeConfig({ ...cfg, sql: val })}
+                  readOnly={configReadOnly}
+                  minHeight="145px"
+                  height="185px"
+                />
+              </div>
+              {!sqlCheck.valid && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                  <span>{sqlCheck.error}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Behavior Toggles */}
+            <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={cfg.parseJsonColumns !== false}
+                  disabled={configReadOnly}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, parseJsonColumns: e.target.checked })
+                  }
+                  className="accent-cyan-500"
+                />
+                Preserve JSON arrays/objects as real JSON values
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.omitNullFields)}
+                  disabled={configReadOnly}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, omitNullFields: e.target.checked })
+                  }
+                  className="accent-cyan-500"
+                />
+                Omit fields whose SQL value is NULL
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={cfg.failOnKeyErrors !== false}
+                  disabled={configReadOnly}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, failOnKeyErrors: e.target.checked })
+                  }
+                  className="accent-rose-500"
+                />
+                Fail execution on empty or duplicate Primary Keys
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.failOnOrphanChildRows)}
+                  disabled={configReadOnly}
+                  onChange={(e) =>
+                    onChangeConfig({ ...cfg, failOnOrphanChildRows: e.target.checked })
+                  }
+                  className="accent-amber-500"
+                />
+                Fail execution if orphan child rows exist
+              </label>
             </div>
           </div>
         );

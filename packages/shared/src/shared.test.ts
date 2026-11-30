@@ -7,6 +7,7 @@ import {
   autoMatchArrayItemColumns,
   autoMatchColumns,
   buildExportTablesFromItems,
+  computeSqlQueryDiagnostics,
   deduplicateColumnNames,
   deriveFlowOutput,
   describeExpressionReferences,
@@ -16,23 +17,29 @@ import {
   extractFieldsFromJsonSample,
   extractFieldsFromSample,
   FieldMapperConfigSchema,
+  generateMigrationSqlTemplate,
   getByPath,
   getNextNodeNumber,
   inferStaticNodeOutput,
   isMutatingDbOperation,
   isMutatingDbSql,
+  isValidSqlAlias,
   normalizeJoinKey,
   parseDelimitedText,
   parseDevToolsSnippet,
+  parseSqlOutputJsonValues,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
+  sanitizeSqlAlias,
   sanitizeWikiHeaders,
   setByPath,
   splitTemplateSegments,
+  SqlQueryConfigSchema,
   StickyNoteConfigSchema,
+  validateReadOnlySqlQuery,
   validateWorkflowGraph,
 } from './index.js';
 
@@ -1232,5 +1239,147 @@ describe('@api-ops/shared', () => {
     expect(sanitized.redactedKeys).toEqual(['Authorization']);
     expect(sanitized.headers[0].sampleValue).toBe('Bearer <REDACTED_SECRET>');
     expect(sanitized.headers[1].sampleValue).toBe('thai-hq');
+  });
+
+  it('validates read-only SQL queries, aliases, JSON value parsing, diagnostics, and CTE template generation', () => {
+    // 1. Alias sanitization & validation
+    expect(sanitizeSqlAlias('Requests.csv')).toBe('requests');
+    expect(sanitizeSqlAlias('01-Recipients.xlsx')).toBe('t_01_recipients');
+    expect(sanitizeSqlAlias('sqlite_custom')).toBe('t_sqlite_custom');
+    expect(sanitizeSqlAlias('requests', ['requests'])).toBe('requests_2');
+    expect(isValidSqlAlias('requests').valid).toBe(true);
+    expect(isValidSqlAlias('sqlite_master').valid).toBe(false);
+    expect(isValidSqlAlias('123bad').valid).toBe(false);
+
+    // 2. Read-only SQL validator allows CTE/SELECT/scalar REPLACE() and blocks mutations/multi-statements
+    expect(
+      validateReadOnlySqlQuery(`
+        -- Comment with DROP TABLE ignored
+        WITH rec AS (
+          SELECT reference_id, json_group_array(json_object('name', REPLACE(name, 'old', 'new'))) AS recipients
+          FROM recipients GROUP BY reference_id
+        )
+        SELECT r.reference_id, COALESCE(rec.recipients, json('[]')) AS recipients
+        FROM requests r LEFT JOIN rec ON rec.reference_id = r.reference_id;
+      `).valid
+    ).toBe(true);
+
+    for (const badSql of [
+      '',
+      'INSERT INTO requests VALUES ("1", "x")',
+      'UPDATE requests SET title = "hacked"',
+      'DELETE FROM requests',
+      'DROP TABLE requests',
+      'ATTACH DATABASE "/tmp/evil.db" AS evil',
+      'PRAGMA table_info(requests)',
+      'SELECT * FROM sqlite_master',
+      'SELECT * FROM "sqlite_schema"',
+      'REPLACE INTO requests VALUES ("1", "x")',
+      'SELECT 1; DROP TABLE requests',
+    ]) {
+      expect(validateReadOnlySqlQuery(badSql).valid).toBe(false);
+    }
+
+    // 3. JSON array/object parsing preserves leading-zero strings like "00127"
+    const parsedRows = parseSqlOutputJsonValues(
+      [
+        {
+          referenceId: '00127',
+          title: '[DRAFT] Access request',
+          recipients: '[{"name":"A","email":"a@example.com"}]',
+          meta: '{"source":"csv"}',
+          optionalEmpty: null,
+        },
+      ],
+      { parseJsonColumns: true, omitNullFields: true }
+    );
+    expect(parsedRows[0].referenceId).toBe('00127');
+    expect(parsedRows[0].title).toBe('[DRAFT] Access request');
+    expect(parsedRows[0].recipients).toEqual([{ name: 'A', email: 'a@example.com' }]);
+    expect(parsedRows[0].meta).toEqual({ source: 'csv' });
+    expect('optionalEmpty' in parsedRows[0]).toBe(false);
+
+    // 4. Diagnostics catch empty primary key, duplicate primary key, duplicate output key, orphans & missing children
+    const cfg = SqlQueryConfigSchema.parse({
+      inputPorts: [
+        { id: 'p_req', alias: 'requests', label: 'Requests', color: 'emerald' },
+        { id: 'p_rec', alias: 'recipients', label: 'Recipients', color: 'cyan', joinKeyColumn: 'reference_id' },
+      ],
+      primaryPortId: 'p_req',
+      primaryKeyColumn: 'reference_id',
+    });
+    const { diagnostics, fatalKeyErrors } = computeSqlQueryDiagnostics(
+      [
+        {
+          portId: 'p_req',
+          alias: 'requests',
+          label: 'Requests',
+          columns: ['reference_id', 'title'],
+          rows: [
+            { reference_id: '00127', title: 'First' },
+            { reference_id: '00127', title: 'Duplicate' },
+            { reference_id: '', title: 'Blank' },
+            { reference_id: 'REF-ALONE', title: 'No children' },
+          ],
+        },
+        {
+          portId: 'p_rec',
+          alias: 'recipients',
+          label: 'Recipients',
+          columns: ['reference_id', 'name'],
+          joinKeyColumn: 'reference_id',
+          rows: [
+            { reference_id: '00127', name: 'Alice' },
+            { reference_id: 'REF-ORPHAN', name: 'Ghost' },
+            { reference_id: '', name: 'Blank Child' },
+          ],
+        },
+      ],
+      cfg,
+      [
+        { referenceId: '00127', title: 'First' },
+        { referenceId: '00127', title: 'Fan-out dup' },
+      ]
+    );
+    expect(diagnostics.emptyPrimaryKeys).toHaveLength(1);
+    expect(diagnostics.duplicatePrimaryKeys).toHaveLength(1);
+    expect(diagnostics.duplicatePrimaryKeys[0].key).toBe('00127');
+    expect(diagnostics.duplicateOutputKeys).toHaveLength(1);
+    expect(diagnostics.orphanChildRows).toHaveLength(2);
+    expect(diagnostics.parentsWithoutChildren.map((p) => p.key)).toEqual(['REF-ALONE']);
+    expect(fatalKeyErrors).toHaveLength(2);
+
+    // 5. CTE template generator & pre-flight graph validator
+    const tpl = generateMigrationSqlTemplate(
+      [
+        { portId: 'p1', alias: 'requests', label: 'Requests', columns: ['reference_id', 'title'], rows: [] },
+        { portId: 'p2', alias: 'recipients', label: 'Recipients', columns: ['reference_id', 'name', 'email'], rows: [] },
+      ],
+      { primaryPortId: 'p1', primaryKeyColumn: 'reference_id', inputPorts: [] }
+    );
+    expect(tpl).toContain('WITH "recipients_agg" AS');
+    expect(tpl).toContain('json_group_array(json_object(');
+    expect(tpl).toContain("COALESCE(\"recipients_agg\".\"recipients\", json('[]'))");
+    expect(validateReadOnlySqlQuery(tpl).valid).toBe(true);
+
+    const graphIssues = validateWorkflowGraph(
+      [
+        {
+          id: 'sql_bad',
+          type: 'sql_query',
+          label: 'Bad SQL',
+          config: {
+            sql: 'DROP TABLE requests',
+            inputPorts: [
+              { id: 'p1', alias: 'requests', label: 'R1' },
+              { id: 'p2', alias: 'requests', label: 'R2' },
+            ],
+          },
+        },
+      ],
+      []
+    );
+    expect(graphIssues.some((i) => i.code === 'invalid_sql')).toBe(true);
+    expect(graphIssues.some((i) => i.code === 'duplicate_sql_alias')).toBe(true);
   });
 });

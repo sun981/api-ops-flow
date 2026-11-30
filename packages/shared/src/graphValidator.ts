@@ -10,8 +10,10 @@ import type {
   LoopConfig,
   MergeConfig,
   SetFieldsConfig,
+  SqlQueryConfig,
   SwitchConfig,
 } from './types.js';
+import { isValidSqlAlias, validateReadOnlySqlQuery } from './sqlQueryUtils.js';
 import {
   analyzeUpstreamContext,
   describeExpressionReferences,
@@ -30,7 +32,9 @@ export interface GraphValidationIssue {
     | 'unmapped_required'
     | 'unbound_custom_node'
     | 'missing_table'
-    | 'unsafe_bulk_db';
+    | 'unsafe_bulk_db'
+    | 'invalid_sql'
+    | 'duplicate_sql_alias';
   message: string;
   field?: string;
 }
@@ -397,6 +401,51 @@ export function validateWorkflowGraph(
             field: 'WHERE',
             message: `เพื่อความปลอดภัย ${op.toUpperCase()} ต้องมีเงื่อนไข WHERE อย่างน้อย 1 ข้อ (หรือเปิด Allow Bulk)`,
           });
+        }
+      }
+    }
+
+    // 7. SQL Query (in-memory multi-CSV read-only sandbox) checks
+    if (node.type === 'sql_query') {
+      const cfg = node.config as Partial<SqlQueryConfig>;
+      const sqlCheck = validateReadOnlySqlQuery(cfg.sql ?? '');
+      if (!sqlCheck.valid) {
+        issues.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          severity: 'error',
+          code: 'invalid_sql',
+          field: 'SQL Query',
+          message: sqlCheck.error || 'คำสั่ง SQL ไม่ถูกต้องหรือไม่อนุญาตในโหมด read-only',
+        });
+      }
+
+      const seenAliases = new Set<string>();
+      for (const port of cfg.inputPorts ?? []) {
+        const aliasCheck = isValidSqlAlias(port.alias ?? '');
+        if (!aliasCheck.valid) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'error',
+            code: 'invalid_sql',
+            field: `Port "${port.label || port.id}"`,
+            message: `Table alias "${port.alias}": ${aliasCheck.reason}`,
+          });
+          continue;
+        }
+        const key = port.alias.trim().toLowerCase();
+        if (seenAliases.has(key)) {
+          issues.push({
+            nodeId: node.id,
+            nodeLabel: node.label,
+            severity: 'error',
+            code: 'duplicate_sql_alias',
+            field: `Port "${port.alias}"`,
+            message: `Table alias "${port.alias}" ซ้ำกัน กรุณาตั้งชื่อ alias ไม่ให้ซ้ำ`,
+          });
+        } else {
+          seenAliases.add(key);
         }
       }
     }

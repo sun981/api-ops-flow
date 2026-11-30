@@ -16,6 +16,8 @@ import {
   normalizeJoinKey,
   parseDevToolsSnippet,
   ProjectColorSchema,
+  sanitizeSqlAlias,
+  SqlQueryConfigSchema,
   WikiHeaderSpecSchema,
   WikiHttpMethodSchema,
   WikiPageTypeSchema,
@@ -25,6 +27,7 @@ import {
   WorkflowGraphSchema,
   type EnvType,
   type MapperTableInput,
+  type SqlTableInput,
   type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
@@ -59,6 +62,7 @@ import {
   startWorkflowExecution,
   testCompositeCustomNode,
 } from '../engine/executor.js';
+import { runSqlQueryPreview } from '../services/sqlQueryRunner.js';
 import { executionItemLogs } from '../db/schema.js';
 import {
   createWikiPage,
@@ -272,7 +276,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For pure mapping-to-file workflows (no API calls): wire field_mapper/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
+      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -307,6 +311,31 @@ export const MCP_TOOLS_CATALOG = [
         nodeId: {
           type: 'string',
           description: 'Optional field_mapper node ID (auto-detected if the workflow has exactly one field_mapper node)',
+        },
+        referenceId: {
+          type: 'string',
+          description: 'Optional exact primary key / Reference ID (e.g. "REF-001" or "00127") to inspect one payload in full',
+        },
+        limit: {
+          type: 'number',
+          default: 20,
+          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-100)',
+        },
+      },
+      required: ['workflowId'],
+    },
+  },
+  {
+    name: 'preview_sql_query',
+    description:
+      'Pure zero-HTTP preview of a sql_query node in an isolated read-only in-memory SQLite sandbox without creating an execution log or calling any external API. Returns assembled JSON payloads (with JSON arrays/objects parsed as real JSON, optionally filtered to a single referenceId), key/orphan/duplicate-output diagnostics, and fatalKeyErrors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string', description: 'Target workflow ID' },
+        nodeId: {
+          type: 'string',
+          description: 'Optional sql_query node ID (auto-detected if the workflow has exactly one sql_query node)',
         },
         referenceId: {
           type: 'string',
@@ -1105,6 +1134,156 @@ async function executeMcpTool(
         fatalKeyErrors: [],
         validationErrors: mapped.validationErrors,
         ...(dynamicSourcesSkipped.length > 0 ? { dynamicSourcesSkipped } : {}),
+      };
+    }
+
+    case 'preview_sql_query': {
+      const workflowId = String(args.workflowId ?? '').trim();
+      if (!workflowId) throw new Error('workflowId is required');
+
+      const wfRow = await ctx.db.select().from(workflows).where(eq(workflows.id, workflowId)).get();
+      if (!wfRow) throw new Error(`Workflow "${workflowId}" not found`);
+
+      const graph = JSON.parse(wfRow.graphJson) as WorkflowGraph;
+      const sqlNodes = graph.nodes.filter((n) => n.type === 'sql_query');
+      const requestedNodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : '';
+
+      const sqlNode = requestedNodeId
+        ? graph.nodes.find((n) => n.id === requestedNodeId)
+        : sqlNodes.length === 1
+          ? sqlNodes[0]
+          : undefined;
+
+      if (!sqlNode) {
+        throw new Error(
+          sqlNodes.length === 0
+            ? `Workflow "${workflowId}" has no sql_query node`
+            : `Workflow "${workflowId}" has ${sqlNodes.length} sql_query nodes (${sqlNodes.map((n) => n.id).join(', ')}). Specify nodeId explicitly.`
+        );
+      }
+      if (sqlNode.type !== 'sql_query') {
+        throw new Error(`Node "${sqlNode.id}" is "${sqlNode.type}", expected "sql_query"`);
+      }
+
+      const cfg = SqlQueryConfigSchema.parse(sqlNode.data.config);
+      const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+      const incomingEdges = graph.edges.filter((e) => e.target === sqlNode.id);
+
+      const dynamicSourcesSkipped: Array<{ nodeId: string; type: string; label: string }> = [];
+      const extractStaticTable = (
+        srcNode: WorkflowGraph['nodes'][number] | undefined
+      ): { columns: string[]; rows: Record<string, unknown>[] } => {
+        if (!srcNode) return { columns: [], rows: [] };
+        if (srcNode.type === 'excel_input') {
+          const exCfg = ExcelInputConfigSchema.parse(srcNode.data.config);
+          return { columns: exCfg.columns, rows: exCfg.rows };
+        }
+        if (srcNode.type === 'manual_form') {
+          const mfCfg = ManualFormConfigSchema.parse(srcNode.data.config);
+          let record: Record<string, unknown> = {};
+          if (mfCfg.mode === 'json') {
+            try {
+              const parsed = JSON.parse(mfCfg.rawJson || '{}');
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                record = parsed as Record<string, unknown>;
+              }
+            } catch {
+              record = {};
+            }
+          } else {
+            for (const f of mfCfg.fields) {
+              if (!f.name.trim()) continue;
+              if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
+              else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
+              else record[f.name] = f.value;
+            }
+          }
+          return { columns: Object.keys(record), rows: [record] };
+        }
+        dynamicSourcesSkipped.push({
+          nodeId: srcNode.id,
+          type: srcNode.type,
+          label: srcNode.data.label,
+        });
+        return { columns: [], rows: [] };
+      };
+
+      const tablesByPort = new Map<string, SqlTableInput>();
+      const usedAliases = new Set<string>();
+      for (const port of cfg.inputPorts) {
+        const alias = port.alias.trim() || sanitizeSqlAlias(port.label || port.id, usedAliases);
+        usedAliases.add(alias.toLowerCase());
+        tablesByPort.set(port.id, {
+          portId: port.id,
+          alias,
+          label: port.label || alias,
+          columns: [],
+          rows: [],
+          joinKeyColumn: port.joinKeyColumn,
+        });
+      }
+
+      for (const edge of incomingEdges) {
+        const srcNode = nodeById.get(edge.source);
+        const { columns, rows } = extractStaticTable(srcNode);
+        const targetPortId =
+          (edge.targetHandle && edge.targetHandle !== '__add_port__'
+            ? edge.targetHandle
+            : undefined) ??
+          cfg.primaryPortId ??
+          cfg.inputPorts[0]?.id ??
+          edge.source;
+        const existing = tablesByPort.get(targetPortId);
+        if (existing) {
+          existing.rows = [...existing.rows, ...rows];
+          existing.columns = Array.from(new Set([...existing.columns, ...columns]));
+        } else {
+          const alias = sanitizeSqlAlias(srcNode?.data.label || targetPortId, usedAliases);
+          usedAliases.add(alias.toLowerCase());
+          tablesByPort.set(targetPortId, {
+            portId: targetPortId,
+            alias,
+            label: srcNode?.data.label || alias,
+            columns,
+            rows,
+          });
+        }
+      }
+
+      const limit = Math.min(100, Math.max(1, Number(args.limit ?? 20)));
+      const requestedRefId =
+        typeof args.referenceId === 'string' && args.referenceId.trim() !== ''
+          ? normalizeJoinKey(args.referenceId)
+          : null;
+
+      const preview = await runSqlQueryPreview({
+        config: cfg,
+        tables: Array.from(tablesByPort.values()),
+        referenceId: requestedRefId,
+        limit,
+      });
+
+      return {
+        workflowId,
+        nodeId: sqlNode.id,
+        nodeLabel: sqlNode.data.label,
+        dialect: preview.dialect,
+        columns: preview.columns,
+        referenceIdFilter: preview.filteredReferenceId,
+        totalPayloads: preview.totalCount,
+        returnedCount: preview.items.length,
+        durationMs: preview.durationMs,
+        items: preview.items,
+        availableReferenceIds: preview.availableReferenceIds,
+        fatalKeyErrors: preview.fatalKeyErrors,
+        diagnostics: preview.diagnostics,
+        ...(dynamicSourcesSkipped.length > 0
+          ? {
+              warning:
+                'Some upstream nodes are dynamic and were not executed in static preview; use run_workflow_dev with mode=run_to_node to execute dynamic upstream nodes.',
+              dynamicSourcesSkipped,
+            }
+          : {}),
       };
     }
 

@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Code2,
   Database,
+  DatabaseZap,
   Download,
   EyeOff,
   FileSpreadsheet,
@@ -42,6 +43,8 @@ import type {
   GraphValidationIssue,
   NodeCommentSummary,
   NodeType,
+  SqlQueryConfig,
+  SqlQueryInputPort,
   SwitchConfig,
 } from '@api-ops/shared';
 import { api } from '../api/client';
@@ -80,6 +83,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onOpenNodeComments?: (nodeId: string) => void;
   onOpenWikiPeek?: (wikiPageId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
+  onOpenSqlEditor?: (nodeId: string) => void;
   onOpenCodeEditor?: (nodeId: string) => void;
   onOpenComponentSubgraph?: (customNodeId: string) => void;
   onInlineUpdateConfig?: (nodeId: string, config: Record<string, unknown>) => void;
@@ -126,6 +130,14 @@ export const NODE_META: Record<
     badgeBg: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
     border: 'border-violet-500/40',
     icon: ArrowRightLeft,
+  },
+  sql_query: {
+    title: 'SQL Query',
+    category: 'Transform',
+    accent: 'text-cyan-400',
+    badgeBg: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
+    border: 'border-cyan-500/45',
+    icon: DatabaseZap,
   },
   set_fields: {
     title: 'Set / Edit Fields',
@@ -299,6 +311,20 @@ function getNodeSummary(
       }
       return `${mapped}/${targets} fields mapped`;
     }
+    case 'sql_query': {
+      const sq = config as Partial<SqlQueryConfig>;
+      const ports = Array.isArray(sq.inputPorts) ? sq.inputPorts : [];
+      const tableCount = ports.length;
+      const aliases = ports.slice(0, 3).map((p) => p.alias).filter(Boolean).join(', ');
+      if (tableCount > 0) {
+        return `${tableCount} table(s): ${aliases}${tableCount > 3 ? '…' : ''}`;
+      }
+      const firstLine = String(sq.sql ?? '')
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith('--'));
+      return firstLine ? firstLine.slice(0, 36) : 'SQLite Multi-CSV Query';
+    }
     case 'set_fields': {
       const fields = Array.isArray(config.fields) ? config.fields.length : 0;
       const keep = config.keepExisting !== false ? 'Merge' : 'Replace';
@@ -445,22 +471,40 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const isSwitch = nodeData.nodeType === 'switch';
   const isCompInput = nodeData.nodeType === 'component_input';
   const isFieldMapper = nodeData.nodeType === 'field_mapper';
+  const isSqlQuery = nodeData.nodeType === 'sql_query';
+  const isMultiCsvNode = isFieldMapper || isSqlQuery;
   const switchCases = isSwitch
     ? ((nodeData.config as Partial<SwitchConfig>)?.cases ?? [])
     : [];
 
   const fmConfig = isFieldMapper ? (nodeData.config as Partial<FieldMapperConfig>) : null;
-  const fmInputPorts: FieldMapperInputPort[] =
-    isFieldMapper && Array.isArray(fmConfig?.inputPorts) ? fmConfig!.inputPorts : [];
-  const fmPrimaryPortId = fmConfig?.primaryPortId || fmInputPorts[0]?.id;
+  const sqlConfig = isSqlQuery ? (nodeData.config as Partial<SqlQueryConfig>) : null;
+  const fmInputPorts: Array<FieldMapperInputPort & { alias?: string }> = isFieldMapper
+    ? Array.isArray(fmConfig?.inputPorts)
+      ? fmConfig!.inputPorts
+      : []
+    : isSqlQuery
+      ? Array.isArray(sqlConfig?.inputPorts)
+        ? (sqlConfig!.inputPorts as SqlQueryInputPort[]).map((p) => ({
+            id: p.id,
+            label: p.alias || p.label || p.id,
+            description: p.description,
+            color: p.color || 'cyan',
+            alias: p.alias,
+          }))
+        : []
+      : [];
+  const fmPrimaryPortId = isFieldMapper
+    ? fmConfig?.primaryPortId || fmInputPorts[0]?.id
+    : sqlConfig?.primaryPortId || fmInputPorts[0]?.id;
 
   const updateNodeInternals = useUpdateNodeInternals();
-  const fmPortsSig = fmInputPorts.map((p) => p.id).join('|');
+  const fmPortsSig = fmInputPorts.map((p) => `${p.id}:${p.label}`).join('|');
   useEffect(() => {
-    if (isFieldMapper) {
+    if (isMultiCsvNode) {
       updateNodeInternals(id);
     }
-  }, [fmPortsSig, id, isFieldMapper, updateNodeInternals]);
+  }, [fmPortsSig, id, isMultiCsvNode, updateNodeInternals]);
 
   const compInputPorts: ComponentPort[] = isComposite
     ? def?.inputPorts?.length
@@ -479,7 +523,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
     : [];
 
   const multiTargetPorts = isComposite && compInputPorts.length > 1;
-  const fmNamedPorts = isFieldMapper && fmInputPorts.length > 0;
+  const fmNamedPorts = isMultiCsvNode && fmInputPorts.length > 0;
   const multiSourcePorts = isComposite && compOutputPorts.length > 1;
 
   const statusRing = nodeData.isHighlighted
@@ -667,13 +711,15 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               );
             })()}
           </>
-        ) : isFieldMapper ? (
+        ) : isMultiCsvNode ? (
           <>
             <Handle
               type="target"
               position={Position.Left}
               style={{ top: '38%' }}
-              className="!h-3 !w-3 !border-2 !border-slate-900 !bg-slate-400 hover:!bg-violet-400"
+              className={`!h-3 !w-3 !border-2 !border-slate-900 !bg-slate-400 ${
+                isSqlQuery ? 'hover:!bg-cyan-400' : 'hover:!bg-violet-400'
+              }`}
             />
             <Handle
               id="__add_port__"
@@ -681,7 +727,11 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
               position={Position.Left}
               style={{ top: '78%' }}
               title="Drop another CSV wire here to create named Multi-CSV ports"
-              className="!h-2.5 !w-2.5 !border !border-dashed !border-violet-400/70 !bg-slate-950 opacity-60 transition hover:!bg-violet-400 hover:opacity-100 group-hover:opacity-100"
+              className={`!h-2.5 !w-2.5 !border !border-dashed !bg-slate-950 opacity-60 transition hover:opacity-100 group-hover:opacity-100 ${
+                isSqlQuery
+                  ? '!border-cyan-400/70 hover:!bg-cyan-400'
+                  : '!border-violet-400/70 hover:!bg-violet-400'
+              }`}
             />
             <span
               style={{ top: 'calc(78% - 7px)' }}
@@ -861,6 +911,20 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
           >
             <ArrowRightLeft className="h-3 w-3" />
             Open Drag & Drop Mapper
+          </button>
+        )}
+
+        {nodeData.nodeType === 'sql_query' && nodeData.onOpenSqlEditor && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              nodeData.onOpenSqlEditor?.(id);
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-2 py-1 text-[11px] font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+          >
+            <DatabaseZap className="h-3 w-3" />
+            Open SQL Editor & Preview
           </button>
         )}
 

@@ -66,6 +66,8 @@ import {
   createDefaultNodeConfig,
   getNextNodeNumber,
   resolveNodeNumbers,
+  sanitizeSqlAlias,
+  SqlQueryConfigSchema,
   validateWorkflowGraph,
   type ActiveExecutionSnapshot,
   type CodeNodeConfig,
@@ -85,6 +87,9 @@ import {
   type NodeCommentSummary,
   type NodeType,
   type Project,
+  type SqlQueryConfig,
+  type SqlQueryInputPort,
+  type SqlTableInput,
   type StickyNoteConfig,
   type TriggerType,
   type UserAccount,
@@ -138,6 +143,9 @@ import {
 const FieldMapperModal = lazy(() =>
   import('./components/FieldMapperModal').then((m) => ({ default: m.FieldMapperModal }))
 );
+const SqlQueryModal = lazy(() =>
+  import('./components/SqlQueryModal').then((m) => ({ default: m.SqlQueryModal }))
+);
 const CodeEditorModal = lazy(() =>
   import('./components/CodeEditorModal').then((m) => ({ default: m.CodeEditorModal }))
 );
@@ -171,7 +179,7 @@ const WikiPage = lazy(() =>
 const PALETTE_GROUPS: Array<{ id: string; label: string; types: NodeType[] }> = [
   { id: 'action', label: 'Actions (DB & API)', types: ['db_operation', 'http_request'] },
   { id: 'control', label: 'Control & Flow', types: ['loop', 'if_condition', 'switch', 'merge', 'wait'] },
-  { id: 'transform', label: 'Transform & Code', types: ['field_mapper', 'set_fields', 'code'] },
+  { id: 'transform', label: 'Transform & Code', types: ['field_mapper', 'sql_query', 'set_fields', 'code'] },
   { id: 'io', label: 'Input & Output', types: ['excel_input', 'manual_form', 'export_excel', 'sticky_note'] },
 ];
 
@@ -274,6 +282,8 @@ function resolveEdgeSemanticColor(
     case 'field_mapper':
     case 'set_fields':
       return '#a78bfa';
+    case 'sql_query':
+      return '#22d3ee';
     case 'code':
       return '#facc15';
     case 'merge':
@@ -353,6 +363,38 @@ function deriveMapperPortFromSource(
   }
   return {
     id: portId,
+    label: rawLabel.slice(0, 28),
+    description: '',
+    color: MAPPER_PORT_COLORS[existingPorts.length % MAPPER_PORT_COLORS.length],
+  };
+}
+
+function deriveSqlPortFromSource(
+  srcNode: Node<CanvasNodeData> | undefined,
+  existingPorts: SqlQueryInputPort[]
+): SqlQueryInputPort {
+  const usedIds = new Set(existingPorts.map((p) => p.id));
+  const usedAliases = existingPorts.map((p) => p.alias);
+  let rawLabel = '';
+  if (srcNode?.data.nodeType === 'excel_input') {
+    const fn = String((srcNode.data.config as { fileName?: string })?.fileName ?? '').trim();
+    if (fn) {
+      rawLabel = fn.replace(/\.(csv|tsv|xlsx|xls)$/i, '').trim();
+    }
+  }
+  if (!rawLabel) {
+    rawLabel = srcNode?.data.label?.trim() || `table_${existingPorts.length + 1}`;
+  }
+  const alias = sanitizeSqlAlias(rawLabel, usedAliases);
+  let portId = alias;
+  let suffix = 2;
+  while (usedIds.has(portId)) {
+    portId = `${alias}_${suffix}`;
+    suffix += 1;
+  }
+  return {
+    id: portId,
+    alias,
     label: rawLabel.slice(0, 28),
     description: '',
     color: MAPPER_PORT_COLORS[existingPorts.length % MAPPER_PORT_COLORS.length],
@@ -699,6 +741,7 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
   const [mapperModalNodeId, setMapperModalNodeId] = useState<string | null>(null);
+  const [sqlModalNodeId, setSqlModalNodeId] = useState<string | null>(null);
   const [codeModalNodeId, setCodeModalNodeId] = useState<string | null>(null);
 
   // Undo / Redo & Copy/Paste history stacks
@@ -782,6 +825,7 @@ export default function App() {
   const [showLoopBoundaries, setShowLoopBoundaries] = useState(true);
   const runHandlerRef = useRef<(nodeId: string) => void>(() => {});
   const openMapperRef = useRef<(nodeId: string) => void>(() => {});
+  const openSqlRef = useRef<(nodeId: string) => void>(() => {});
   const openCodeRef = useRef<(nodeId: string) => void>(() => {});
   const openComponentRef = useRef<(customNodeId: string) => void>(() => {});
   const inlineUpdateConfigRef = useRef<(nodeId: string, config: Record<string, unknown>) => void>(
@@ -1164,7 +1208,9 @@ export default function App() {
       const h = n.measured?.height ?? Number(cfg.height ?? (isSec ? 340 : 160));
       return { x: n.position.x, y: n.position.y, w, h };
     }
-    const w = n.measured?.width ?? (n.data.nodeType === 'field_mapper' ? 280 : 264);
+    const w =
+      n.measured?.width ??
+      (n.data.nodeType === 'field_mapper' || n.data.nodeType === 'sql_query' ? 280 : 264);
     const h = n.measured?.height ?? 128;
     return { x: n.position.x, y: n.position.y, w, h };
   }, []);
@@ -1434,6 +1480,7 @@ export default function App() {
           ...n.data,
           nodeNumber: liveNum,
           customNodeDef: cnDef,
+          onOpenSqlEditor: (nid: string) => openSqlRef.current(nid),
           onOpenComponentSubgraph: (cid: string) => openComponentRef.current(cid),
           onNotify: showToast,
           ...(isSticky
@@ -1558,6 +1605,7 @@ export default function App() {
           quickAddState ||
           showGroupModal ||
           mapperModalNodeId ||
+          sqlModalNodeId ||
           codeModalNodeId ||
           showImportModal ||
           showExportModal ||
@@ -1642,6 +1690,7 @@ export default function App() {
     handleRedo,
     handleUndo,
     mapperModalNodeId,
+    sqlModalNodeId,
     pageTab,
     pendingProdRun,
     pushUndoSnapshot,
@@ -2484,6 +2533,10 @@ export default function App() {
     setSelectedNodeId(nodeId);
     setMapperModalNodeId(nodeId);
   };
+  openSqlRef.current = (nodeId: string) => {
+    setSelectedNodeId(nodeId);
+    setSqlModalNodeId(nodeId);
+  };
   openCodeRef.current = (nodeId: string) => {
     setSelectedNodeId(nodeId);
     setCodeModalNodeId(nodeId);
@@ -2601,6 +2654,90 @@ export default function App() {
                       ...n.data,
                       config: {
                         ...fmCfg,
+                        inputPorts: nextPorts,
+                        primaryPortId: nextPrimaryPortId,
+                      },
+                    },
+                  }
+                : n
+            )
+          );
+
+          setEdges((eds) => {
+            const migrated =
+              edgeUpdates.size > 0
+                ? eds.map((e) =>
+                    edgeUpdates.has(e.id) ? { ...e, targetHandle: edgeUpdates.get(e.id) } : e
+                  )
+                : eds;
+            return addEdge(
+              {
+                ...connection,
+                targetHandle: finalTargetHandle,
+                label,
+                markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
+                style: { stroke, strokeWidth: 2 },
+              },
+              migrated
+            );
+          });
+          setDirty(true);
+          return;
+        }
+      }
+
+      // Auto-create named SQL table alias ports when wiring CSVs onto SQL Query node
+      if (targetNode?.data.nodeType === 'sql_query') {
+        const sqlCfg = (targetNode.data.config ?? {}) as Partial<SqlQueryConfig>;
+        const existingPorts: SqlQueryInputPort[] = Array.isArray(sqlCfg.inputPorts)
+          ? [...sqlCfg.inputPorts]
+          : [];
+        const existingIncoming = edgesRef.current.filter((e) => e.target === targetNode.id);
+
+        const wantsAutoPort =
+          finalTargetHandle === '__add_port__' ||
+          existingPorts.length === 0 ||
+          (existingPorts.length > 0 && !finalTargetHandle);
+
+        if (wantsAutoPort) {
+          let nextPorts = [...existingPorts];
+          let nextPrimaryPortId = sqlCfg.primaryPortId;
+          const edgeUpdates = new Map<string, string>();
+
+          if (nextPorts.length === 0 && existingIncoming.length > 0) {
+            for (const oldEdge of existingIncoming) {
+              const oldSrc = nodesRef.current.find((n) => n.id === oldEdge.source);
+              const migratedPort = deriveSqlPortFromSource(oldSrc, nextPorts);
+              nextPorts.push(migratedPort);
+              if (!nextPrimaryPortId) nextPrimaryPortId = migratedPort.id;
+              edgeUpdates.set(oldEdge.id, migratedPort.id);
+            }
+          }
+
+          if (existingPorts.length > 0 && !finalTargetHandle) {
+            const wiredHandles = new Set(existingIncoming.map((e) => e.targetHandle).filter(Boolean));
+            const openPort = nextPorts.find((p) => !wiredHandles.has(p.id));
+            if (openPort) {
+              finalTargetHandle = openPort.id;
+            }
+          }
+
+          if (!finalTargetHandle || finalTargetHandle === '__add_port__') {
+            const newPort = deriveSqlPortFromSource(srcNode, nextPorts);
+            nextPorts = [...nextPorts, newPort];
+            if (!nextPrimaryPortId) nextPrimaryPortId = newPort.id;
+            finalTargetHandle = newPort.id;
+          }
+
+          setNodes((prev) =>
+            prev.map((n) =>
+              n.id === targetNode.id
+                ? {
+                    ...n,
+                    data: {
+                      ...n.data,
+                      config: {
+                        ...sqlCfg,
                         inputPorts: nextPorts,
                         primaryPortId: nextPrimaryPortId,
                       },
@@ -3225,6 +3362,11 @@ export default function App() {
     [nodes, mapperModalNodeId]
   );
 
+  const sqlNode = useMemo(
+    () => nodes.find((n) => n.id === sqlModalNodeId) ?? null,
+    [nodes, sqlModalNodeId]
+  );
+
   const codeNode = useMemo(
     () => nodes.find((n) => n.id === codeModalNodeId) ?? null,
     [nodes, codeModalNodeId]
@@ -3372,6 +3514,113 @@ export default function App() {
                 inputPorts: nextPorts,
                 primaryPortId: nextPrimary,
                 arrayMappings: nextArrayMappings,
+              },
+            },
+          };
+        })
+      );
+      setEdges((prev) =>
+        prev.filter((e) => !(e.target === nodeId && e.targetHandle === portId))
+      );
+      setDirty(true);
+    },
+    [effectiveLocked, pushUndoSnapshot, setEdges, setNodes]
+  );
+
+  // Build multi-port source tables for any SQL Query node (used by SqlQueryModal & NodeInspector)
+  const buildSqlSourceTables = useCallback(
+    (targetNode: Node<CanvasNodeData> | null): Record<string, SqlTableInput> => {
+      if (!targetNode || targetNode.data.nodeType !== 'sql_query') return {};
+      const sqlCfg = (targetNode.data.config ?? {}) as Partial<SqlQueryConfig>;
+      const ports: SqlQueryInputPort[] = Array.isArray(sqlCfg.inputPorts) ? sqlCfg.inputPorts : [];
+      const tables: Record<string, SqlTableInput> = {};
+      const usedAliases = new Set<string>();
+
+      for (const p of ports) {
+        const alias = p.alias?.trim() || sanitizeSqlAlias(p.label || p.id, usedAliases);
+        usedAliases.add(alias.toLowerCase());
+        tables[p.id] = {
+          portId: p.id,
+          alias,
+          label: p.label || alias,
+          columns: [],
+          rows: [],
+          joinKeyColumn: p.joinKeyColumn,
+        };
+      }
+
+      const incoming = edges.filter((e) => e.target === targetNode.id);
+      for (const edge of incoming) {
+        const srcNode = nodes.find((n) => n.id === edge.source);
+        const extracted = extractMapperTableFromNode(srcNode, nodeOutputs, edges, nodes);
+        const targetPortId =
+          (edge.targetHandle && edge.targetHandle !== '__add_port__'
+            ? edge.targetHandle
+            : undefined) ??
+          sqlCfg.primaryPortId ??
+          ports[0]?.id ??
+          edge.source;
+        const portMeta = ports.find((p) => p.id === targetPortId);
+        const fallbackLabel =
+          portMeta?.label ||
+          (srcNode?.data.nodeType === 'excel_input'
+            ? String((srcNode.data.config as { fileName?: string })?.fileName ?? '')
+                .replace(/\.(csv|tsv|xlsx|xls)$/i, '')
+                .trim()
+            : '') ||
+          srcNode?.data.label ||
+          targetPortId;
+
+        const existing = tables[targetPortId];
+        if (existing) {
+          existing.rows = [...existing.rows, ...extracted.rows];
+          existing.columns = Array.from(new Set([...existing.columns, ...extracted.columns]));
+        } else {
+          const derivedAlias = sanitizeSqlAlias(fallbackLabel, usedAliases);
+          usedAliases.add(derivedAlias.toLowerCase());
+          tables[targetPortId] = {
+            portId: targetPortId,
+            alias: derivedAlias,
+            label: fallbackLabel,
+            columns: extracted.columns,
+            rows: extracted.rows,
+          };
+        }
+      }
+      return tables;
+    },
+    [edges, nodeOutputs, nodes]
+  );
+
+  const sqlSourceTables = useMemo(
+    () => buildSqlSourceTables(sqlNode),
+    [buildSqlSourceTables, sqlNode]
+  );
+
+  const selectedSqlSourceTables = useMemo(
+    () => (selectedNode?.data.nodeType === 'sql_query' ? buildSqlSourceTables(selectedNode) : {}),
+    [buildSqlSourceTables, selectedNode]
+  );
+
+  const handleRemoveSqlPort = useCallback(
+    (nodeId: string, portId: string) => {
+      if (effectiveLocked) return;
+      pushUndoSnapshot();
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          const sqlCfg = (n.data.config ?? {}) as Partial<SqlQueryConfig>;
+          const nextPorts = (sqlCfg.inputPorts ?? []).filter((p) => p.id !== portId);
+          const nextPrimary =
+            sqlCfg.primaryPortId === portId ? nextPorts[0]?.id : sqlCfg.primaryPortId;
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              config: {
+                ...sqlCfg,
+                inputPorts: nextPorts,
+                primaryPortId: nextPrimary,
               },
             },
           };
@@ -5069,6 +5318,8 @@ export default function App() {
                     if (def?.kind === 'composite') {
                       handleOpenComponentSubgraph(def.id);
                     }
+                  } else if (node.data.nodeType === 'sql_query') {
+                    setSqlModalNodeId(node.id);
                   }
                 }}
                 onPaneClick={(e) => {
@@ -5288,6 +5539,7 @@ export default function App() {
                     }
                     if (t === 'excel_input' || t === 'manual_form') return '#34d399';
                     if (t === 'field_mapper' || t === 'set_fields') return '#a78bfa';
+                    if (t === 'sql_query') return '#22d3ee';
                     if (t === 'code') return '#eab308';
                     if (t === 'custom_node') return '#e879f9';
                     if (t === 'loop' || t === 'if_condition' || t === 'switch') return '#fbbf24';
@@ -5348,6 +5600,8 @@ export default function App() {
               upstreamAnalysis={upstreamAnalysis}
               mapperSourceTables={selectedMapperSourceTables}
               onRemoveMapperPort={(portId) => handleRemoveMapperPort(selectedNode.id, portId)}
+              sqlSourceTables={selectedSqlSourceTables}
+              onRemoveSqlPort={(portId) => handleRemoveSqlPort(selectedNode.id, portId)}
               editingComponentPorts={
                 editingComponent
                   ? {
@@ -5470,6 +5724,7 @@ export default function App() {
               }
               onHoverNode={setHighlightedNodeId}
               onOpenMapper={() => setMapperModalNodeId(selectedNode.id)}
+              onOpenSqlEditor={() => setSqlModalNodeId(selectedNode.id)}
               onOpenCodeEditor={() => setCodeModalNodeId(selectedNode.id)}
               onOpenComponentSubgraph={(compId) => handleOpenComponentSubgraph(compId)}
               onInspectCustomNodeDef={(cnId) => {
@@ -5514,6 +5769,46 @@ export default function App() {
             presets={presets}
             onPresetSaved={() => void refreshPresets()}
             isLocked={effectiveLocked}
+          />
+        )}
+
+        {sqlNode && (
+          <SqlQueryModal
+            open={Boolean(sqlModalNodeId)}
+            nodeId={sqlNode.id}
+            nodeLabel={sqlNode.data.label}
+            config={SqlQueryConfigSchema.parse(sqlNode.data.config ?? {})}
+            sourceTables={sqlSourceTables}
+            isLocked={effectiveLocked}
+            onSave={(nextCfg) => {
+              setNodes((prev) =>
+                prev.map((n) =>
+                  n.id === sqlNode.id
+                    ? { ...n, data: { ...n.data, config: nextCfg as unknown as Record<string, unknown> } }
+                    : n
+                )
+              );
+              setDirty(true);
+            }}
+            onPreviewResult={(previewRes) => {
+              const firstItem = previewRes.items[0];
+              setNodeOutputs((prev) => ({
+                ...prev,
+                [sqlNode.id]: {
+                  ...(firstItem ?? {}),
+                  item: firstItem,
+                  items: previewRes.items,
+                  rows: previewRes.items,
+                  columns: previewRes.columns,
+                  rowCount: previewRes.totalCount,
+                  durationMs: previewRes.durationMs,
+                  dialect: previewRes.dialect,
+                  diagnostics: previewRes.diagnostics,
+                },
+              }));
+            }}
+            onRemovePort={(portId) => handleRemoveSqlPort(sqlNode.id, portId)}
+            onClose={() => setSqlModalNodeId(null)}
           />
         )}
 
@@ -5712,6 +6007,7 @@ export default function App() {
             onGroupSelected={() => setShowGroupModal(true)}
             onWrapSelectedInSection={handleWrapNodesInSection}
             onOpenMapper={(nid) => openMapperRef.current(nid)}
+            onOpenSqlEditor={(nid) => openSqlRef.current(nid)}
             onOpenCodeEditor={(nid) => openCodeRef.current(nid)}
             onOpenComponentSubgraph={(cid) => handleOpenComponentSubgraph(cid)}
             onInspectComponentSettings={(cid) => {

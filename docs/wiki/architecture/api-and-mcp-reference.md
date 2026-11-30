@@ -103,11 +103,12 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `PATCH` | `/api/executions/:id/items/:itemId` | แก้ `mappedPayload` ของแถวที่ failed เพื่อเตรียม `retry_failed` |
 | `GET` | `/api/executions/:id/export` | ดาวน์โหลดรายงาน `.xlsx` / `.csv` |
 
-### Code Sandbox & Custom Nodes
+### Code Sandbox, SQL Query Preview & Custom Nodes
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/code/runtimes` | ตรวจความพร้อมของ Node.js & Python 3 runtime |
 | `POST` | `/api/code/test` | รันทดสอบ JS / Python ใน sandbox ชั่วคราว |
+| `POST` | `/api/sql/preview` | รัน Zero-HTTP Preview ของโหนด `sql_query` ใน isolated read-only `:memory:` SQLite sandbox พร้อมตัวกรอง `referenceId` และ `diagnostics` (คีย์ว่าง/ซ้ำ, duplicate output keys, orphan child rows, parents without children) |
 | `GET / POST` | `/api/custom-nodes` | รายการ / สร้าง Custom Node |
 | `GET / PUT / DELETE` | `/api/custom-nodes/:id` | อ่าน / แก้ไข / ลบ Custom Node |
 | `POST` | `/api/custom-nodes/:id/test` | ทดสอบ Custom Node กับ `sampleInput` และ `params` |
@@ -122,7 +123,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (27 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (28 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -141,6 +142,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `get_workflow` | อ่าน Workflow Graph JSON เต็ม (พร้อม `projectId`, `node.data.note` และ `nodeComments` จัดกลุ่มตาม `nodeId`) | Read-only |
 | `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph (กำหนด `projectId` และ Multi-CSV `field_mapper` ได้) | บังคับ `reviewStatus = 'pending_review'` |
 | `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`) พร้อม `diagnostics` (คีย์ว่าง/ซ้ำ, orphan) | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
+| `preview_sql_query` | Preview โหนด `sql_query` ใน isolated read-only `:memory:` SQLite sandbox (รองรับ `referenceId` filter, JSON array/object parsing และ key/orphan/duplicate-output `diagnostics`) | Pure preview (**ไม่ยิง HTTP, ไม่เขียนไฟล์/DB, ไม่สร้าง Execution Log**) |
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
 | `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
 | `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |

@@ -51,6 +51,8 @@ function getPillTheme(refInfo: ExpressionRefInfo | undefined): string {
       return 'border-teal-500/45 bg-teal-500/20 text-teal-200';
     case 'field_mapper':
       return 'border-violet-500/45 bg-violet-500/20 text-violet-200';
+    case 'sql_query':
+      return 'border-cyan-500/45 bg-cyan-500/20 text-cyan-200';
     case 'http_request':
       return 'border-sky-500/45 bg-sky-500/20 text-sky-200';
     case 'code':

@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,15 @@ updated: 2026-11-29
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-11-30] feature | Sandboxed Multi-CSV SQL Query Node (`sql_query`), Zero-HTTP Reference ID Preview & MCP `preview_sql_query` (Issue #2 Phase 2)
+- **Problem:** Users migrating complex multi-CSV data needed a direct SQL alternative alongside Visual Field Mapper to join 5+ CSVs using CTEs, `JOIN`, and JSON array aggregation (`json_group_array` / `json_object`) in a strictly isolated read-only engine while keeping leading-zero keys (`00127`) and real JSON arrays/objects intact all the way into `field_mapper`, `loop`, and `http_request`.
+- **Change:**
+  - **Shared (`packages/shared/src/types.ts`, `sqlQueryUtils.ts`, `upstreamContext.ts`, `graphValidator.ts`):** Added 18th built-in node type `sql_query` (`SqlQueryConfigSchema`, `SqlQueryInputPortSchema`), alias sanitizer/validator (`sanitizeSqlAlias`, `isValidSqlAlias`), strict single-statement read-only SQL validator (`validateReadOnlySqlQuery`), JSON array/object output parser (`parseSqlOutputJsonValues` preserving `"00127"`), unified key/orphan/duplicate-output diagnostics (`computeSqlQueryDiagnostics`), 1-click CTE SQL generator (`generateMigrationSqlTemplate`), upstream flow inference, and pre-flight validation (`invalid_sql`, `duplicate_sql_alias`).
+  - **Backend (`apps/backend/src/services/sqlQueryRunner.ts`, `routes/sql.ts`, `engine/executor.ts`, `routes/mcp.ts`, `services/authService.ts`):** Built isolated child-process `:memory:` SQLite 3.53 runner (`--max-old-space-size=256`, stripped env, `timeoutMs`, `AbortSignal`, `PRAGMA max_page_count = 16384`, `PRAGMA query_only = ON`, `db.setAuthorizer` blocking writes/DDL/ATTACH/PRAGMA/system catalogs/dangerous functions, and streaming `maxRows` enforcement); added `POST /api/sql/preview` (allowed for `operator` RBAC), wired `sql_query` into top-level DAG, loop, and composite execution in `executor.ts`, and added 28th MCP tool `preview_sql_query` (zero-HTTP static preview with `referenceId` filter & diagnostics).
+  - **Frontend (`SqlQueryModal.tsx`, `WorkflowNodeCard.tsx`, `NodeInspector.tsx`, `App.tsx`, `CanvasQuickAddMenu.tsx`, `CanvasContextMenu.tsx`, `ExpressionInput.tsx`, `graphLayout.ts`, `api/client.ts`):** Added `SQL Query` node with named table-alias input ports & `+ CSV` drop-to-add handle, Inspector table/alias & key manager + inline CodeMirror SQL editor, full-screen 3-pane `SqlQueryModal` (Schema Browser with click-to-insert columns, CodeMirror SQL editor with dynamic table/column/JSON1 autocomplete + 1-click `Generate CTE Join SQL`, and Zero-HTTP Reference ID Preview + Diagnostics + JSON/Table views), live preview hydration into downstream `field_mapper`, and anti-crossing Auto-Layout port sorting.
+  - **Verification:** Added shared unit tests and backend E2E + security sandbox tests verifying write/DDL/ATTACH/PRAGMA/catalog/app-DB/timeout/maxRows blocking, exact payload parity between Visual Mapping and SQL Query on 5 CSVs (`REF-001` with 3 recipients + 2 attachments, `00127`, `REF-EMPTY`, orphan detection, strict key failure), 0 HTTP calls during REST & MCP preview, and real JSON arrays delivered end-to-end through `sql_query → field_mapper → loop → http_request`.
+- **Wiki pages updated:** `architecture/node-catalog.md`, `architecture/api-and-mcp-reference.md`, `decisions/adr-log.md`, `log.md`.
 
 ## [2026-11-29] feature | Wiki Markdown (`.md`) Auto-Mirror Folder (`wiki-kb/`), Two-Way Pull Sync, `.md` ZIP Export & Markdown Rendering on Node Notes / Comments
 - **Problem:** Users wanted API Wiki documents stored in SQLite to also live as Git/VS Code/Obsidian-friendly `.md` files (with YAML frontmatter & secret safety) that can be edited externally and pulled back into SQLite, and wanted Node Notes & Comment Threads (including Canvas pinned notes and hover popovers) to render Markdown cleanly just like Sticky Notes.

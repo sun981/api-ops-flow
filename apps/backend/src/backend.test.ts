@@ -16,6 +16,7 @@ import {
 } from './db/seed.js';
 import { matchesCronExpression } from './services/schedulerService.js';
 import { parseSpreadsheetBuffer } from './services/excelService.js';
+import { runSandboxedSqlQuery } from './services/sqlQueryRunner.js';
 import { runRegistry } from './engine/executor.js';
 
 describe('@api-ops/backend E2E integration', () => {
@@ -3765,5 +3766,512 @@ describe('@api-ops/backend E2E integration', () => {
     expect(zipRes.statusCode).toBe(200);
     expect(zipRes.headers['content-type']).toContain('application/zip');
     expect(zipRes.rawPayload.subarray(0, 2).toString('ascii')).toBe('PK');
+  });
+
+  it('enforces read-only in-memory SQLite sandbox isolation, timeouts, and row limits for sql_query', async () => {
+    const sampleTables = [
+      {
+        portId: 'p_req',
+        alias: 'requests',
+        label: 'Requests',
+        columns: ['reference_id', 'title'],
+        rows: [
+          { reference_id: '00127', title: 'Old Access Request' },
+        ],
+      },
+    ];
+
+    // 1. Legitimate SELECT using scalar REPLACE() and preserving leading-zero TEXT key works cleanly
+    const okRes = await runSandboxedSqlQuery({
+      sql: `SELECT reference_id AS referenceId, REPLACE(title, 'Old', 'New') AS title FROM requests`,
+      tables: sampleTables,
+    });
+    expect(okRes.items).toEqual([{ referenceId: '00127', title: 'New Access Request' }]);
+
+    // 2. Write/DDL/PRAGMA/ATTACH/catalog/multi-statement/app-DB access MUST all fail
+    const blockedQueries = [
+      `INSERT INTO requests VALUES ('999', 'Injected')`,
+      `UPDATE requests SET title = 'Hacked'`,
+      `DELETE FROM requests`,
+      `DROP TABLE requests`,
+      `ATTACH DATABASE ':memory:' AS evil`,
+      `PRAGMA table_info(requests)`,
+      `SELECT * FROM sqlite_master`,
+      `SELECT 1; DROP TABLE requests`,
+      `SELECT load_extension('evil.so')`,
+      `SELECT * FROM workflows`, // App SQLite DB table must NOT exist in isolated :memory: DB
+    ];
+    for (const badSql of blockedQueries) {
+      await expect(
+        runSandboxedSqlQuery({ sql: badSql, tables: sampleTables })
+      ).rejects.toThrow();
+    }
+
+    // 3. Infinite recursive CTE hits timeout cleanly
+    await expect(
+      runSandboxedSqlQuery({
+        sql: `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) AS total FROM cnt`,
+        tables: sampleTables,
+        timeoutMs: 600,
+      })
+    ).rejects.toThrow(/timed out/i);
+
+    // 4. Max row limit protects against runaway output
+    await expect(
+      runSandboxedSqlQuery({
+        sql: `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200) SELECT x FROM cnt`,
+        tables: sampleTables,
+        maxRows: 25,
+      })
+    ).rejects.toThrow(/maximum output row limit/i);
+  });
+
+  it('assembles 5-CSV migration payloads via SQL Query matching Visual Mapping, previews with 0 HTTP calls, and preserves real JSON arrays through Field Mapper -> Loop -> HTTP', async () => {
+    const { applyMultiTableFieldMappings, FieldMapperConfigSchema } = await import('@api-ops/shared');
+
+    const requestsRows = [
+      { reference_id: 'REF-001', title: 'Access request' },
+      { reference_id: '00127', title: 'Zero-padded request' },
+      { reference_id: 'REF-EMPTY', title: 'Request without children' },
+    ];
+    const recipientsRows = [
+      { reference_id: 'REF-001', name: 'A', email: 'a@example.com' },
+      { reference_id: 'REF-001', name: 'B', email: 'b@example.com' },
+      { reference_id: 'REF-001', name: 'C', email: 'c@example.com' },
+      { reference_id: '00127', name: 'LeadZero', email: 'lz@example.com' },
+      { reference_id: 'REF-ORPHAN', name: 'Ghost', email: 'ghost@example.com' },
+    ];
+    const attachmentsRows = [
+      { reference_id: 'REF-001', file_name: 'request.pdf' },
+      { reference_id: 'REF-001', file_name: 'approval.pdf' },
+      { reference_id: '00127', file_name: 'id_00127.pdf' },
+    ];
+    const approversRows = [
+      { reference_id: 'REF-001', approver: 'Mgr1', level: '1' },
+      { reference_id: 'REF-001', approver: 'Dir2', level: '2' },
+    ];
+    const tagsRows = [
+      { reference_id: 'REF-001', tag: 'urgent' },
+      { reference_id: 'REF-001', tag: 'security' },
+      { reference_id: '00127', tag: 'legacy' },
+    ];
+
+    const sqlText = `
+      WITH rec AS (
+        SELECT
+          TRIM(reference_id) AS ref_key,
+          json_group_array(json_object('name', name, 'email', email)) AS recipients
+        FROM recipients
+        WHERE TRIM(COALESCE(reference_id, '')) <> ''
+        GROUP BY TRIM(reference_id)
+      ),
+      att AS (
+        SELECT
+          TRIM(reference_id) AS ref_key,
+          json_group_array(json_object('fileName', file_name)) AS attachments
+        FROM attachments
+        WHERE TRIM(COALESCE(reference_id, '')) <> ''
+        GROUP BY TRIM(reference_id)
+      ),
+      appv AS (
+        SELECT
+          TRIM(reference_id) AS ref_key,
+          json_group_array(json_object('approver', approver, 'level', level)) AS approvers
+        FROM approvers
+        WHERE TRIM(COALESCE(reference_id, '')) <> ''
+        GROUP BY TRIM(reference_id)
+      ),
+      tg AS (
+        SELECT
+          TRIM(reference_id) AS ref_key,
+          json_group_array(tag) AS tags
+        FROM tags
+        WHERE TRIM(COALESCE(reference_id, '')) <> ''
+        GROUP BY TRIM(reference_id)
+      )
+      SELECT
+        r.reference_id AS referenceId,
+        r.title AS title,
+        COALESCE(rec.recipients, json('[]')) AS recipients,
+        COALESCE(att.attachments, json('[]')) AS attachments,
+        COALESCE(appv.approvers, json('[]')) AS approvers,
+        COALESCE(tg.tags, json('[]')) AS tags
+      FROM requests r
+      LEFT JOIN rec ON rec.ref_key = TRIM(r.reference_id)
+      LEFT JOIN att ON att.ref_key = TRIM(r.reference_id)
+      LEFT JOIN appv ON appv.ref_key = TRIM(r.reference_id)
+      LEFT JOIN tg ON tg.ref_key = TRIM(r.reference_id)
+    `;
+
+    // 1. Compare Visual Mapping (Field Mapper) vs SQL Query on identical 5-CSV inputs
+    const visualCfg = FieldMapperConfigSchema.parse({
+      inputPorts: [
+        { id: 'p_req', label: 'Requests', color: 'emerald' },
+        { id: 'p_rec', label: 'Recipients', color: 'violet' },
+        { id: 'p_att', label: 'Attachments', color: 'sky' },
+        { id: 'p_appv', label: 'Approvers', color: 'amber' },
+        { id: 'p_tags', label: 'Tags', color: 'cyan' },
+      ],
+      primaryPortId: 'p_req',
+      primaryKeyColumn: 'reference_id',
+      targetFields: [
+        { path: 'referenceId', type: 'string', required: true, included: true },
+        { path: 'title', type: 'string', required: true, included: true },
+        {
+          path: 'recipients',
+          type: 'array',
+          included: true,
+          itemType: 'object',
+          itemFields: [
+            { path: 'name', type: 'string', included: true },
+            { path: 'email', type: 'string', included: true },
+          ],
+        },
+        {
+          path: 'attachments',
+          type: 'array',
+          included: true,
+          itemType: 'object',
+          itemFields: [{ path: 'fileName', type: 'string', included: true }],
+        },
+        {
+          path: 'approvers',
+          type: 'array',
+          included: true,
+          itemType: 'object',
+          itemFields: [
+            { path: 'approver', type: 'string', included: true },
+            { path: 'level', type: 'string', included: true },
+          ],
+        },
+        { path: 'tags', type: 'array', included: true, itemType: 'primitive' },
+      ],
+      mappings: [
+        { targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'reference_id' },
+        { targetPath: 'title', sourceMode: 'column', sourceColumn: 'title' },
+      ],
+      arrayMappings: [
+        {
+          targetPath: 'recipients',
+          childPortId: 'p_rec',
+          parentKeyColumn: 'reference_id',
+          childKeyColumn: 'reference_id',
+          emptyBehavior: 'empty_array',
+          itemMode: 'object',
+          itemMappings: [
+            { targetPath: 'name', sourceMode: 'column', sourceColumn: 'name' },
+            { targetPath: 'email', sourceMode: 'column', sourceColumn: 'email' },
+          ],
+        },
+        {
+          targetPath: 'attachments',
+          childPortId: 'p_att',
+          parentKeyColumn: 'reference_id',
+          childKeyColumn: 'reference_id',
+          emptyBehavior: 'empty_array',
+          itemMode: 'object',
+          itemMappings: [{ targetPath: 'fileName', sourceMode: 'column', sourceColumn: 'file_name' }],
+        },
+        {
+          targetPath: 'approvers',
+          childPortId: 'p_appv',
+          parentKeyColumn: 'reference_id',
+          childKeyColumn: 'reference_id',
+          emptyBehavior: 'empty_array',
+          itemMode: 'object',
+          itemMappings: [
+            { targetPath: 'approver', sourceMode: 'column', sourceColumn: 'approver' },
+            { targetPath: 'level', sourceMode: 'column', sourceColumn: 'level' },
+          ],
+        },
+        {
+          targetPath: 'tags',
+          childPortId: 'p_tags',
+          parentKeyColumn: 'reference_id',
+          childKeyColumn: 'reference_id',
+          emptyBehavior: 'empty_array',
+          itemMode: 'primitive',
+          primitiveRule: { targetPath: 'value', sourceMode: 'column', sourceColumn: 'tag' },
+        },
+      ],
+    });
+
+    const visualOut = applyMultiTableFieldMappings(
+      {
+        p_req: { portId: 'p_req', label: 'Requests', columns: ['reference_id', 'title'], rows: requestsRows },
+        p_rec: { portId: 'p_rec', label: 'Recipients', columns: ['reference_id', 'name', 'email'], rows: recipientsRows },
+        p_att: { portId: 'p_att', label: 'Attachments', columns: ['reference_id', 'file_name'], rows: attachmentsRows },
+        p_appv: { portId: 'p_appv', label: 'Approvers', columns: ['reference_id', 'approver', 'level'], rows: approversRows },
+        p_tags: { portId: 'p_tags', label: 'Tags', columns: ['reference_id', 'tag'], rows: tagsRows },
+      },
+      visualCfg
+    );
+
+    const beforeHttpCount = mockMigrationPayloads.length;
+
+    // 2. Preview via POST /api/sql/preview (zero HTTP calls!)
+    const previewRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/sql/preview',
+      payload: {
+        dialect: 'sqlite',
+        sql: sqlText,
+        primaryPortId: 'p_req',
+        primaryKeyColumn: 'reference_id',
+        tables: [
+          { portId: 'p_req', alias: 'requests', label: 'Requests', columns: ['reference_id', 'title'], rows: requestsRows },
+          { portId: 'p_rec', alias: 'recipients', label: 'Recipients', columns: ['reference_id', 'name', 'email'], rows: recipientsRows, joinKeyColumn: 'reference_id' },
+          { portId: 'p_att', alias: 'attachments', label: 'Attachments', columns: ['reference_id', 'file_name'], rows: attachmentsRows, joinKeyColumn: 'reference_id' },
+          { portId: 'p_appv', alias: 'approvers', label: 'Approvers', columns: ['reference_id', 'approver', 'level'], rows: approversRows, joinKeyColumn: 'reference_id' },
+          { portId: 'p_tags', alias: 'tags', label: 'Tags', columns: ['reference_id', 'tag'], rows: tagsRows, joinKeyColumn: 'reference_id' },
+        ],
+      },
+    });
+    expect(previewRes.statusCode).toBe(200);
+    const previewBody = previewRes.json() as {
+      items: Array<Record<string, unknown>>;
+      totalCount: number;
+      availableReferenceIds: string[];
+      diagnostics: {
+        payloadCount: number;
+        orphanChildRows: Array<{ key: string }>;
+        parentsWithoutChildren: Array<{ key: string; targetPath: string }>;
+      };
+    };
+
+    // Exact parity between Visual Mapping and SQL Query for all 3 payloads (including REF-001 3+2, 00127, and REF-EMPTY [])!
+    expect(previewBody.totalCount).toBe(3);
+    expect(previewBody.items).toEqual(visualOut.items);
+    expect(previewBody.items[0].recipients).toHaveLength(3);
+    expect(previewBody.items[0].attachments).toHaveLength(2);
+    expect(previewBody.items[1].referenceId).toBe('00127');
+    expect(previewBody.items[2].recipients).toEqual([]);
+    expect(previewBody.items[2].attachments).toEqual([]);
+    expect(previewBody.diagnostics.orphanChildRows.map((o) => o.key)).toEqual(['REF-ORPHAN']);
+    expect(previewBody.diagnostics.parentsWithoutChildren.some((p) => p.key === 'REF-EMPTY')).toBe(true);
+    expect(mockMigrationPayloads.length).toBe(beforeHttpCount); // 0 HTTP requests during preview
+
+    // 3. Build full 5-CSV workflow: 5 excel_inputs -> sql_query -> field_mapper -> loop -> http_request
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: '5-CSV SQL Query -> Field Mapper -> HTTP Migration',
+        graph: {
+          nodes: [
+            { id: 'ex_req', type: 'excel_input', position: { x: 0, y: 0 }, data: { label: 'Requests', config: { columns: ['reference_id', 'title'], rows: requestsRows } } },
+            { id: 'ex_rec', type: 'excel_input', position: { x: 0, y: 120 }, data: { label: 'Recipients', config: { columns: ['reference_id', 'name', 'email'], rows: recipientsRows } } },
+            { id: 'ex_att', type: 'excel_input', position: { x: 0, y: 240 }, data: { label: 'Attachments', config: { columns: ['reference_id', 'file_name'], rows: attachmentsRows } } },
+            { id: 'ex_appv', type: 'excel_input', position: { x: 0, y: 360 }, data: { label: 'Approvers', config: { columns: ['reference_id', 'approver', 'level'], rows: approversRows } } },
+            { id: 'ex_tags', type: 'excel_input', position: { x: 0, y: 480 }, data: { label: 'Tags', config: { columns: ['reference_id', 'tag'], rows: tagsRows } } },
+            {
+              id: 'sql_join',
+              type: 'sql_query',
+              position: { x: 320, y: 200 },
+              data: {
+                label: 'Join 5 CSVs SQL',
+                config: {
+                  dialect: 'sqlite',
+                  inputPorts: [
+                    { id: 'p_req', alias: 'requests', label: 'Requests', color: 'emerald' },
+                    { id: 'p_rec', alias: 'recipients', label: 'Recipients', color: 'cyan', joinKeyColumn: 'reference_id' },
+                    { id: 'p_att', alias: 'attachments', label: 'Attachments', color: 'sky', joinKeyColumn: 'reference_id' },
+                    { id: 'p_appv', alias: 'approvers', label: 'Approvers', color: 'amber', joinKeyColumn: 'reference_id' },
+                    { id: 'p_tags', alias: 'tags', label: 'Tags', color: 'violet', joinKeyColumn: 'reference_id' },
+                  ],
+                  primaryPortId: 'p_req',
+                  primaryKeyColumn: 'reference_id',
+                  failOnKeyErrors: true,
+                  failOnOrphanChildRows: false,
+                  parseJsonColumns: true,
+                  omitNullFields: false,
+                  sql: sqlText,
+                },
+              },
+            },
+            {
+              id: 'fm_shape',
+              type: 'field_mapper',
+              position: { x: 640, y: 200 },
+              data: {
+                label: 'Shape Final Payload',
+                config: {
+                  targetFields: [
+                    { path: 'referenceId', type: 'string', required: true, included: true },
+                    { path: 'title', type: 'string', required: true, included: true },
+                    { path: 'recipients', type: 'array', included: true },
+                    { path: 'attachments', type: 'array', included: true },
+                    { path: 'approvers', type: 'array', included: true },
+                    { path: 'tags', type: 'array', included: true },
+                  ],
+                  mappings: [
+                    { targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'referenceId', transforms: { trim: true, caseMode: 'none', castType: 'string', lookupTable: [] } },
+                    { targetPath: 'title', sourceMode: 'column', sourceColumn: 'title', transforms: { trim: true, caseMode: 'none', castType: 'none', lookupTable: [] } },
+                    { targetPath: 'recipients', sourceMode: 'column', sourceColumn: 'recipients', transforms: { trim: false, caseMode: 'none', castType: 'array', lookupTable: [] } },
+                    { targetPath: 'attachments', sourceMode: 'column', sourceColumn: 'attachments', transforms: { trim: false, caseMode: 'none', castType: 'array', lookupTable: [] } },
+                    { targetPath: 'approvers', sourceMode: 'column', sourceColumn: 'approvers', transforms: { trim: false, caseMode: 'none', castType: 'json', lookupTable: [] } },
+                    { targetPath: 'tags', sourceMode: 'column', sourceColumn: 'tags', transforms: { trim: false, caseMode: 'none', castType: 'none', lookupTable: [] } },
+                  ],
+                },
+              },
+            },
+            { id: 'loop_mig', type: 'loop', position: { x: 940, y: 200 }, data: { label: 'Loop Payloads', config: { sourceExpression: '', concurrency: 1, delayMs: 0, continueOnError: true } } },
+            {
+              id: 'http_mig',
+              type: 'http_request',
+              position: { x: 1220, y: 200 },
+              data: {
+                label: 'POST Migration',
+                config: {
+                  connectionId: DEMO_CONNECTION_ID,
+                  method: 'POST',
+                  path: '/api/v1/migration/requests',
+                  bodyMode: 'mapped',
+                  bodyExpression: '{{input}}',
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'es1', source: 'ex_req', target: 'sql_join', targetHandle: 'p_req' },
+            { id: 'es2', source: 'ex_rec', target: 'sql_join', targetHandle: 'p_rec' },
+            { id: 'es3', source: 'ex_att', target: 'sql_join', targetHandle: 'p_att' },
+            { id: 'es4', source: 'ex_appv', target: 'sql_join', targetHandle: 'p_appv' },
+            { id: 'es5', source: 'ex_tags', target: 'sql_join', targetHandle: 'p_tags' },
+            { id: 'es6', source: 'sql_join', target: 'fm_shape' },
+            { id: 'es7', source: 'fm_shape', target: 'loop_mig' },
+            { id: 'es8', source: 'loop_mig', sourceHandle: 'item', target: 'http_mig' },
+          ],
+        },
+      },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    // 4. Test MCP tool preview_sql_query filtered by Reference ID = 'REF-001' (0 HTTP requests)
+    const mcpSettings = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = mcpSettings.json().token as string;
+    const mcpPreview = await backend.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'sql-preview-1',
+        method: 'tools/call',
+        params: {
+          name: 'preview_sql_query',
+          arguments: { workflowId: wfId, referenceId: 'REF-001' },
+        },
+      },
+    });
+    expect(mcpPreview.statusCode).toBe(200);
+    expect(mcpPreview.json().result.isError).toBe(false);
+    const mcpData = JSON.parse(mcpPreview.json().result.content[0].text) as {
+      totalPayloads: number;
+      returnedCount: number;
+      items: Array<{ referenceId: string; recipients: unknown[]; attachments: unknown[] }>;
+      diagnostics: { orphanChildRows: Array<{ key: string }> };
+    };
+    expect(mcpData.totalPayloads).toBe(3);
+    expect(mcpData.returnedCount).toBe(1);
+    expect(mcpData.items[0].referenceId).toBe('REF-001');
+    expect(mcpData.items[0].recipients).toHaveLength(3);
+    expect(mcpData.items[0].attachments).toHaveLength(2);
+    expect(mcpData.diagnostics.orphanChildRows).toHaveLength(1);
+    expect(mockMigrationPayloads.length).toBe(beforeHttpCount); // Still 0 HTTP requests!
+
+    // 5. Execute workflow end-to-end and verify real JSON arrays reached HTTP server!
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const detail = (await waitForExecutionDone(runRes.json().execution.id)) as {
+      status: string;
+      successCount: number;
+      failedCount: number;
+    };
+    expect(detail.status).toBe('completed');
+    expect(detail.successCount).toBe(3);
+    expect(detail.failedCount).toBe(0);
+
+    const received = mockMigrationPayloads.slice(beforeHttpCount);
+    expect(received).toHaveLength(3);
+    const ref001 = received.find((p) => p.referenceId === 'REF-001')!;
+    expect(Array.isArray(ref001.recipients)).toBe(true);
+    expect((ref001.recipients as unknown[]).length).toBe(3);
+    expect(Array.isArray(ref001.attachments)).toBe(true);
+    expect((ref001.attachments as unknown[]).length).toBe(2);
+    expect((ref001.approvers as unknown[]).length).toBe(2);
+    expect(ref001.tags).toEqual(['urgent', 'security']);
+
+    const ref00127 = received.find((p) => p.referenceId === '00127')!;
+    expect(ref00127.referenceId).toBe('00127');
+    expect(Array.isArray(ref00127.recipients)).toBe(true);
+    expect((ref00127.recipients as unknown[]).length).toBe(1);
+
+    const refEmpty = received.find((p) => p.referenceId === 'REF-EMPTY')!;
+    expect(refEmpty.recipients).toEqual([]);
+    expect(refEmpty.attachments).toEqual([]);
+
+    // 6. Strict key validation fails execution when primary CSV has duplicate or empty key
+    const dupWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'SQL Duplicate Key Failure Test',
+        graph: {
+          nodes: [
+            {
+              id: 'ex_dup',
+              type: 'excel_input',
+              position: { x: 0, y: 0 },
+              data: {
+                label: 'Requests',
+                config: {
+                  columns: ['reference_id', 'title'],
+                  rows: [
+                    { reference_id: '00127', title: 'Row 1' },
+                    { reference_id: '00127', title: 'Row 2 dup' },
+                    { reference_id: '', title: 'Row 3 empty' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'sql_strict',
+              type: 'sql_query',
+              position: { x: 260, y: 0 },
+              data: {
+                label: 'Strict SQL',
+                config: {
+                  dialect: 'sqlite',
+                  inputPorts: [{ id: 'p_req', alias: 'requests', label: 'Requests', color: 'emerald' }],
+                  primaryPortId: 'p_req',
+                  primaryKeyColumn: 'reference_id',
+                  failOnKeyErrors: true,
+                  sql: 'SELECT reference_id, title FROM requests',
+                },
+              },
+            },
+          ],
+          edges: [{ id: 'ed1', source: 'ex_dup', target: 'sql_strict', targetHandle: 'p_req' }],
+        },
+      },
+    });
+    const dupRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: dupWf.json().item.id, env: 'DEV', mode: 'full' },
+    });
+    expect(dupRun.statusCode).toBe(202);
+    const dupDetail = (await waitForExecutionDone(dupRun.json().execution.id)) as {
+      status: string;
+      error?: string | null;
+    };
+    expect(dupDetail.status).toBe('failed');
+    expect(dupDetail.error).toContain('key validation failed');
   });
 });

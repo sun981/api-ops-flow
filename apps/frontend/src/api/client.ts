@@ -28,6 +28,9 @@ import type {
   Project,
   ProjectColor,
   ReviewStatus,
+  SqlQueryConfig,
+  SqlQueryPreviewResult,
+  SqlTableInput,
   TargetField,
   UploadedFileMeta,
   UserAccount,
@@ -531,6 +534,34 @@ export const api = {
     return apiFetch('/api/code/test', {
       method: 'POST',
       body: JSON.stringify(params),
+    });
+  },
+
+  async previewSqlQuery(params: {
+    config: SqlQueryConfig;
+    tables: SqlTableInput[];
+    referenceId?: string | null;
+    limit?: number;
+  }): Promise<SqlQueryPreviewResult> {
+    return apiFetch('/api/sql/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        dialect: params.config.dialect,
+        sql: params.config.sql,
+        tables: params.tables,
+        inputPorts: params.config.inputPorts,
+        primaryPortId: params.config.primaryPortId,
+        primaryKeyColumn: params.config.primaryKeyColumn,
+        outputKeyColumn: params.config.outputKeyColumn,
+        failOnKeyErrors: params.config.failOnKeyErrors,
+        failOnOrphanChildRows: params.config.failOnOrphanChildRows,
+        parseJsonColumns: params.config.parseJsonColumns,
+        omitNullFields: params.config.omitNullFields,
+        timeoutMs: params.config.timeoutMs,
+        maxRows: params.config.maxRows,
+        referenceId: params.referenceId ?? null,
+        limit: params.limit ?? 50,
+      }),
     });
   },
 

@@ -11,6 +11,7 @@ import {
   type VariableSuggestion,
 } from './expression.js';
 import { analyzeLoopScopes, type LoopScopeInfo } from './loopScope.js';
+import { inferSqlSelectAliases } from './sqlQueryUtils.js';
 import type {
   ComponentInputConfig,
   ComponentPort,
@@ -21,6 +22,7 @@ import type {
   MergeConfig,
   NodeType,
   SetFieldsConfig,
+  SqlQueryConfig,
 } from './types.js';
 
 export interface UpstreamGraphNode {
@@ -302,7 +304,7 @@ export function deriveFlowOutput(
         (Array.isArray(obj.items) ? obj.items[0] : undefined) ??
         nodeOutput;
     }
-    if (nodeType === 'field_mapper') {
+    if (nodeType === 'field_mapper' || nodeType === 'sql_query') {
       if (opts?.insideLoop) {
         return obj.item ?? (Array.isArray(obj.items) ? obj.items[0] : undefined) ?? nodeOutput;
       }
@@ -437,6 +439,24 @@ export function inferStaticNodeOutput(node: UpstreamGraphNode): unknown {
         item: sampleObj,
         items: [sampleObj],
         rows: [sampleObj],
+      };
+    }
+
+    case 'sql_query': {
+      const cfg = node.config as Partial<SqlQueryConfig>;
+      const aliases = inferSqlSelectAliases(cfg.sql ?? '');
+      if (aliases.length === 0) return undefined;
+      const sampleObj: Record<string, unknown> = {};
+      for (const col of aliases) {
+        sampleObj[col] = `(${col})`;
+      }
+      return {
+        ...sampleObj,
+        item: sampleObj,
+        items: [sampleObj],
+        rows: [sampleObj],
+        columns: aliases,
+        rowCount: 1,
       };
     }
 
@@ -743,6 +763,35 @@ function buildFallbackSuggestionsForNode(node: UpstreamGraphNode): VariableSugge
             expression: `{{${id}.ports.in}}`,
             samplePreview: 'Data wired into port "in"',
             valueType: 'object',
+          },
+        ],
+        id,
+        label
+      );
+
+    case 'sql_query':
+      return tagSuggestions(
+        [
+          {
+            path: `${id}.items`,
+            fieldPath: 'items',
+            expression: `{{${id}.items}}`,
+            samplePreview: 'SQL query output rows array (JSON arrays/objects preserved)',
+            valueType: 'array',
+          },
+          {
+            path: `${id}.item`,
+            fieldPath: 'item',
+            expression: `{{${id}.item}}`,
+            samplePreview: 'First SQL output row',
+            valueType: 'object',
+          },
+          {
+            path: `${id}.rowCount`,
+            fieldPath: 'rowCount',
+            expression: `{{${id}.rowCount}}`,
+            samplePreview: 'Total rows returned by SQL query',
+            valueType: 'number',
           },
         ],
         id,

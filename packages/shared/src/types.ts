@@ -56,6 +56,7 @@ export const NodeTypeSchema = z.enum([
   'excel_input',
   'manual_form',
   'field_mapper',
+  'sql_query',
   'code',
   'custom_node',
   'loop',
@@ -236,6 +237,41 @@ export const FieldMapperConfigSchema = z.object({
   presetId: z.string().optional(),
 });
 export type FieldMapperConfig = z.infer<typeof FieldMapperConfigSchema>;
+
+// 3a. SQL Query Node (Sandboxed In-Memory Multi-CSV SQL Join & JSON Array Aggregation)
+export const SqlQueryDialectSchema = z.enum(['sqlite']);
+export type SqlQueryDialect = z.infer<typeof SqlQueryDialectSchema>;
+
+export const SqlQueryInputPortSchema = z.object({
+  id: z.string().min(1),
+  alias: z.string().min(1),
+  label: z.string().default(''),
+  description: z.string().default(''),
+  color: z.string().default('cyan'),
+  joinKeyColumn: z.string().optional(),
+});
+export type SqlQueryInputPort = z.infer<typeof SqlQueryInputPortSchema>;
+
+export const DEFAULT_SQL_QUERY = `-- Read-only in-memory SQLite 3 (JSON1 enabled: json_group_array, json_object, json)
+-- Tip: Aggregate each child table by key in a CTE BEFORE LEFT JOINing to the primary table.
+SELECT *
+FROM requests`;
+
+export const SqlQueryConfigSchema = z.object({
+  dialect: SqlQueryDialectSchema.default('sqlite'),
+  inputPorts: z.array(SqlQueryInputPortSchema).default([]),
+  primaryPortId: z.string().optional(),
+  primaryKeyColumn: z.string().optional(),
+  outputKeyColumn: z.string().optional(),
+  failOnKeyErrors: z.boolean().default(true),
+  failOnOrphanChildRows: z.boolean().default(false),
+  sql: z.string().default(DEFAULT_SQL_QUERY),
+  parseJsonColumns: z.boolean().default(true),
+  omitNullFields: z.boolean().default(false),
+  timeoutMs: z.number().int().min(500).max(30000).default(5000),
+  maxRows: z.number().int().min(1).max(50000).default(10000),
+});
+export type SqlQueryConfig = z.infer<typeof SqlQueryConfigSchema>;
 
 // 3b. Code Node (JavaScript / Python)
 export const CodeLanguageSchema = z.enum(['javascript', 'python']);
@@ -652,6 +688,7 @@ export type NodeConfigMap = {
   excel_input: ExcelInputConfig;
   manual_form: ManualFormConfig;
   field_mapper: FieldMapperConfig;
+  sql_query: SqlQueryConfig;
   code: CodeNodeConfig;
   custom_node: CustomNodeInstanceConfig;
   loop: LoopConfig;
@@ -1255,6 +1292,8 @@ export function createDefaultNodeConfig(type: NodeType): Record<string, unknown>
       return ManualFormConfigSchema.parse({});
     case 'field_mapper':
       return FieldMapperConfigSchema.parse({});
+    case 'sql_query':
+      return SqlQueryConfigSchema.parse({});
     case 'code':
       return CodeNodeConfigSchema.parse({});
     case 'custom_node':

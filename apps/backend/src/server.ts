@@ -15,6 +15,7 @@ import { registerExcelRoutes } from './routes/excel.js';
 import { registerFileRoutes } from './routes/files.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import { registerCodeRoutes } from './routes/code.js';
+import { registerSqlRoutes } from './routes/sql.js';
 import { registerCustomNodeRoutes } from './routes/customNodes.js';
 import { registerWikiRoutes } from './routes/wiki.js';
 import { registerMcpRoutes } from './routes/mcp.js';
@@ -102,6 +103,7 @@ export async function buildApp(options?: {
   registerFileRoutes(app, dbCtx);
   registerExecutionRoutes(app, dbCtx);
   registerCodeRoutes(app);
+  registerSqlRoutes(app);
   registerCustomNodeRoutes(app, dbCtx);
   registerWikiRoutes(app, dbCtx);
   registerMcpRoutes(app, dbCtx);
