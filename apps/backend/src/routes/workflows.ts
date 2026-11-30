@@ -43,6 +43,14 @@ import {
   listWorkflowNodeComments,
   updateWorkflowNodeComment,
 } from '../services/nodeCommentService.js';
+import {
+  computeApprovalFingerprint,
+  decideWorkflowChangeDraft,
+  getWorkflowChangeDraftById,
+  listWorkflowChangeDrafts,
+  runDraftTracePreview,
+  submitWorkflowChangeDraft,
+} from '../services/draftReviewService.js';
 
 const CreateWorkflowSchema = z.object({
   name: z.string().min(1),
@@ -94,6 +102,9 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
     defaultEnv: row.defaultEnv as EnvType,
     reviewStatus: (row.reviewStatus || 'approved') as ReviewStatus,
     reviewNote: row.reviewNote || '',
+    approvedFingerprint: row.approvedFingerprint ?? null,
+    approvedBy: row.approvedBy ?? null,
+    approvedAt: row.approvedAt ?? null,
     createdBy: row.createdBy,
     scheduleEnabled: Boolean(row.scheduleEnabled),
     scheduleCron: row.scheduleCron || '',
@@ -258,12 +269,33 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       .safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
 
+    const now = new Date().toISOString();
+    const actor = req.currentUser?.username ?? 'human';
+    let approvedFingerprint: string | null = existing.approvedFingerprint ?? null;
+    let approvedBy: string | null = existing.approvedBy ?? null;
+    let approvedAt: string | null = existing.approvedAt ?? null;
+
+    if (parsed.data.status === 'approved') {
+      const fp = await computeApprovalFingerprint(ctx, {
+        name: existing.name,
+        description: existing.description,
+        defaultEnv: (existing.defaultEnv || 'DEV') as EnvType,
+        graph: JSON.parse(existing.graphJson) as WorkflowGraph,
+      });
+      approvedFingerprint = fp.combined;
+      approvedBy = actor;
+      approvedAt = now;
+    }
+
     await ctx.db
       .update(workflows)
       .set({
         reviewStatus: parsed.data.status,
         reviewNote: parsed.data.reviewNote,
-        updatedAt: new Date().toISOString(),
+        approvedFingerprint,
+        approvedBy,
+        approvedAt,
+        updatedAt: now,
       })
       .where(eq(workflows.id, id))
       .run();
@@ -273,7 +305,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       name: existing.name,
       graph: JSON.parse(existing.graphJson) as WorkflowGraph,
       changeSummary: `Review status → ${parsed.data.status}${parsed.data.reviewNote ? `: ${parsed.data.reviewNote}` : ''}`,
-      createdBy: req.currentUser?.username ?? 'human',
+      createdBy: actor,
     });
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
@@ -849,6 +881,108 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const ok = await deleteWorkflowNodeComment(ctx, id, commentId);
     if (!ok) return reply.code(404).send({ error: 'Comment not found' });
     return { ok: true };
+  });
+
+  // =========================================================================
+  // Review AI Changes: Separate Drafts, Secret-Safe Diff, Trace Preview & Decisions
+  // =========================================================================
+  app.get('/api/workflows/:id/drafts', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (!existing) return reply.code(404).send({ error: 'Workflow not found' });
+    const items = await listWorkflowChangeDrafts(ctx, id);
+    return { items };
+  });
+
+  app.post('/api/workflows/:id/drafts', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = z
+      .object({
+        draftId: z.string().optional(),
+        name: z.string().min(1).optional(),
+        description: z.string().optional(),
+        defaultEnv: EnvTypeSchema.optional(),
+        graph: WorkflowGraphSchema,
+        aiSummary: z.string().optional().default(''),
+        createdBy: z.string().optional(),
+        actorType: z.enum(['human', 'agent']).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const draft = await submitWorkflowChangeDraft(ctx, {
+        workflowId: id,
+        ...parsed.data,
+        createdBy: parsed.data.createdBy ?? req.currentUser?.username ?? 'human',
+        actorType: parsed.data.actorType ?? 'human',
+      });
+      return reply.code(201).send({ item: draft });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/workflows/:id/drafts/:draftId', async (req, reply) => {
+    const { id, draftId } = req.params as { id: string; draftId: string };
+    const draft = await getWorkflowChangeDraftById(ctx, id, draftId);
+    if (!draft) return reply.code(404).send({ error: 'Draft not found' });
+    return { item: draft };
+  });
+
+  app.post('/api/workflows/:id/drafts/:draftId/preview', async (req, reply) => {
+    const { id, draftId } = req.params as { id: string; draftId: string };
+    const parsed = z
+      .object({
+        referenceId: z.string().nullable().optional(),
+        env: EnvTypeSchema.optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const preview = await runDraftTracePreview(ctx, {
+        workflowId: id,
+        draftId,
+        referenceId: parsed.data.referenceId ?? null,
+        env: parsed.data.env,
+      });
+      return preview;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/workflows/:id/drafts/:draftId/decision', async (req, reply) => {
+    const { id, draftId } = req.params as { id: string; draftId: string };
+    const parsed = z
+      .object({
+        decision: z.enum(['approved', 'changes_requested']),
+        note: z.string().optional().default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const res = await decideWorkflowChangeDraft(ctx, {
+        workflowId: id,
+        draftId,
+        decision: parsed.data.decision,
+        note: parsed.data.note,
+        actor: req.currentUser?.username ?? 'human',
+      });
+      const updatedWf = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+      return {
+        item: res.draft,
+        workflow: updatedWf ? rowToWorkflow(updatedWf) : undefined,
+        appliedVersionNumber: res.appliedVersionNumber,
+      };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post('/api/workflows/:id/duplicate', async (req, reply) => {

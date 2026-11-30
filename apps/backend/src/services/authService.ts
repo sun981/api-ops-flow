@@ -342,7 +342,7 @@ export function checkRbacPermission(
 
   // Approval/review routes are Admin-only
   if (
-    (cleanPath.endsWith('/review') && m === 'POST') &&
+    ((cleanPath.endsWith('/review') || cleanPath.endsWith('/decision')) && m === 'POST') &&
     (cleanPath.startsWith('/api/workflows/') || cleanPath.startsWith('/api/custom-nodes/'))
   ) {
     return 'Admin role required to approve or reject workflows and custom nodes';
@@ -366,6 +366,7 @@ export function checkRbacPermission(
     cleanPath.startsWith('/api/executions') ||
     cleanPath.startsWith('/api/excel') ||
     (m === 'POST' && cleanPath === '/api/sql/preview') ||
+    (m === 'POST' && /^\/api\/workflows\/[^/]+\/drafts\/[^/]+\/preview$/.test(cleanPath)) ||
     (m === 'POST' && cleanPath === '/api/files') ||
     ((m === 'POST' || m === 'PATCH') && /^\/api\/workflows\/[^/]+\/comments(\/[^/]+)?$/.test(cleanPath))
   ) {

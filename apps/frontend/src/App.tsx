@@ -97,6 +97,7 @@ import {
   type WikiPage as WikiPageModel,
   type WikiShelf,
   type Workflow,
+  type WorkflowChangeDraft,
   type WorkflowGraph,
   type WorkflowNodeComment,
 } from '@api-ops/shared';
@@ -154,6 +155,9 @@ const DryRunPreviewModal = lazy(() =>
 );
 const WorkflowHistoryModal = lazy(() =>
   import('./components/WorkflowHistoryModal').then((m) => ({ default: m.WorkflowHistoryModal }))
+);
+const ReviewChangesModal = lazy(() =>
+  import('./components/ReviewChangesModal').then((m) => ({ default: m.ReviewChangesModal }))
 );
 const WorkflowAutomationModal = lazy(() =>
   import('./components/WorkflowAutomationModal').then((m) => ({
@@ -692,6 +696,9 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [workflowDrafts, setWorkflowDrafts] = useState<WorkflowChangeDraft[]>([]);
+  const [showReviewChangesModal, setShowReviewChangesModal] = useState(false);
+  const [activeReviewDraftId, setActiveReviewDraftId] = useState<string | null>(null);
   const [showAutomationModal, setShowAutomationModal] = useState(false);
   const [showDryRunModal, setShowDryRunModal] = useState(false);
   const [dryRunItems, setDryRunItems] = useState<ExecutionItemLog[]>([]);
@@ -1017,9 +1024,23 @@ export default function App() {
     }
   }, []);
 
+  const refreshWorkflowDrafts = useCallback(async (workflowId: string | null) => {
+    if (!workflowId) {
+      setWorkflowDrafts([]);
+      return;
+    }
+    try {
+      const items = await api.listWorkflowDrafts(workflowId);
+      setWorkflowDrafts(items);
+    } catch {
+      // Ignore transient load error
+    }
+  }, []);
+
   useEffect(() => {
     void refreshWorkflowComments(activeWorkflowId);
-  }, [activeWorkflowId, refreshWorkflowComments]);
+    void refreshWorkflowDrafts(activeWorkflowId);
+  }, [activeWorkflowId, refreshWorkflowComments, refreshWorkflowDrafts]);
 
   const loadWorkflowIntoCanvas = useCallback(
     (wf: Workflow, opts?: { skipHydration?: boolean }) => {
@@ -1610,6 +1631,7 @@ export default function App() {
           showImportModal ||
           showExportModal ||
           showHistoryModal ||
+          showReviewChangesModal ||
           showAutomationModal ||
           pendingProdRun ||
           (!activeWorkflowId && !editingComponent)
@@ -1701,6 +1723,7 @@ export default function App() {
     showExportModal,
     showGroupModal,
     showHistoryModal,
+    showReviewChangesModal,
     showImportModal,
     showToast,
   ]);
@@ -4061,8 +4084,72 @@ export default function App() {
         );
       })()}
 
+      {/* Separate AI Change Draft Review Banner (non-destructive review before applying) */}
+      {pageTab === 'canvas' &&
+        activeWorkflowObj &&
+        (() => {
+          const openDraft = workflowDrafts.find(
+            (d) =>
+              d.status === 'pending_review' ||
+              d.status === 'needs_re_review' ||
+              d.status === 'changes_requested'
+          );
+          if (!openDraft) return null;
+          const isProdEsc = Boolean(
+            openDraft.diff?.envChange.isProdEscalation ||
+              openDraft.diff?.riskAlerts.some((a) => a.code === 'connection_prod_escalation')
+          );
+          const isInvalidated = openDraft.status === 'needs_re_review';
+          return (
+            <div
+              className={`flex shrink-0 flex-wrap items-center justify-between gap-3 border-b px-4 py-1.5 text-xs ${
+                isProdEsc || isInvalidated
+                  ? 'border-rose-500/50 bg-rose-950/70 text-rose-100'
+                  : 'border-amber-500/45 bg-amber-950/60 text-amber-100'
+              }`}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Bot className="h-4 w-4 shrink-0 text-amber-300" />
+                <div className="min-w-0 truncate">
+                  <strong>
+                    {isInvalidated
+                      ? `AI Draft Rev #${openDraft.draftRevision} (Re-Review Required):`
+                      : openDraft.status === 'changes_requested'
+                        ? `AI Draft Rev #${openDraft.draftRevision} (Changes Requested):`
+                        : `AI Change Draft Rev #${openDraft.draftRevision} Ready for Review:`}
+                  </strong>{' '}
+                  {isProdEsc && (
+                    <span className="mr-1.5 rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                      PROD ESCALATION
+                    </span>
+                  )}
+                  <span className="opacity-90">
+                    {openDraft.aiSummary || 'Active workflow is untouched until you review & approve.'}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveReviewDraftId(openDraft.id);
+                  setShowReviewChangesModal(true);
+                }}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1 text-[11px] font-extrabold text-slate-950 shadow transition hover:bg-amber-300"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Review AI Changes
+              </button>
+            </div>
+          );
+        })()}
+
       {/* AI Draft Workflow Human Review Banner */}
-      {pageTab === 'canvas' && activeWorkflowObj && activeWorkflowObj.reviewStatus === 'pending_review' && (
+      {pageTab === 'canvas' &&
+        activeWorkflowObj &&
+        activeWorkflowObj.reviewStatus === 'pending_review' &&
+        !workflowDrafts.some(
+          (d) => d.status === 'pending_review' || d.status === 'needs_re_review'
+        ) && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-950/60 px-4 py-1.5 text-xs text-amber-200">
           <div className="flex items-center gap-2">
             <Bot className="h-4 w-4 text-amber-400" />
@@ -5005,6 +5092,38 @@ export default function App() {
                       <MessageSquare className="h-3 w-3 text-sky-400" />
                       Notes
                     </button>
+                    {workflowDrafts.length > 0 && (() => {
+                      const pendingCount = workflowDrafts.filter(
+                        (d) => d.status === 'pending_review' || d.status === 'needs_re_review'
+                      ).length;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveReviewDraftId(workflowDrafts[0]?.id ?? null);
+                            setShowReviewChangesModal(true);
+                          }}
+                          title="Review AI Changes (Canvas Diff, Zero-HTTP Evidence Trace & Decision History)"
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                            pendingCount > 0
+                              ? 'border-amber-500/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                              : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                          }`}
+                        >
+                          <Bot className="h-3 w-3 text-amber-400" />
+                          Review AI
+                          <span
+                            className={`rounded-full px-1.5 py-0.2 font-mono text-[9.5px] font-bold ${
+                              pendingCount > 0
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'bg-slate-800 text-slate-300'
+                            }`}
+                          >
+                            {pendingCount > 0 ? pendingCount : workflowDrafts.length}
+                          </span>
+                        </button>
+                      );
+                    })()}
                     <button
                       type="button"
                       onClick={() => setShowHistoryModal(true)}
@@ -5855,6 +5974,25 @@ export default function App() {
             loadWorkflowIntoCanvas(restoredWf);
             showToast('Workflow rolled back cleanly');
           }}
+        />
+
+        <ReviewChangesModal
+          open={showReviewChangesModal}
+          workflowId={activeWorkflowId}
+          workflowName={workflowName}
+          drafts={workflowDrafts}
+          initialDraftId={activeReviewDraftId}
+          canApprove={!authEnabled || currentUser?.role === 'admin'}
+          onDraftsChanged={async () => {
+            await refreshWorkflowDrafts(activeWorkflowId);
+            await refreshCustomAndWorkflows();
+          }}
+          onWorkflowUpdated={(updatedWf) => {
+            setWorkflows((prev) => prev.map((w) => (w.id === updatedWf.id ? updatedWf : w)));
+            loadWorkflowIntoCanvas(updatedWf);
+          }}
+          onNotify={showToast}
+          onClose={() => setShowReviewChangesModal(false)}
         />
 
         <WorkflowAutomationModal

@@ -330,6 +330,43 @@ function initTables(sqlite: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS workflow_change_drafts (
+      id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending_review',
+      draft_revision INTEGER NOT NULL DEFAULT 1,
+      base_version_number INTEGER NOT NULL DEFAULT 1,
+      ai_summary TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'mcp-agent',
+      base_snapshot_json TEXT NOT NULL,
+      draft_snapshot_json TEXT NOT NULL,
+      approval_fingerprint TEXT NOT NULL DEFAULT '',
+      approved_fingerprint TEXT,
+      approved_revision INTEGER,
+      approved_by TEXT,
+      approved_at TEXT,
+      approved_workflow_version_id TEXT,
+      last_decision_note TEXT NOT NULL DEFAULT '',
+      last_decided_by TEXT,
+      last_decided_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_review_decisions (
+      id TEXT PRIMARY KEY,
+      draft_id TEXT NOT NULL REFERENCES workflow_change_drafts(id) ON DELETE CASCADE,
+      workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+      draft_revision INTEGER NOT NULL,
+      decision TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      actor_type TEXT NOT NULL DEFAULT 'human',
+      note TEXT NOT NULL DEFAULT '',
+      approval_fingerprint TEXT NOT NULL DEFAULT '',
+      target_env TEXT NOT NULL DEFAULT 'DEV',
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_started ON executions(started_at DESC);
@@ -340,6 +377,8 @@ function initTables(sqlite: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_wiki_pages_shelf ON wiki_pages(shelf_id, section, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_wiki_revisions_page ON wiki_page_revisions(page_id, revision_number DESC);
     CREATE INDEX IF NOT EXISTS idx_node_comments_wf_node ON workflow_node_comments(workflow_id, node_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_workflow_drafts_wf ON workflow_change_drafts(workflow_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_workflow_review_decisions_draft ON workflow_review_decisions(draft_id, created_at DESC);
   `);
 
   // Safe idempotent migrations for existing SQLite databases
@@ -347,6 +386,9 @@ function initTables(sqlite: DatabaseSync): void {
   sqlite.exec('CREATE INDEX IF NOT EXISTS idx_workflows_project ON workflows(project_id);');
   ensureColumn(sqlite, 'workflows', 'review_status', "TEXT NOT NULL DEFAULT 'approved'");
   ensureColumn(sqlite, 'workflows', 'review_note', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(sqlite, 'workflows', 'approved_fingerprint', 'TEXT');
+  ensureColumn(sqlite, 'workflows', 'approved_by', 'TEXT');
+  ensureColumn(sqlite, 'workflows', 'approved_at', 'TEXT');
   ensureColumn(sqlite, 'workflows', 'schedule_enabled', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(sqlite, 'workflows', 'schedule_cron', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(sqlite, 'workflows', 'webhook_enabled', 'INTEGER NOT NULL DEFAULT 0');

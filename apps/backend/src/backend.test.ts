@@ -4274,4 +4274,486 @@ describe('@api-ops/backend E2E integration', () => {
     expect(dupDetail.status).toBe('failed');
     expect(dupDetail.error).toContain('key validation failed');
   });
+
+  it('supports Issue #3 Review AI Changes end-to-end: separate drafts, canvas diff, 0-HTTP Reference ID trace (3+2 arrays), PROD escalation, secret masking, Request Changes, Approve (no auto-run), approval invalidation & refresh persistence', async () => {
+    // Setup a separate PROD-named connection containing a real secret header to verify secret masking & connection-only PROD escalation
+    const createProdConn = await backend.app.inject({
+      method: 'POST',
+      url: '/api/connections',
+      payload: {
+        name: 'ERP PROD Gateway',
+        description: 'Production target',
+        kind: 'http',
+        envs: {
+          DEV: {
+            baseUrl: `http://127.0.0.1:${mockPort}`,
+            headers: [{ key: 'X-API-Key', value: 'top-secret-prod-9988', isSecret: true, enabled: true }],
+          },
+          UAT: {
+            baseUrl: `http://127.0.0.1:${mockPort}`,
+            headers: [{ key: 'X-API-Key', value: 'top-secret-prod-9988', isSecret: true, enabled: true }],
+          },
+          PROD: {
+            baseUrl: 'https://prod.erp-gateway.internal',
+            headers: [{ key: 'X-API-Key', value: 'top-secret-prod-9988', isSecret: true, enabled: true }],
+          },
+        },
+      },
+    });
+    expect(createProdConn.statusCode).toBe(201);
+    const prodConnId = createProdConn.json().item.id as string;
+
+    // 1. Create active base workflow (UAT) with Issue #2 migration data (REF-001: 3 recipients, 2 attachments)
+    const baseGraph = {
+      nodes: [
+        {
+          id: 'ex_req',
+          type: 'excel_input',
+          position: { x: 0, y: 0 },
+          data: {
+            label: 'Requests CSV',
+            config: {
+              fileName: 'requests.csv',
+              columns: ['reference_id', 'ref_key_v2', 'title'],
+              rows: [
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', title: 'Access request' },
+                { reference_id: '00127', ref_key_v2: '00127', title: 'Zero-padded request' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'ex_rec',
+          type: 'excel_input',
+          position: { x: 0, y: 140 },
+          data: {
+            label: 'Recipients CSV',
+            config: {
+              fileName: 'recipients.csv',
+              columns: ['reference_id', 'ref_key_v2', 'name', 'email'],
+              rows: [
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', name: 'A', email: 'a@example.com' },
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', name: 'B', email: 'b@example.com' },
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', name: 'C', email: 'c@example.com' },
+                { reference_id: '00127', ref_key_v2: '00127', name: 'LeadZero', email: 'lz@example.com' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'ex_att',
+          type: 'excel_input',
+          position: { x: 0, y: 280 },
+          data: {
+            label: 'Attachments CSV',
+            config: {
+              fileName: 'attachments.csv',
+              columns: ['reference_id', 'ref_key_v2', 'file_name'],
+              rows: [
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', file_name: 'request.pdf' },
+                { reference_id: 'REF-001', ref_key_v2: 'REF-001', file_name: 'approval.pdf' },
+              ],
+            },
+          },
+        },
+        {
+          id: 'fm_mig',
+          type: 'field_mapper',
+          position: { x: 320, y: 120 },
+          data: {
+            label: 'Migration Mapper',
+            config: {
+              inputPorts: [
+                { id: 'p_req', label: 'Requests', color: 'emerald' },
+                { id: 'p_rec', label: 'Recipients', color: 'violet' },
+                { id: 'p_att', label: 'Attachments', color: 'sky' },
+              ],
+              primaryPortId: 'p_req',
+              primaryKeyColumn: 'reference_id',
+              targetFields: [
+                { path: 'referenceId', type: 'string', required: true, included: true },
+                { path: 'title', type: 'string', required: true, included: true },
+                {
+                  path: 'recipients',
+                  type: 'array',
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [
+                    { path: 'name', type: 'string', included: true },
+                    { path: 'email', type: 'string', included: true },
+                  ],
+                },
+                {
+                  path: 'attachments',
+                  type: 'array',
+                  included: true,
+                  itemType: 'object',
+                  itemFields: [{ path: 'fileName', type: 'string', included: true }],
+                },
+              ],
+              mappings: [
+                { targetPath: 'referenceId', sourceMode: 'column', sourceColumn: 'reference_id' },
+                { targetPath: 'title', sourceMode: 'column', sourceColumn: 'title' },
+              ],
+              arrayMappings: [
+                {
+                  targetPath: 'recipients',
+                  childPortId: 'p_rec',
+                  parentKeyColumn: 'reference_id',
+                  childKeyColumn: 'reference_id',
+                  emptyBehavior: 'empty_array',
+                  itemMode: 'object',
+                  itemMappings: [
+                    { targetPath: 'name', sourceMode: 'column', sourceColumn: 'name' },
+                    { targetPath: 'email', sourceMode: 'column', sourceColumn: 'email' },
+                  ],
+                },
+                {
+                  targetPath: 'attachments',
+                  childPortId: 'p_att',
+                  parentKeyColumn: 'reference_id',
+                  childKeyColumn: 'reference_id',
+                  emptyBehavior: 'empty_array',
+                  itemMode: 'object',
+                  itemMappings: [{ targetPath: 'fileName', sourceMode: 'column', sourceColumn: 'file_name' }],
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: 'loop_mig',
+          type: 'loop',
+          position: { x: 640, y: 120 },
+          data: {
+            label: 'Loop Requests',
+            config: { sourceExpression: '', concurrency: 1, delayMs: 0, continueOnError: true },
+          },
+        },
+      ],
+      edges: [
+        { id: 'eb1', source: 'ex_req', target: 'fm_mig', targetHandle: 'p_req' },
+        { id: 'eb2', source: 'ex_rec', target: 'fm_mig', targetHandle: 'p_rec' },
+        { id: 'eb3', source: 'ex_att', target: 'fm_mig', targetHandle: 'p_att' },
+        { id: 'eb4', source: 'fm_mig', target: 'loop_mig' },
+      ],
+    };
+
+    const createBaseWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Migration Review Demo',
+        defaultEnv: 'UAT',
+        reviewStatus: 'approved',
+        graph: baseGraph,
+      },
+    });
+    expect(createBaseWf.statusCode).toBe(201);
+    const wfId = createBaseWf.json().item.id as string;
+
+    // 2. Agent submits a draft via existing MCP tool changing join key (reference_id -> ref_key_v2),
+    //    adding a new HTTP node, AND escalating UAT -> PROD with a secret header
+    const mcpSettings = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    const mcpToken = mcpSettings.json().token as string;
+
+    const draftGraphRev1 = structuredClone(baseGraph) as {
+      nodes: Array<Record<string, unknown>>;
+      edges: Array<Record<string, unknown>>;
+    };
+    const fmNode = draftGraphRev1.nodes.find((n) => n.id === 'fm_mig') as {
+      data: { config: { primaryKeyColumn: string; arrayMappings: Array<{ parentKeyColumn: string; childKeyColumn: string }> } };
+    };
+    fmNode.data.config.primaryKeyColumn = 'ref_key_v2';
+    fmNode.data.config.arrayMappings[0].parentKeyColumn = 'ref_key_v2';
+    fmNode.data.config.arrayMappings[0].childKeyColumn = 'ref_key_v2';
+    fmNode.data.config.arrayMappings[1].parentKeyColumn = 'ref_key_v2';
+    fmNode.data.config.arrayMappings[1].childKeyColumn = 'ref_key_v2';
+    draftGraphRev1.nodes.push({
+      id: 'http_submit',
+      type: 'http_request',
+      position: { x: 920, y: 120 },
+      data: {
+        label: 'POST Migration API',
+        config: {
+          connectionId: prodConnId,
+          method: 'POST',
+          path: '/api/v1/migration/requests',
+          bodyMode: 'mapped',
+          bodyExpression: '{{input}}',
+          headers: [
+            { key: 'Authorization', value: 'Bearer raw-inline-secret-4242', isSecret: true, enabled: true },
+          ],
+        },
+      },
+    });
+    draftGraphRev1.edges.push({
+      id: 'ed_http',
+      source: 'loop_mig',
+      sourceHandle: 'item',
+      target: 'http_submit',
+    });
+
+    const mcpDraftRes = await backend.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'draft-submit-1',
+        method: 'tools/call',
+        params: {
+          name: 'create_or_update_workflow_draft',
+          arguments: {
+            id: wfId,
+            name: 'Migration Review Demo',
+            defaultEnv: 'PROD',
+            aiSummary: 'Updated join key to ref_key_v2 and added POST Migration API node targeting PROD.',
+            graph: draftGraphRev1,
+          },
+        },
+      },
+    });
+    expect(mcpDraftRes.statusCode).toBe(200);
+    expect(mcpDraftRes.json().result.isError).toBe(false);
+    const mcpDraftOut = JSON.parse(mcpDraftRes.json().result.content[0].text) as {
+      draftId: string;
+      draftRevision: number;
+      activeWorkflowModified: boolean;
+      status: string;
+    };
+    expect(mcpDraftOut.activeWorkflowModified).toBe(false);
+    expect(mcpDraftOut.draftRevision).toBe(1);
+    expect(mcpDraftOut.status).toBe('pending_review');
+    const draftId = mcpDraftOut.draftId;
+
+    // Criterion 1 & 4: Active workflow MUST remain 100% untouched!
+    const activeWfBefore = (await backend.app.inject({ method: 'GET', url: `/api/workflows/${wfId}` })).json().item;
+    expect(activeWfBefore.defaultEnv).toBe('UAT');
+    expect(activeWfBefore.graph.nodes).toHaveLength(5);
+    expect(activeWfBefore.graph.nodes.find((n: { id: string }) => n.id === 'fm_mig').data.config.primaryKeyColumn).toBe(
+      'reference_id'
+    );
+
+    // Criterion 1 & 3: Reviewer fetches draft -> sees join key change, added HTTP node, UAT -> PROD escalation, separated AI summary, and ZERO secrets!
+    const draftDetailRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/drafts/${draftId}`,
+    });
+    expect(draftDetailRes.statusCode).toBe(200);
+    const draftDetail = draftDetailRes.json().item as {
+      aiSummary: string;
+      status: string;
+      diff: {
+        envChange: { from: string; to: string; isProdEscalation: boolean };
+        riskAlerts: Array<{ code: string; severity: string }>;
+        nodeDiffs: Array<{
+          id: string;
+          status: string;
+          isProdEscalation: boolean;
+          fieldDiffs: Array<{ category: string; before: unknown; after: unknown }>;
+        }>;
+      };
+    };
+    expect(draftDetail.aiSummary).toContain('ref_key_v2');
+    expect(draftDetail.diff.envChange).toEqual({
+      from: 'UAT',
+      to: 'PROD',
+      changed: true,
+      isProdEscalation: true,
+    });
+    expect(draftDetail.diff.riskAlerts.some((a) => a.code === 'env_prod_escalation')).toBe(true);
+    expect(draftDetail.diff.riskAlerts.some((a) => a.code === 'connection_prod_escalation')).toBe(true);
+
+    const fmDiffNode = draftDetail.diff.nodeDiffs.find((n) => n.id === 'fm_mig')!;
+    expect(fmDiffNode.status).toBe('modified');
+    expect(
+      fmDiffNode.fieldDiffs.some(
+        (f) => f.category === 'join_key' && f.before === 'reference_id' && f.after === 'ref_key_v2'
+      )
+    ).toBe(true);
+    const httpDiffNode = draftDetail.diff.nodeDiffs.find((n) => n.id === 'http_submit')!;
+    expect(httpDiffNode.status).toBe('added');
+    expect(httpDiffNode.isProdEscalation).toBe(true);
+
+    // Secret masking invariant: NO secret may appear anywhere in diff response
+    const draftRawStr = JSON.stringify(draftDetail);
+    expect(draftRawStr).not.toContain('top-secret-prod-9988');
+    expect(draftRawStr).not.toContain('raw-inline-secret-4242');
+    expect(draftRawStr).toContain('<REDACTED_SECRET>');
+
+    // Criterion 2: Zero-HTTP Reference ID Trace Preview for REF-001 -> arrays 3 & 2, 0 outbound HTTP calls, 0 secrets!
+    const httpCountBefore = mockMigrationPayloads.length;
+    const previewRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wfId}/drafts/${draftId}/preview`,
+      payload: { referenceId: 'REF-001', env: 'UAT' },
+    });
+    expect(previewRes.statusCode).toBe(200);
+    const preview = previewRes.json() as {
+      outboundHttpRequestsSent: number;
+      outboundDbWritesSent: number;
+      selectedReferenceId: string;
+      sourceTables: Array<{ nodeId: string; matchedRowCount: number }>;
+      finalPayloads: Array<{
+        nodeId: string;
+        payload: { referenceId: string; recipients: unknown[]; attachments: unknown[] };
+        arrayLengths: Record<string, number>;
+      }>;
+      untestedNodes: Array<{ nodeId: string; reason: string }>;
+    };
+    expect(preview.outboundHttpRequestsSent).toBe(0);
+    expect(preview.outboundDbWritesSent).toBe(0);
+    expect(mockMigrationPayloads.length).toBe(httpCountBefore); // Mock HTTP server confirms 0 requests!
+    expect(preview.selectedReferenceId).toBe('REF-001');
+    expect(preview.sourceTables.find((t) => t.nodeId === 'ex_rec')?.matchedRowCount).toBe(3);
+    expect(preview.sourceTables.find((t) => t.nodeId === 'ex_att')?.matchedRowCount).toBe(2);
+    expect(preview.finalPayloads).toHaveLength(1);
+    expect(preview.finalPayloads[0].payload.referenceId).toBe('REF-001');
+    expect(preview.finalPayloads[0].payload.recipients).toHaveLength(3);
+    expect(preview.finalPayloads[0].payload.attachments).toHaveLength(2);
+    expect(preview.finalPayloads[0].arrayLengths).toEqual({ recipients: 3, attachments: 2 });
+    expect(preview.untestedNodes.some((u) => u.nodeId === 'http_submit')).toBe(true);
+    expect(JSON.stringify(preview)).not.toContain('top-secret-prod-9988');
+    expect(JSON.stringify(preview)).not.toContain('raw-inline-secret-4242');
+
+    // Criterion 4a: Request Changes does NOT touch the active workflow
+    const reqChangesRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wfId}/drafts/${draftId}/decision`,
+      payload: { decision: 'changes_requested', note: 'Keep target env on UAT first' },
+    });
+    expect(reqChangesRes.statusCode).toBe(200);
+    expect(reqChangesRes.json().item.status).toBe('changes_requested');
+    const activeAfterReqChanges = (await backend.app.inject({ method: 'GET', url: `/api/workflows/${wfId}` })).json().item;
+    expect(activeAfterReqChanges.graph.nodes).toHaveLength(5);
+    expect(activeAfterReqChanges.defaultEnv).toBe('UAT');
+
+    // Criterion 4b: Approve promotes draft, does NOT auto-execute, and preserves PROD 409 confirmation guard!
+    const execsBeforeApprove = (
+      await backend.app.inject({ method: 'GET', url: `/api/executions?workflowId=${wfId}` })
+    ).json().items.length;
+
+    const approveRes = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wfId}/drafts/${draftId}/decision`,
+      payload: { decision: 'approved', note: 'Verified REF-001 3+2 payload and PROD endpoint' },
+    });
+    expect(approveRes.statusCode).toBe(200);
+    expect(approveRes.json().item.status).toBe('approved');
+    expect(approveRes.json().item.isApprovalValid).toBe(true);
+    expect(approveRes.json().item.approvedRevision).toBe(1);
+    expect(approveRes.json().item.approvedBy).toBe('human');
+
+    const execsAfterApprove = (
+      await backend.app.inject({ method: 'GET', url: `/api/executions?workflowId=${wfId}` })
+    ).json().items.length;
+    expect(execsAfterApprove).toBe(execsBeforeApprove); // Approve NEVER auto-runs!
+    expect(mockMigrationPayloads.length).toBe(httpCountBefore);
+
+    // PROD execution still enforces existing confirmProd 409 guard
+    const unconfirmedProd = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'PROD', mode: 'full', confirmProd: false },
+    });
+    expect(unconfirmedProd.statusCode).toBe(409);
+
+    // Criterion 4c: Modifying the draft AFTER approval immediately invalidates prior approval & blocks reusing it!
+    const draftGraphRev2 = structuredClone(draftGraphRev1);
+    const httpNodeRev2 = draftGraphRev2.nodes.find((n) => n.id === 'http_submit') as {
+      data: { config: { path: string } };
+    };
+    httpNodeRev2.data.config.path = '/api/v1/migration/requests?force=true';
+
+    const rev2Res = await backend.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'draft-submit-2',
+        method: 'tools/call',
+        params: {
+          name: 'create_or_update_workflow_draft',
+          arguments: {
+            id: wfId,
+            draftId,
+            name: 'Migration Review Demo',
+            defaultEnv: 'PROD',
+            aiSummary: 'Added ?force=true query parameter',
+            graph: draftGraphRev2,
+          },
+        },
+      },
+    });
+    expect(rev2Res.statusCode).toBe(200);
+    const rev2Out = JSON.parse(rev2Res.json().result.content[0].text) as {
+      draftRevision: number;
+      status: string;
+    };
+    expect(rev2Out.draftRevision).toBe(2);
+    expect(rev2Out.status).toBe('needs_re_review');
+
+    // Trying to execute the modified draft using the stale approval MUST be rejected!
+    const staleRunRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: {
+        workflowId: wfId,
+        draftId,
+        env: 'PROD',
+        mode: 'full',
+        confirmProd: true,
+        requireApprovedDraft: true,
+      },
+    });
+    expect(staleRunRes.statusCode).toBe(400);
+    expect(staleRunRes.json().error).toContain('Prior approval cannot be reused');
+
+    // Also test dependency invalidation: changing the PROD connection URL after approval invalidates active workflow PROD execution!
+    await backend.app.inject({
+      method: 'PUT',
+      url: `/api/connections/${prodConnId}`,
+      payload: {
+        name: 'ERP PROD Gateway',
+        description: 'URL mutated after approval',
+        kind: 'http',
+        envs: {
+          DEV: { baseUrl: `http://127.0.0.1:${mockPort}`, headers: [] },
+          UAT: { baseUrl: `http://127.0.0.1:${mockPort}`, headers: [] },
+          PROD: { baseUrl: 'https://different-prod-host.internal', headers: [] },
+        },
+      },
+    });
+    const mutatedConnRun = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'PROD', mode: 'full', confirmProd: true },
+    });
+    expect(mutatedConnRun.statusCode).toBe(400);
+    expect(mutatedConnRun.json().error).toContain('Approval for workflow');
+
+    // Criterion 5: Fresh reload (GET /api/workflows/:id/drafts) preserves draft, revisions, and full decision history
+    const reloadRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/workflows/${wfId}/drafts`,
+    });
+    expect(reloadRes.statusCode).toBe(200);
+    const reloadedDraft = reloadRes.json().items.find((d: { id: string }) => d.id === draftId) as {
+      draftRevision: number;
+      approvedRevision: number;
+      status: string;
+      isApprovalValid: boolean;
+      decisions: Array<{ decision: string }>;
+    };
+    expect(reloadedDraft.draftRevision).toBe(2);
+    expect(reloadedDraft.approvedRevision).toBe(1);
+    expect(reloadedDraft.status).toBe('needs_re_review');
+    expect(reloadedDraft.isApprovalValid).toBe(false);
+    const decisionTypes = reloadedDraft.decisions.map((d) => d.decision);
+    expect(decisionTypes).toEqual(
+      expect.arrayContaining(['submitted', 'changes_requested', 'approved', 'invalidated'])
+    );
+  });
 });

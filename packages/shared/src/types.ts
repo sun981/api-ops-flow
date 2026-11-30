@@ -815,6 +815,9 @@ export interface Workflow {
   defaultEnv: EnvType;
   reviewStatus: ReviewStatus;
   reviewNote: string;
+  approvedFingerprint?: string | null;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
   createdBy: string | null;
   scheduleEnabled?: boolean;
   scheduleCron?: string;
@@ -844,6 +847,280 @@ export interface WorkflowVersionDiff {
   modifiedNodes: Array<{ id: string; label: string; type: NodeType; changes: string[] }>;
   edgesAdded: number;
   edgesRemoved: number;
+}
+
+// =========================================================================
+// Review AI Changes: Separate Drafts, Secret-Safe Diff, Trace Evidence & Decisions
+// =========================================================================
+export const WorkflowDraftStatusSchema = z.enum([
+  'pending_review',
+  'approved',
+  'changes_requested',
+  'needs_re_review',
+]);
+export type WorkflowDraftStatus = z.infer<typeof WorkflowDraftStatusSchema>;
+
+export const WorkflowReviewDecisionTypeSchema = z.enum([
+  'submitted',
+  'approved',
+  'changes_requested',
+  'invalidated',
+]);
+export type WorkflowReviewDecisionType = z.infer<typeof WorkflowReviewDecisionTypeSchema>;
+
+export interface WorkflowDraftSnapshot {
+  name: string;
+  description: string;
+  defaultEnv: EnvType;
+  graph: WorkflowGraph;
+}
+
+export interface WorkflowReviewDecisionRecord {
+  id: string;
+  draftId: string;
+  workflowId: string;
+  draftRevision: number;
+  decision: WorkflowReviewDecisionType;
+  actor: string;
+  actorType: 'human' | 'agent' | 'system';
+  note: string;
+  approvalFingerprint: string;
+  targetEnv: EnvType;
+  createdAt: string;
+}
+
+export interface CodeDiffLine {
+  kind: 'context' | 'added' | 'removed';
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface FieldDiffEntry {
+  path: string;
+  label: string;
+  category:
+    | 'general'
+    | 'join_key'
+    | 'mapping'
+    | 'condition'
+    | 'destination'
+    | 'code'
+    | 'sql'
+    | 'security'
+    | 'data';
+  before: unknown;
+  after: unknown;
+  severity: 'info' | 'warning' | 'critical';
+  codeDiff?: CodeDiffLine[];
+}
+
+export interface NodeDiffEntry {
+  id: string;
+  type: NodeType;
+  status: 'added' | 'removed' | 'modified' | 'unchanged';
+  baseLabel?: string;
+  draftLabel?: string;
+  baseNode?: WorkflowNode;
+  draftNode?: WorkflowNode;
+  fieldDiffs: FieldDiffEntry[];
+  destinationChanged: boolean;
+  isProdEscalation: boolean;
+  summary: string;
+}
+
+export interface EdgeDiffEntry {
+  id: string;
+  key: string;
+  source: string;
+  target: string;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+  label?: string;
+  status: 'added' | 'removed' | 'unchanged';
+}
+
+export interface DestinationImpact {
+  nodeId: string;
+  nodeLabel: string;
+  nodeType: 'http_request' | 'db_operation';
+  env: EnvType;
+  methodOrOp: string;
+  connectionId?: string;
+  connectionName: string;
+  targetUrlOrDb: string;
+  isMutating: boolean;
+  isProd: boolean;
+  diffStatus: 'added' | 'modified' | 'unchanged';
+  changedFrom?: {
+    env: EnvType;
+    methodOrOp: string;
+    connectionName: string;
+    targetUrlOrDb: string;
+  } | null;
+}
+
+export interface ReviewRiskAlert {
+  code:
+    | 'env_prod_escalation'
+    | 'connection_prod_escalation'
+    | 'destination_changed'
+    | 'mutating_action_added'
+    | 'code_changed'
+    | 'join_key_changed'
+    | 'approval_invalidated';
+  severity: 'warning' | 'critical';
+  title: string;
+  detail: string;
+  nodeId?: string;
+}
+
+export interface DataScopeSummary {
+  baseTotalRows: number;
+  draftTotalRows: number;
+  changed: boolean;
+  tables: Array<{
+    nodeId: string;
+    label: string;
+    fileName?: string;
+    baseRowCount: number;
+    draftRowCount: number;
+  }>;
+}
+
+export interface WorkflowChangeDiff {
+  envChange: {
+    from: EnvType;
+    to: EnvType;
+    changed: boolean;
+    isProdEscalation: boolean;
+  };
+  nameChange?: { from: string; to: string } | null;
+  descriptionChange?: { from: string; to: string } | null;
+  riskAlerts: ReviewRiskAlert[];
+  nodeDiffs: NodeDiffEntry[];
+  edgeDiffs: EdgeDiffEntry[];
+  destinations: DestinationImpact[];
+  dataScope: DataScopeSummary;
+  stats: {
+    addedNodes: number;
+    removedNodes: number;
+    modifiedNodes: number;
+    unchangedNodes: number;
+    addedEdges: number;
+    removedEdges: number;
+    totalFieldChanges: number;
+  };
+}
+
+export interface WorkflowChangeDraft {
+  id: string;
+  workflowId: string;
+  status: WorkflowDraftStatus;
+  draftRevision: number;
+  baseVersionNumber: number;
+  aiSummary: string;
+  createdBy: string;
+  baseSnapshot: WorkflowDraftSnapshot;
+  draftSnapshot: WorkflowDraftSnapshot;
+  currentFingerprint: string;
+  approvedFingerprint: string | null;
+  approvedRevision: number | null;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  approvedWorkflowVersionId: string | null;
+  isApprovalValid: boolean;
+  invalidationReasons: string[];
+  lastDecisionNote: string;
+  lastDecidedBy: string | null;
+  lastDecidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  diff?: WorkflowChangeDiff;
+  decisions?: WorkflowReviewDecisionRecord[];
+}
+
+export interface DraftTraceSourceTable {
+  nodeId: string;
+  nodeLabel: string;
+  fileName?: string;
+  totalRows: number;
+  matchedRowCount: number;
+  columns: string[];
+  matchedRows: Record<string, unknown>[];
+}
+
+export interface DraftTraceRequestPreview {
+  kind: 'http' | 'database';
+  env: EnvType;
+  methodOrOp: string;
+  connectionName: string;
+  targetUrlOrDb: string;
+  maskedHeaders?: Record<string, string>;
+  body?: unknown;
+  sql?: string;
+  params?: unknown[];
+  isMutating: boolean;
+  outboundSent: false;
+}
+
+export interface DraftTraceStep {
+  nodeId: string;
+  nodeNumber?: number;
+  nodeLabel: string;
+  nodeType: NodeType;
+  diffStatus: 'added' | 'removed' | 'modified' | 'unchanged';
+  traceStatus: 'simulated' | 'preview_only' | 'skipped' | 'untested' | 'error';
+  summary: string;
+  reason?: string;
+  outputSample?: unknown;
+  arrayLengths?: Record<string, number>;
+  requestPreview?: DraftTraceRequestPreview;
+  diagnosticsSummary?: {
+    payloadCount?: number;
+    emptyPrimaryKeys?: number;
+    duplicatePrimaryKeys?: number;
+    orphanChildRows?: number;
+    parentsWithoutChildren?: number;
+  };
+}
+
+export interface DraftTracePreviewResult {
+  workflowId: string;
+  draftId: string | null;
+  draftRevision: number | null;
+  env: EnvType;
+  outboundHttpRequestsSent: 0;
+  outboundDbWritesSent: 0;
+  selectedReferenceId: string | null;
+  availableReferenceIds: string[];
+  sourceTables: DraftTraceSourceTable[];
+  steps: DraftTraceStep[];
+  finalPayloads: Array<{
+    nodeId: string;
+    nodeLabel: string;
+    nodeType: 'http_request' | 'db_operation' | 'field_mapper' | 'sql_query';
+    env: EnvType;
+    methodOrOp?: string;
+    targetUrlOrDb?: string;
+    maskedHeaders?: Record<string, string>;
+    payload: unknown;
+    arrayLengths: Record<string, number>;
+  }>;
+  testedSummary: {
+    simulatedCount: number;
+    previewOnlyCount: number;
+    skippedCount: number;
+    untestedCount: number;
+    errorCount: number;
+  };
+  untestedNodes: Array<{
+    nodeId: string;
+    nodeLabel: string;
+    nodeType: NodeType;
+    reason: string;
+  }>;
+  durationMs: number;
 }
 
 export const UserRoleSchema = z.enum(['admin', 'builder', 'operator']);

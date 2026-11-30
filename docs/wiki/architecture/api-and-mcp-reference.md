@@ -63,6 +63,10 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `POST` | `/api/workflows/import` | Validate ด้วย `WorkflowExportBundleSchema`, กำหนด `projectId` ปลายทาง, นำเข้า Custom Nodes, `nodeComments` และ auto-remap Connections ตาม ID/ชื่อ |
 | `GET / POST` | `/api/workflows/:id/comments` | อ่านรายการคอมเมนต์ของทุกโหนด (หรือ `?nodeId=`) พร้อม `summaryByNode` / โพสต์คอมเมนต์ใหม่ (ใช้งานได้แม้ Flow ถูกล็อก, อนุญาต `operator` ด้วย) |
 | `PATCH / DELETE` | `/api/workflows/:id/comments/:commentId` | แก้ข้อความ / ปักหมุด (`pinned`) / ปิดหรือเปิดใหม่ (`resolved`) / ลบคอมเมนต์ |
+| `GET / POST` | `/api/workflows/:id/drafts` | อ่านรายการ AI Change Drafts พร้อม System-Verified Secret-Safe Diff & Decision History / ส่งร่างแก้ไขแยกจาก Active Workflow |
+| `GET` | `/api/workflows/:id/drafts/:draftId` | อ่านรายละเอียดร่าง, Diff, สถานะ Approval Fingerprint Invalidation และประวัติการตัดสินใจ |
+| `POST` | `/api/workflows/:id/drafts/:draftId/preview` | รัน Zero-HTTP / Zero-DB-Write Reference ID Trace Preview (ไล่แถวต้นทาง → โหนด → JSON payload + แสดงสิ่งที่ยังไม่ได้ทดสอบ, อนุญาต `operator`) |
+| `POST` | `/api/workflows/:id/drafts/:draftId/decision` | บันทึกการตัดสินใจ (`approved` / `changes_requested`) — `Request Changes` ไม่แตะ Active Workflow, `Approve` ไม่สั่งรันอัตโนมัติ (Admin-only เมื่อเปิด RBAC) |
 
 ### API Wiki (Knowledge Bookshelf)
 | Method | Path | Purpose |

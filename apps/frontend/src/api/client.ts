@@ -12,6 +12,7 @@ import type {
   CustomNodeParam,
   DbConnectionEnvConfig,
   DbDialect,
+  DraftTracePreviewResult,
   EnvType,
   ExecutionDetail,
   ExecutionMode,
@@ -48,6 +49,7 @@ import type {
   WikiVerificationStatus,
   Workflow,
   WorkflowAutomationSettings,
+  WorkflowChangeDraft,
   WorkflowExportBundle,
   WorkflowGraph,
   WorkflowNodeComment,
@@ -572,6 +574,44 @@ export const api = {
       body: JSON.stringify({ status, reviewNote }),
     });
     return res.item;
+  },
+
+  // Review AI Changes: Separate Drafts, Secret-Safe Diff, Trace Preview & Decisions
+  async listWorkflowDrafts(workflowId: string): Promise<WorkflowChangeDraft[]> {
+    const res = await apiFetch<{ items: WorkflowChangeDraft[] }>(
+      `/api/workflows/${workflowId}/drafts`
+    );
+    return res.items;
+  },
+
+  async getWorkflowDraft(workflowId: string, draftId: string): Promise<WorkflowChangeDraft> {
+    const res = await apiFetch<{ item: WorkflowChangeDraft }>(
+      `/api/workflows/${workflowId}/drafts/${draftId}`
+    );
+    return res.item;
+  },
+
+  async previewWorkflowDraft(
+    workflowId: string,
+    draftId: string,
+    params?: { referenceId?: string | null; env?: EnvType }
+  ): Promise<DraftTracePreviewResult> {
+    return apiFetch(`/api/workflows/${workflowId}/drafts/${draftId}/preview`, {
+      method: 'POST',
+      body: JSON.stringify(params ?? {}),
+    });
+  },
+
+  async decideWorkflowDraft(
+    workflowId: string,
+    draftId: string,
+    decision: 'approved' | 'changes_requested',
+    note = ''
+  ): Promise<{ item: WorkflowChangeDraft; workflow?: Workflow; appliedVersionNumber?: number }> {
+    return apiFetch(`/api/workflows/${workflowId}/drafts/${draftId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    });
   },
 
   async exportWorkflowJson(id: string, stripRows = true): Promise<WorkflowExportBundle> {

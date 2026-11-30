@@ -41,6 +41,8 @@ const RunExecutionBodySchema = z.object({
   parentExecutionId: z.string().optional(),
   confirmProd: z.boolean().optional().default(false),
   graphOverride: WorkflowGraphSchema.optional(),
+  draftId: z.string().optional(),
+  requireApprovedDraft: z.boolean().optional().default(false),
 });
 
 const PatchItemBodySchema = z.object({

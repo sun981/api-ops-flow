@@ -73,6 +73,7 @@ import {
 import { buildParameterizedSql, executeSqlAgainstDatabase } from '../services/dbDriverService.js';
 import { runUserCode } from '../services/codeRunner.js';
 import { runSandboxedSqlQuery } from '../services/sqlQueryRunner.js';
+import { verifyApprovalFingerprintForExecution } from '../services/draftReviewService.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateDataExport, generateExportReport } from '../services/excelService.js';
 import {
@@ -330,6 +331,8 @@ export interface StartExecutionParams {
   parentExecutionId?: string;
   confirmProd?: boolean;
   graphOverride?: WorkflowGraph;
+  draftId?: string;
+  requireApprovedDraft?: boolean;
   triggeredBy?: string | null;
   triggerType?: TriggerType;
   webhookPayload?: unknown;
@@ -739,11 +742,23 @@ export async function startWorkflowExecution(
     throw new Error(`Workflow "${params.workflowId}" not found`);
   }
 
-  const graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
+  let graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
+
+  // Guardrail: Verify draft / workflow approval fingerprint (blocks reusing stale approvals after changes!)
+  const approvalCheck = await verifyApprovalFingerprintForExecution(ctx, {
+    wfRow,
+    graph,
+    env: params.env,
+    draftId: params.draftId,
+    requireApprovedDraft: params.requireApprovedDraft,
+  });
+  if (approvalCheck.draftSnapshot && !params.graphOverride) {
+    graph = approvalCheck.draftSnapshot.graph;
+  }
 
   // Guardrail: Unapproved AI Draft workflows or unapproved Custom Nodes (including nested Composites) cannot run on PROD!
   if (params.env === 'PROD') {
-    if (wfRow.reviewStatus !== 'approved') {
+    if (!params.draftId && wfRow.reviewStatus !== 'approved') {
       throw new Error(
         `Workflow "${wfRow.name}" is currently "${wfRow.reviewStatus}" and cannot run on PROD until approved by a human.`
       );

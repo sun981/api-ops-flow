@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,15 @@ updated: 2026-11-30
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-12-01] feature | Review AI Changes: Separate Drafts, Canvas Visual Diff, Zero-HTTP Reference ID Trace & Approval Fingerprint Invalidation (Issue #3)
+- **Problem:** Non-CLI reviewers needed a clear visual way to review AI-proposed workflow modifications without mutating the active workflow, inspect before/after diffs (join keys, mappings, conditions, HTTP/DB destinations, Code/SQL diffs, UAT → PROD escalations) with zero leaked secrets, trace sample Reference ID payloads with guaranteed 0 outbound HTTP/DB requests, and prevent stale approvals from being reused after post-approval edits.
+- **Change:**
+  - **Shared (`packages/shared/src/types.ts`, `workflowDiff.ts`):** Added Review AI Changes contracts (`WorkflowChangeDraft`, `WorkflowChangeDiff`, `WorkflowReviewDecisionRecord`, `DraftTracePreviewResult`), `redactSecretsDeep()` (key-pattern + known connection secrets), `buildSimpleLineDiff()`, and `computeWorkflowChangeDiff()` (separating AI summary from system-computed node/edge/field diffs, PROD escalation alerts, outbound destination impact, and data scope summary).
+  - **Backend (`db/schema.ts`, `db/index.ts`, `services/draftReviewService.ts`, `routes/workflows.ts`, `routes/mcp.ts`, `routes/executions.ts`, `engine/executor.ts`, `services/authService.ts`):** Added `workflow_change_drafts` + `workflow_review_decisions` tables and idempotent `workflows.approved_fingerprint`/`approved_by`/`approved_at` columns; upgraded MCP `create_or_update_workflow_draft` (existing workflow updates now store separate review drafts without touching the active workflow, accepting `aiSummary`/`defaultEnv`/`draftId`); built `computeApprovalFingerprint()` (covering graph, env, referenced custom nodes/composites, destination connections, and input data scope), `decideWorkflowChangeDraft()` (`Request Changes` leaves active workflow untouched; `Approve` never auto-executes and preserves RBAC + PROD 409 confirm), `verifyApprovalFingerprintForExecution()` in `executor.ts`, and pure zero-side-effect `runDraftTracePreview()` (`outboundHttpRequestsSent: 0`, `outboundDbWritesSent: 0`, explicit `untestedNodes`).
+  - **Frontend (`ReviewChangesModal.tsx`, `App.tsx`, `api/client.ts`):** Added persistent AI Change Draft review banner & `Review AI` header button, lazy-loaded full-screen `ReviewChangesModal` with 3 tabs (**Visual Diff on Canvas** with React Flow added/modified/removed node & edge overlays + Before/After & Code/SQL line diff inspector, **Evidence Preview** with Reference ID selector + source rows + step trace + tested/untested summary + 0-request guarantee, and **Decision & History** with pre-approval impact summary, Approve / Request Changes actions, and persistent audit timeline).
+  - **Verification:** Added shared unit tests and full backend E2E tests covering all 5 Issue #3 acceptance criteria (join key change + added HTTP node on canvas diff, REF-001 3+2 arrays with 0 requests confirmed on mock HTTP server, UAT → PROD escalation + zero secret leakage, Request Changes / Approve no auto-run / post-approval draft & connection invalidation, and reload persistence).
+- **Wiki pages updated:** `architecture/database-and-storage.md`, `architecture/api-and-mcp-reference.md`, `decisions/adr-log.md`, `log.md`.
 
 ## [2026-11-30] feature | Sandboxed Multi-CSV SQL Query Node (`sql_query`), Zero-HTTP Reference ID Preview & MCP `preview_sql_query` (Issue #2 Phase 2)
 - **Problem:** Users migrating complex multi-CSV data needed a direct SQL alternative alongside Visual Field Mapper to join 5+ CSVs using CTEs, `JOIN`, and JSON array aggregation (`json_group_array` / `json_object`) in a strictly isolated read-only engine while keeping leading-zero keys (`00127`) and real JSON arrays/objects intact all the way into `field_mapper`, `loop`, and `http_request`.

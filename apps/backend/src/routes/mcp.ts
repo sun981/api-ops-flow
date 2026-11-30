@@ -10,6 +10,7 @@ import {
   ComponentPortSchema,
   CustomNodeKindSchema,
   CustomNodeParamSchema,
+  EnvTypeSchema,
   ExcelInputConfigSchema,
   FieldMapperConfigSchema,
   ManualFormConfigSchema,
@@ -63,6 +64,7 @@ import {
   testCompositeCustomNode,
 } from '../engine/executor.js';
 import { runSqlQueryPreview } from '../services/sqlQueryRunner.js';
+import { submitWorkflowChangeDraft } from '../services/draftReviewService.js';
 import { executionItemLogs } from '../db/schema.js';
 import {
   createWikiPage,
@@ -280,9 +282,30 @@ export const MCP_TOOLS_CATALOG = [
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Optional existing workflow ID to update' },
+        id: {
+          type: 'string',
+          description:
+            'Optional existing workflow ID to propose changes for. IMPORTANT: Passing id creates/updates a SEPARATE reviewable AI Draft without mutating the active workflow until a human approves it.',
+        },
+        draftId: {
+          type: 'string',
+          description: 'Optional existing change draft ID to revise when updating an existing workflow draft',
+        },
         name: { type: 'string' },
         description: { type: 'string' },
+        aiSummary: {
+          type: 'string',
+          description: 'Short explanation from the AI describing what changed and why (shown separately from the system-verified diff)',
+        },
+        changeSummary: {
+          type: 'string',
+          description: 'Alias for aiSummary',
+        },
+        defaultEnv: {
+          type: 'string',
+          enum: ['DEV', 'UAT', 'PROD'],
+          description: 'Optional target default environment proposed by the draft (PROD still requires human approval & confirmation; MCP can never run PROD)',
+        },
         projectId: {
           type: ['string', 'null'],
           description: 'Optional Project ID to assign this workflow to (null for Unassigned)',
@@ -358,6 +381,10 @@ export const MCP_TOOLS_CATALOG = [
       type: 'object',
       properties: {
         workflowId: { type: 'string' },
+        draftId: {
+          type: 'string',
+          description: 'Optional change draft ID to test on DEV/UAT without touching the active workflow',
+        },
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
         mode: {
           type: 'string',
@@ -890,8 +917,12 @@ async function executeMcpTool(
       const parsed = z
         .object({
           id: z.string().optional(),
+          draftId: z.string().optional(),
           name: z.string().min(1),
           description: z.string().optional().default(''),
+          aiSummary: z.string().optional(),
+          changeSummary: z.string().optional(),
+          defaultEnv: EnvTypeSchema.optional(),
           projectId: z.string().nullable().optional(),
           graph: WorkflowGraphSchema,
         })
@@ -906,7 +937,10 @@ async function executeMcpTool(
         if (!proj) throw new Error(`Project "${parsed.projectId}" not found`);
       }
 
+      const aiSummary = (parsed.aiSummary ?? parsed.changeSummary ?? '').trim();
       const now = new Date().toISOString();
+
+      // Updating an EXISTING workflow: ALWAYS save as a separate Change Draft without modifying the active workflow!
       if (parsed.id) {
         const existing = await ctx.db
           .select()
@@ -914,29 +948,39 @@ async function executeMcpTool(
           .where(eq(workflows.id, parsed.id))
           .get();
         if (!existing) throw new Error(`Workflow "${parsed.id}" not found`);
-        await ctx.db
-          .update(workflows)
-          .set({
-            name: parsed.name,
-            description: parsed.description,
-            projectId: parsed.projectId !== undefined ? parsed.projectId : existing.projectId,
-            graphJson: JSON.stringify(parsed.graph),
-            reviewStatus: 'pending_review',
-            reviewNote: 'Updated by AI Agent via MCP — awaiting human review',
-            updatedAt: now,
-          })
-          .where(eq(workflows.id, parsed.id))
-          .run();
+
+        const draft = await submitWorkflowChangeDraft(ctx, {
+          workflowId: parsed.id,
+          draftId: parsed.draftId,
+          name: parsed.name,
+          description: parsed.description,
+          defaultEnv: parsed.defaultEnv,
+          graph: parsed.graph,
+          aiSummary: aiSummary || 'Proposed changes by AI Agent via MCP',
+          createdBy: 'mcp-agent',
+          actorType: 'agent',
+        });
+
         return {
           id: parsed.id,
+          draftId: draft.id,
+          draftRevision: draft.draftRevision,
+          baseVersionNumber: draft.baseVersionNumber,
+          status: draft.status,
           name: parsed.name,
-          projectId: parsed.projectId !== undefined ? parsed.projectId : (existing.projectId ?? null),
-          reviewStatus: 'pending_review',
-          message: 'Workflow updated as AI Draft for human review.',
+          projectId: existing.projectId ?? null,
+          reviewStatus: draft.status,
+          aiSummary: draft.aiSummary,
+          activeWorkflowModified: false,
+          envChange: draft.diff?.envChange,
+          riskAlerts: draft.diff?.riskAlerts ?? [],
+          message:
+            'AI Change Draft saved separately for human review (active workflow was NOT modified). Open "Review AI Changes" in API Ops Flow UI to inspect visual diff, preview trace, and approve or request changes.',
         };
       }
 
       const id = `wf_${nanoid(10)}`;
+      const initialEnv: EnvType = parsed.defaultEnv ?? 'DEV';
       await ctx.db
         .insert(workflows)
         .values({
@@ -946,17 +990,36 @@ async function executeMcpTool(
           projectId: parsed.projectId ?? null,
           graphJson: JSON.stringify(parsed.graph),
           isLocked: false,
-          defaultEnv: 'DEV',
+          defaultEnv: initialEnv,
           reviewStatus: 'pending_review',
-          reviewNote: 'Created by AI Agent via MCP — awaiting human review',
+          reviewNote: aiSummary || 'Created by AI Agent via MCP — awaiting human review',
           createdBy: 'mcp-agent',
           createdAt: now,
           updatedAt: now,
         })
         .run();
 
+      const initialDraft = await submitWorkflowChangeDraft(ctx, {
+        workflowId: id,
+        name: parsed.name,
+        description: parsed.description,
+        defaultEnv: initialEnv,
+        graph: parsed.graph,
+        aiSummary: aiSummary || 'Initial workflow created by AI Agent via MCP',
+        createdBy: 'mcp-agent',
+        actorType: 'agent',
+        explicitBaseSnapshot: {
+          name: '',
+          description: '',
+          defaultEnv: 'DEV',
+          graph: { nodes: [], edges: [] },
+        },
+      });
+
       return {
         id,
+        draftId: initialDraft.id,
+        draftRevision: initialDraft.draftRevision,
         name: parsed.name,
         projectId: parsed.projectId ?? null,
         reviewStatus: 'pending_review',
@@ -1315,6 +1378,7 @@ async function executeMcpTool(
 
       const summary = await startWorkflowExecution(ctx, {
         workflowId,
+        draftId: typeof args.draftId === 'string' ? args.draftId : undefined,
         env,
         mode,
         targetNodeId: typeof args.targetNodeId === 'string' ? args.targetNodeId : undefined,

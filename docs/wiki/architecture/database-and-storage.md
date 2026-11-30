@@ -1,7 +1,7 @@
 ---
 title: Database & Storage
 type: architecture
-updated: 2026-11-29
+updated: 2026-12-01
 source_files:
   - apps/backend/src/db/schema.ts
   - apps/backend/src/db/index.ts
@@ -37,14 +37,14 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (18 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (20 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
 | `projects` | `id` | Workflow organization folders/projects (`name`, `description`, `color`: `indigo`/`emerald`/`sky`/`amber`/`rose`/`violet`/`cyan`/`slate`, timestamps) — ลบ Project จะย้าย workflows ข้างในกลับไป `project_id = NULL` อย่างปลอดภัย |
 | `connections` | `id` | Platform/Database connection profile (`name`, `description`, `kind`: `'http'` \| `'database'`, timestamps) |
 | `connection_envs` | `id` | Config แยกตาม `env` (`DEV`/`UAT`/`PROD`), `base_url`, `headers_encrypted` (AES-256-GCM), `db_config_encrypted` (AES-256-GCM สำหรับ PostgreSQL/MySQL/SQLite/MSSQL), FK `connection_id` cascade |
-| `workflows` | `id` | `name`, `description`, `project_id` (nullable FK → `projects.id` ON DELETE SET NULL), `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
+| `workflows` | `id` | `name`, `description`, `project_id` (nullable FK → `projects.id` ON DELETE SET NULL), `graph_json`, `is_locked`, `default_env`, `review_status`, `review_note`, `approved_fingerprint`, `approved_by`, `approved_at`, `created_by`, `schedule_enabled`, `schedule_cron`, `webhook_enabled`, `webhook_token_encrypted` (AES-256-GCM), `notify_webhook_url`, `notify_on` |
 | `workflow_versions` | `id` | Immutable workflow snapshots (`workflow_id` FK cascade, `version_number`, `name`, `graph_json`, `change_summary`, `created_by`, `created_at`) สำหรับ Diff & Rollback |
 | `custom_nodes` | `id` | Reusable Code (`JS`/`Python`) และ ComfyUI-style Composite Components (`kind`: `'code'` \| `'composite'`, `language`, `mode`, `timeout_ms`, `params_schema_json`, `code`, `input_ports_json`, `output_ports_json`, `sub_graph_json`, `sample_input_json`, `last_test_output_json`, `review_status`, `created_by`, `review_note`) |
 | `mapping_presets` | `id` | Reusable Field Mapper templates (`target_fields_json`, `mappings_json`, `array_mappings_json`) |
@@ -59,6 +59,8 @@ data/ (Docker: /app/data — volume api_ops_data)
 | `wiki_pages` | `id` | หน้าเอกสาร Guide หรือ Endpoint Spec (`shelf_id` FK cascade, `title`, `section`, `page_type`: `guide`\|`endpoint`, `source`: `official_docs`\|`network_capture`\|`agent_discovered`\|`other`, `http_method`, `path`, `query_params_json`, `required_headers_json` [auto-masked secrets], `request_sample_json`, `response_sample_json`, `tags_json`, `content` Markdown, `verification_status`: `verified`\|`ai_draft`\|`updated_by_ai`, `last_verified_at`, `verified_by`, `created_by`, `updated_by`) |
 | `wiki_page_revisions` | `id` | Snapshot ประวัติก่อนการแก้ไขหน้า Wiki (`page_id` FK cascade, `revision_number`, `snapshot_json`, `change_summary`, `author`, `author_type`: `human`\|`agent`, `created_at`) สำหรับตรวจสอบและ Revert เมื่อคนหรือ AI อัปเดต |
 | `workflow_node_comments` | `id` | Threaded Comments ของแต่ละโหนดใน Workflow (`workflow_id` FK cascade, `node_id`, `author`, `author_type`: `human`\|`agent`, `body`, `pinned`, `resolved`, `resolved_by`, `resolved_at`) — แยกตารางจาก `workflows.graph_json` เพื่อให้คอมเมนต์ได้แม้ Flow ถูกล็อกหรือ Approved สำหรับ PROD แล้ว |
+| `workflow_change_drafts` | `id` | ร่างการแก้ไขจาก AI แยกจาก Active Workflow (`workflow_id` FK cascade, `status`: `pending_review`\|`approved`\|`changes_requested`\|`needs_re_review`, `draft_revision`, `base_version_number`, `ai_summary`, `base_snapshot_json`, `draft_snapshot_json`, `approval_fingerprint`, `approved_fingerprint`, `approved_revision`, `approved_by`, `approved_at`, `approved_workflow_version_id`) |
+| `workflow_review_decisions` | `id` | ประวัติการส่งร่างและตัดสินใจถาวร (`draft_id` FK cascade, `workflow_id` FK cascade, `draft_revision`, `decision`: `submitted`\|`approved`\|`changes_requested`\|`invalidated`, `actor`, `actor_type`, `note`, `approval_fingerprint`, `target_env`, `created_at`) |
 
 ### Related Pages
 - [Security & Production Guardrails](../concepts/security-and-guardrails.md)

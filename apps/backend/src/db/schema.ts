@@ -40,6 +40,9 @@ export const workflows = sqliteTable('workflows', {
   defaultEnv: text('default_env').notNull().default('DEV'),
   reviewStatus: text('review_status').notNull().default('approved'),
   reviewNote: text('review_note').notNull().default(''),
+  approvedFingerprint: text('approved_fingerprint'),
+  approvedBy: text('approved_by'),
+  approvedAt: text('approved_at'),
   createdBy: text('created_by'),
   scheduleEnabled: integer('schedule_enabled', { mode: 'boolean' }).notNull().default(false),
   scheduleCron: text('schedule_cron').notNull().default(''),
@@ -264,4 +267,47 @@ export const workflowNodeComments = sqliteTable('workflow_node_comments', {
   resolvedAt: text('resolved_at'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
+});
+
+export const workflowChangeDrafts = sqliteTable('workflow_change_drafts', {
+  id: text('id').primaryKey(),
+  workflowId: text('workflow_id')
+    .notNull()
+    .references(() => workflows.id, { onDelete: 'cascade' }),
+  status: text('status').notNull().default('pending_review'),
+  draftRevision: integer('draft_revision').notNull().default(1),
+  baseVersionNumber: integer('base_version_number').notNull().default(1),
+  aiSummary: text('ai_summary').notNull().default(''),
+  createdBy: text('created_by').notNull().default('mcp-agent'),
+  baseSnapshotJson: text('base_snapshot_json').notNull(),
+  draftSnapshotJson: text('draft_snapshot_json').notNull(),
+  approvalFingerprint: text('approval_fingerprint').notNull().default(''),
+  approvedFingerprint: text('approved_fingerprint'),
+  approvedRevision: integer('approved_revision'),
+  approvedBy: text('approved_by'),
+  approvedAt: text('approved_at'),
+  approvedWorkflowVersionId: text('approved_workflow_version_id'),
+  lastDecisionNote: text('last_decision_note').notNull().default(''),
+  lastDecidedBy: text('last_decided_by'),
+  lastDecidedAt: text('last_decided_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const workflowReviewDecisions = sqliteTable('workflow_review_decisions', {
+  id: text('id').primaryKey(),
+  draftId: text('draft_id')
+    .notNull()
+    .references(() => workflowChangeDrafts.id, { onDelete: 'cascade' }),
+  workflowId: text('workflow_id')
+    .notNull()
+    .references(() => workflows.id, { onDelete: 'cascade' }),
+  draftRevision: integer('draft_revision').notNull(),
+  decision: text('decision').notNull(), // 'submitted' | 'approved' | 'changes_requested' | 'invalidated'
+  actor: text('actor').notNull(),
+  actorType: text('actor_type').notNull().default('human'), // 'human' | 'agent' | 'system'
+  note: text('note').notNull().default(''),
+  approvalFingerprint: text('approval_fingerprint').notNull().default(''),
+  targetEnv: text('target_env').notNull().default('DEV'),
+  createdAt: text('created_at').notNull(),
 });

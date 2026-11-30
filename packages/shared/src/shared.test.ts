@@ -7,7 +7,9 @@ import {
   autoMatchArrayItemColumns,
   autoMatchColumns,
   buildExportTablesFromItems,
+  buildSimpleLineDiff,
   computeSqlQueryDiagnostics,
+  computeWorkflowChangeDiff,
   deduplicateColumnNames,
   deriveFlowOutput,
   describeExpressionReferences,
@@ -28,6 +30,7 @@ import {
   parseDelimitedText,
   parseDevToolsSnippet,
   parseSqlOutputJsonValues,
+  redactSecretsDeep,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
@@ -1381,5 +1384,182 @@ describe('@api-ops/shared', () => {
     );
     expect(graphIssues.some((i) => i.code === 'invalid_sql')).toBe(true);
     expect(graphIssues.some((i) => i.code === 'duplicate_sql_alias')).toBe(true);
+  });
+
+  it('computes secret-safe workflow diffs detecting join key changes, added HTTP nodes, code diffs, and UAT -> PROD escalation', () => {
+    const baseSnapshot = {
+      name: 'Migration Flow',
+      description: 'Base',
+      defaultEnv: 'UAT' as const,
+      graph: {
+        nodes: [
+          {
+            id: 'fm_1',
+            type: 'field_mapper' as const,
+            position: { x: 100, y: 100 },
+            data: {
+              label: 'Join CSVs',
+              config: {
+                primaryPortId: 'p_req',
+                primaryKeyColumn: 'reference_id',
+                arrayMappings: [
+                  {
+                    targetPath: 'recipients',
+                    childPortId: 'p_rec',
+                    parentKeyColumn: 'reference_id',
+                    childKeyColumn: 'reference_id',
+                    emptyBehavior: 'empty_array',
+                    itemMode: 'object',
+                    itemMappings: [],
+                    filters: [],
+                  },
+                ],
+                mappings: [],
+                targetFields: [],
+                inputPorts: [],
+              },
+            },
+          },
+          {
+            id: 'code_1',
+            type: 'code' as const,
+            position: { x: 350, y: 100 },
+            data: {
+              label: 'Normalize',
+              config: {
+                language: 'javascript',
+                mode: 'all_items',
+                code: 'return items.map((r) => ({ ...r, v: 1 }));',
+              },
+            },
+          },
+        ],
+        edges: [{ id: 'e1', source: 'fm_1', target: 'code_1' }],
+      },
+    };
+
+    const draftSnapshot = {
+      name: 'Migration Flow',
+      description: 'Updated by AI',
+      defaultEnv: 'PROD' as const,
+      graph: {
+        nodes: [
+          {
+            id: 'fm_1',
+            type: 'field_mapper' as const,
+            position: { x: 100, y: 100 },
+            data: {
+              label: 'Join CSVs',
+              config: {
+                primaryPortId: 'p_req',
+                primaryKeyColumn: 'req_ref_id',
+                arrayMappings: [
+                  {
+                    targetPath: 'recipients',
+                    childPortId: 'p_rec',
+                    parentKeyColumn: 'req_ref_id',
+                    childKeyColumn: 'rec_ref_id',
+                    emptyBehavior: 'empty_array',
+                    itemMode: 'object',
+                    itemMappings: [],
+                    filters: [],
+                  },
+                ],
+                mappings: [],
+                targetFields: [],
+                inputPorts: [],
+              },
+            },
+          },
+          {
+            id: 'code_1',
+            type: 'code' as const,
+            position: { x: 350, y: 100 },
+            data: {
+              label: 'Normalize',
+              config: {
+                language: 'javascript',
+                mode: 'all_items',
+                code: 'return items.map((r) => ({ ...r, v: 2, tagged: true }));',
+              },
+            },
+          },
+          {
+            id: 'http_new',
+            type: 'http_request' as const,
+            position: { x: 600, y: 100 },
+            data: {
+              label: 'POST Prod API',
+              config: {
+                connectionId: 'conn_erp',
+                method: 'POST',
+                path: '/v1/requests',
+                bodyMode: 'mapped',
+                bodyExpression: '{{input}}',
+                headers: [
+                  { key: 'Authorization', value: 'Bearer ultra-secret-jwt-999', isSecret: true, enabled: true },
+                  { key: 'X-Tenant', value: 'th-hq', isSecret: false, enabled: true },
+                ],
+              },
+            },
+          },
+        ],
+        edges: [
+          { id: 'e1', source: 'fm_1', target: 'code_1' },
+          { id: 'e2', source: 'code_1', target: 'http_new' },
+        ],
+      },
+    };
+
+    const diff = computeWorkflowChangeDiff(baseSnapshot, draftSnapshot, {
+      connections: [
+        {
+          id: 'conn_erp',
+          name: 'Enterprise ERP',
+          kind: 'http',
+          envs: {
+            DEV: { baseUrl: 'https://dev.erp.local' },
+            UAT: { baseUrl: 'https://uat.erp.local' },
+            PROD: { baseUrl: 'https://prod.erp.local' },
+          },
+        },
+      ],
+      extraSecrets: ['ultra-secret-jwt-999'],
+    });
+
+    expect(diff.envChange).toEqual({
+      from: 'UAT',
+      to: 'PROD',
+      changed: true,
+      isProdEscalation: true,
+    });
+    expect(diff.stats.addedNodes).toBe(1);
+    expect(diff.stats.modifiedNodes).toBe(2);
+    expect(diff.stats.addedEdges).toBe(1);
+
+    const fmDiff = diff.nodeDiffs.find((n) => n.id === 'fm_1')!;
+    expect(fmDiff.status).toBe('modified');
+    expect(fmDiff.fieldDiffs.some((f) => f.category === 'join_key' && f.before === 'reference_id' && f.after === 'req_ref_id')).toBe(true);
+
+    const codeDiff = diff.nodeDiffs.find((n) => n.id === 'code_1')!;
+    expect(codeDiff.fieldDiffs.some((f) => f.category === 'code' && (f.codeDiff?.length ?? 0) > 0)).toBe(true);
+
+    const httpDiff = diff.nodeDiffs.find((n) => n.id === 'http_new')!;
+    expect(httpDiff.status).toBe('added');
+    expect(httpDiff.isProdEscalation).toBe(true);
+
+    // Secrets MUST NEVER appear anywhere in diff output
+    const serialized = JSON.stringify(diff);
+    expect(serialized).not.toContain('ultra-secret-jwt-999');
+    expect(serialized).toContain('<REDACTED_SECRET>');
+
+    // Standalone redaction + line diff helpers
+    expect(redactSecretsDeep({ apiKey: 'secret-abc', note: 'leaked secret-abc here' }, ['secret-abc'])).toEqual({
+      apiKey: '<REDACTED_SECRET>',
+      note: 'leaked <REDACTED_SECRET> here',
+    });
+    const lineDiff = buildSimpleLineDiff('const a = 1;\nconst b = 2;', 'const a = 1;\nconst b = 3;');
+    expect(lineDiff.some((l) => l.kind === 'removed' && l.text === 'const b = 2;')).toBe(true);
+    expect(lineDiff.some((l) => l.kind === 'added' && l.text === 'const b = 3;')).toBe(true);
   });
 });
