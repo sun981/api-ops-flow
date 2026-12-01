@@ -23,9 +23,9 @@ Execution Engine อยู่ที่ `apps/backend/src/engine/executor.ts` ท
 | `full` | ปุ่ม **Run (ENV)** | รันทั้งกราฟตาม Topological order พร้อมวน Loop ทุกแถวและสร้างไฟล์ Export ถ้ามีโหนด `export_excel` |
 | `run_to_node` | ปุ่ม **Run here** บนการ์ดโหนดหรือ Inspector / MCP `run_workflow_dev` | คำนวณ `getUpstreamAncestors(graph, targetNodeId)` แล้วรันเฉพาะโหนดต้นน้ำจนถึง `targetNodeId` — **ถ้า `targetNodeId` อยู่ใน Loop จะรันเฉพาะ Row 1 และหยุดที่ `targetNodeId` โดยไม่ยิงโหนดถัดไป** |
 | `test_first_row` | ปุ่ม **Test Row 1** | รันทั้งกราฟแต่ตัด Loop ชั้นนอกสุดเหลือ `entries.slice(0, 1)` เพื่อยืนยัน `200/201` ก่อนยิงชุดใหญ่ |
-| `retry_failed` | ปุ่ม **Retry Failed** ใน Execution Drawer / Audit Logs / MCP | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ดึงเฉพาะ `status = 'failed'` ที่ `loopNodeId` ตรงกับลูปนั้นจริง (ไม่ fallback ข้ามลูป/top-level) และข้าม top-level HTTP/DB/Composite ที่ไม่ได้ fail โดย replay output เดิม |
+| `retry_failed` | ปุ่ม **Retry Failed** ใน Execution Drawer / Audit Logs / MCP | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ดึงเฉพาะแถวที่ `status = 'failed'` (ยึด attempt ล่าสุดของแต่ละ `itemIndex`) ที่ `loopNodeId` ตรงกับลูปนั้นจริง, ข้าม top-level HTTP/DB/Composite ที่ไม่ได้ fail โดย replay output เดิม, และ **Step-Level Replay ภายในแถวของ Loop** — โหนด HTTP/DB ที่สำเร็จไปแล้วก่อน step แรกที่พัง (จาก `stepsJson`, ยกเว้น `dry_run`) จะถูก replay output เดิมแทนการยิงซ้ำ (กัน `POST` ซ้ำเมื่อ `PUT` ถัดไปพัง) ขณะที่โหนดแปลงข้อมูล (`set_fields`/`field_mapper`/`code`) รันใหม่ด้วย `loop.item` ที่แก้แล้ว |
 | `dry_run` | ปุ่ม **Dry-Run** บน Toolbar / MCP | รันทุกโหนดและ resolve URL/Headers/Body ทั้งหมด **โดยไม่ยิง HTTP จริง** (`httpStatus = 0`, ผ่านได้บน `PROD` โดยไม่ต้อง `confirmProd`) เพื่อตรวจความถูกต้องก่อนยิงจริง |
-| `resume_incomplete` | ปุ่ม **Resume Remaining** ใน Execution Drawer / Audit Logs | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ไล่ ancestor chain ทั้งหมด (`parent → grandparent → ...`) ข้าม `itemIndex` ที่ `status = 'success'` สำหรับ `loopNodeId` นั้น (`skippedCount += N`) และ replay top-level HTTP/DB/Composite ที่สำเร็จแล้ว |
+| `resume_incomplete` | ปุ่ม **Resume Remaining** ใน Execution Drawer / Audit Logs / MCP `run_workflow_dev` | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ไล่ ancestor chain ทั้งหมด (`parent → grandparent → ...`) ข้าม `itemIndex` ที่ `status = 'success'` สำหรับ `loopNodeId` นั้น (`skippedCount += N`), ใช้ payload ที่ถูก patch ไว้ใน `execution_item_patches` (ถ้ามี), ทำ Step-Level Replay ให้แถวที่เคยพังกลางทาง และ replay top-level HTTP/DB/Composite ที่สำเร็จแล้ว |
 
 ---
 
@@ -71,13 +71,14 @@ flowchart TD
 - **ComfyUI-Style Composite Components (`executeCompositeComponentNode`):** รัน `subGraph` ของ `custom_node` (`kind === 'composite'`) แบบ recursive (จำกัดความลึกสูงสุด `MAX_COMPONENT_DEPTH = 6` + cycle guard), แยกข้อมูลขาเข้าตาม `targetHandle` (`ports.*`) และ `params.*`, เปิดเฉพาะ Output Port (`activePorts`) ที่รันไปถึง `component_output` พร้อมปิด edge ขาออกอื่นอัตโนมัติ (multi-port branch pruning) และส่งต่อ flow output เฉพาะของแต่ละขา (`nodeId::portId`)
 - **Deep PROD Safety Guard (`inspectProdRiskDeep` & `assertCustomNodesApprovedRecursive`):** สแกนลึกเข้าไปใน `subGraph` ของ Composite Component ทุกชั้น เพื่อบังคับทั้ง Human Approval (`HTTP 400`) และ PROD Confirmation (`HTTP 409`) สำหรับทุก mutating HTTP (`POST`/`PUT`/`PATCH`/`DELETE`) และ mutating DB (`INSERT`/`UPDATE`/`DELETE`/mutating `RAW SQL`)
 - **Per-Node Output Persistence inside Loops:** `nestedNodeStats` เก็บ `{ count, failed, lastOutput }` แยกอิสระต่อทุก `bNode.id` เมื่อจบลูประดับ `depth === 0` จะบันทึกและส่ง `node:completed` ด้วย `lastOutput` จริงของแต่ละโหนด
+- **In-Place `pauseOnError` & Resume (`status: 'paused'`):** เมื่อเปิด `pauseOnError: true` (พร้อม `pauseAfterFailures`, ค่าเริ่มต้น `1`) และมีแถว fail ถึงเกณฑ์ใน depth-0 loop เอนจินจะรอให้ worker ที่กำลังทำงานอยู่จบแถวปัจจุบันก่อนแล้วเปลี่ยนสถานะงานเป็น `paused` พร้อมส่ง SSE `execution:paused` — ผู้ใช้หรือ AI Agent สามารถดูสรุป error, patch payload แถวที่ fail แล้วสั่ง Resume (`POST /api/executions/:id/resume` หรือ MCP `resume_execution`) เพื่อรันซ้ำเฉพาะแถวที่เพิ่งแก้ (พร้อม step-level replay กัน `POST` ซ้ำ และเก็บ attempt เดิมไว้ใน Permanent Audit Log) แล้วรันแถวที่เหลือต่อใน execution เดิมได้ทันที (กด Stop ระหว่าง paused จะปลุก waiter และจบเป็น `stopped` ทันที)
 - **Cancellation (`AbortController`), Circuit Breaker & Notifications:** `POST /api/executions/:id/stop` สั่ง abort ทันที; `stopOnConsecutiveErrors` หยุดลูปเมื่อ fail ต่อเนื่องครบกำหนด; เมื่อจบการรัน `sendExecutionNotification()` ส่งแจ้งเตือนไปยัง Slack/MS Teams/LINE/Generic Webhook ตาม `notify_on` (`errors_only` / `always`)
 
 ---
 
 ## 4. Real-Time SSE Event Contract (`GET /api/executions/:id/stream`)
 
-`RunRegistry` เก็บ event buffer ไว้ในหน่วยความจำ 5 นาทีหลังจบงาน ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
+`RunRegistry` เก็บ event buffer (replay) ไว้ในหน่วยความจำระหว่างรัน และ **30 วินาทีหลังจบงาน** (`EVENTS_RELEASE_AFTER_FINISH_MS` — ครอบ reconnect backoff สูงสุด 10 วิ) จากนั้นทิ้ง buffer (`eventsReleased = true`) เพราะ buffer ถือ `item:logged` พร้อม request/response body ทุกแถว + node output เต็ม (~5 KB/แถว, 20k แถว ≈ 85 MB heap) — subscriber ที่มาหลังจากนั้นได้แค่ `execution:finished` (เป็น `ExecutionSummary` เสมอ ไม่ใช่ detail พร้อม itemLogs) แล้วโหลดรายละเอียดจาก DB เหมือนงานในอดีต; snapshot ของงานยังอยู่ในรายการ `recent` ของ Current Tasks 5 นาที (`FINISHED_TASK_RETENTION_MS`) ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
 
 | Event `type` | Emitted When | Key Payload |
 | :--- | :--- | :--- |
@@ -87,6 +88,8 @@ flowchart TD
 | `loop:node_step` | ทุกโหนดย่อยใน Loop (ทั้ง `started` และ `completed`) | `loopNodeId`, `loopDepth`, `iterationPath` (`Row 1/4 › Sub 2/3`), `nodeId`, `phase`, `status`, `branch`, `durationMs`, `dataPreview` |
 | `loop:progress` | จบแต่ละ iteration | `loopNodeId`, `completed`, `total`, `successCount`, `failedCount` |
 | `item:logged` | บันทึก audit log 1 รายการ | `item` (`ExecutionItemLog` พร้อม `maskedHeaders`) |
+| `execution:paused` | หยุดชั่วคราวเมื่อ `pauseOnError` ทำงาน | `execution` summary (`status: 'paused'`), `reason` |
+| `execution:resumed` | กด Resume งานที่ paused อยู่ | `execution` summary (`status: 'running'`), `retryFailed` |
 | `execution:finished` | จบการรัน (`completed`/`failed`/`stopped`) | `execution` summary สุดท้าย |
 
 ### Related Pages

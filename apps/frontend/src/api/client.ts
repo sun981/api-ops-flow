@@ -15,6 +15,11 @@ import type {
   DraftTracePreviewResult,
   EnvType,
   ExecutionDetail,
+  ExecutionDetailViewOptions,
+  ExecutionItemLogPage,
+  ExecutionItemLogPageQuery,
+  ExecutionFailureSummary,
+  ExecutionItemPatch,
   ExecutionMode,
   ExecutionStepLog,
   ExecutionStreamEvent,
@@ -506,6 +511,23 @@ export const api = {
     await apiFetch(`/api/executions/${executionId}/stop`, { method: 'POST' });
   },
 
+  async resumeExecution(
+    executionId: string,
+    retryFailed = true
+  ): Promise<{ ok: boolean; executionId: string; retryFailed: boolean }> {
+    return apiFetch(`/api/executions/${executionId}/resume`, {
+      method: 'POST',
+      body: JSON.stringify({ retryFailed }),
+    });
+  },
+
+  async getFailureSummary(executionId: string): Promise<ExecutionFailureSummary> {
+    const res = await apiFetch<{ summary: ExecutionFailureSummary }>(
+      `/api/executions/${executionId}/failure-summary`
+    );
+    return res.summary;
+  },
+
   async listExecutions(filters?: {
     workflowId?: string;
     projectId?: string;
@@ -522,20 +544,50 @@ export const api = {
     return res.items;
   },
 
-  async getExecutionDetail(id: string): Promise<ExecutionDetail> {
-    const res = await apiFetch<{ item: ExecutionDetail }>(`/api/executions/${id}`);
+  /**
+   * Full detail by default. Pass `{ items: 'none' }` (and/or `{ outputs: 'none' }`) when the caller does
+   * not need item logs / node output blobs — a 20k-row bulk run is ~135 MB of JSON in full.
+   */
+  async getExecutionDetail(id: string, view?: ExecutionDetailViewOptions): Promise<ExecutionDetail> {
+    const params = new URLSearchParams();
+    if (view?.items) params.set('items', view.items);
+    if (view?.outputs) params.set('outputs', view.outputs);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await apiFetch<{ item: ExecutionDetail }>(`/api/executions/${id}${qs}`);
     return res.item;
+  },
+
+  /** One page of item logs (+ per-status counts over the whole execution). Max `limit` is 1000. */
+  async listExecutionItems(
+    id: string,
+    query: ExecutionItemLogPageQuery = {}
+  ): Promise<ExecutionItemLogPage> {
+    const params = new URLSearchParams();
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.status) params.set('status', query.status);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return apiFetch<ExecutionItemLogPage>(`/api/executions/${id}/items${qs}`);
   },
 
   async patchExecutionItem(
     executionId: string,
     itemId: string,
-    payload: { mappedPayload?: unknown; originalRow?: Record<string, unknown> }
-  ): Promise<void> {
-    await apiFetch(`/api/executions/${executionId}/items/${itemId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
+    payload: {
+      mappedPayload?: unknown;
+      setFields?: Record<string, unknown>;
+      originalRow?: Record<string, unknown>;
+      reason?: string;
+    }
+  ): Promise<{ patch?: ExecutionItemPatch | null }> {
+    const res = await apiFetch<{ item?: { patch?: ExecutionItemPatch | null } }>(
+      `/api/executions/${executionId}/items/${itemId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+    return { patch: res.item?.patch ?? null };
   },
 
   async listActiveExecutions(): Promise<{
@@ -677,7 +729,10 @@ export const api = {
         onConnectionStateChange?.(attempt >= 2 ? 'disconnected' : 'reconnecting');
 
         // Probe actual backend status before ever claiming the execution finished!
-        void fetch(`/api/executions/${executionId}`, { credentials: 'same-origin' })
+        // Status-only probe: skip item logs and node output blobs (can be 100+ MB on bulk runs).
+        void fetch(`/api/executions/${executionId}?items=none&outputs=none`, {
+          credentials: 'same-origin',
+        })
           .then(async (res) => {
             if (closed || finished) return;
             if (res.status === 401 || res.status === 403) {
@@ -686,7 +741,11 @@ export const api = {
             }
             if (res.ok) {
               const data = (await res.json()) as { item?: ExecutionDetail };
-              if (data.item && data.item.status !== 'running') {
+              if (
+                data.item &&
+                data.item.status !== 'running' &&
+                data.item.status !== 'paused'
+              ) {
                 finished = true;
                 cleanup();
                 onEvent({ type: 'execution:finished', execution: data.item });

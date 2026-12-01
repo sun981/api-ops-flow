@@ -80,6 +80,7 @@ import {
   type ExecutionDetail,
   type ExecutionItemLog,
   type ExecutionMode,
+  type ItemStatus,
   type ExecutionSummary,
   type FieldMapperConfig,
   type FieldMapperInputPort,
@@ -130,6 +131,19 @@ import {
 import { autoLayoutNodes } from './utils/graphLayout';
 import { NodeInspector } from './components/NodeInspector';
 import { ExecutionDrawer, type LiveTraceEvent } from './components/ExecutionDrawer';
+
+/** Rows per page when inspecting a finished run in the Execution Drawer. */
+const DRAWER_ITEM_PAGE_SIZE = 500;
+
+interface DrawerItemsPagingState {
+  executionId: string;
+  total: number;
+  totalAll: number;
+  statusCounts: Partial<Record<ItemStatus, number>>;
+  statusFilter: 'all' | 'failed';
+  loading: boolean;
+  error: string | null;
+}
 import { CurrentTasksMenu, formatTriggerBadge } from './components/CurrentTasksMenu';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
@@ -814,6 +828,66 @@ export default function App() {
   // Execution state
   const [currentExecution, setCurrentExecution] = useState<ExecutionSummary | null>(null);
   const [liveItems, setLiveItems] = useState<ExecutionItemLog[]>([]);
+  // Server-side paging of a finished run's item logs (null while streaming a live run over SSE).
+  const [liveItemsPaging, setLiveItemsPaging] = useState<DrawerItemsPagingState | null>(null);
+  const itemsPageSeqRef = useRef(0);
+  const resetDrawerItemsPaging = useCallback(() => {
+    itemsPageSeqRef.current += 1; // drop any in-flight page response
+    setLiveItemsPaging(null);
+  }, []);
+  /** Load one page of a finished run's item logs into the drawer (offset 0 replaces, >0 appends). */
+  const loadDrawerItemsPage = useCallback(
+    async (executionId: string, statusFilter: 'all' | 'failed', offset: number) => {
+      const seq = ++itemsPageSeqRef.current;
+      setLiveItemsPaging((prev) =>
+        prev && prev.executionId === executionId
+          ? { ...prev, statusFilter, loading: true, error: null }
+          : {
+              executionId,
+              total: 0,
+              totalAll: 0,
+              statusCounts: {},
+              statusFilter,
+              loading: true,
+              error: null,
+            }
+      );
+      try {
+        const page = await api.listExecutionItems(executionId, {
+          offset,
+          limit: DRAWER_ITEM_PAGE_SIZE,
+          ...(statusFilter === 'failed' ? { status: 'failed' as const } : {}),
+        });
+        if (seq !== itemsPageSeqRef.current) return;
+        setLiveItems((prev) => {
+          if (offset === 0) return page.items;
+          const seen = new Set(prev.map((i) => i.id));
+          return [...prev, ...page.items.filter((i) => !seen.has(i.id))];
+        });
+        setLiveItemsPaging({
+          executionId,
+          total: page.total,
+          totalAll: page.totalAll,
+          statusCounts: page.statusCounts,
+          statusFilter,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (seq !== itemsPageSeqRef.current) return;
+        setLiveItemsPaging((prev) =>
+          prev
+            ? {
+                ...prev,
+                loading: false,
+                error: err instanceof Error ? err.message : 'Failed to load item logs',
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
   const [traceEvents, setTraceEvents] = useState<LiveTraceEvent[]>([]);
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const [activeHud, setActiveHud] = useState<{
@@ -1132,6 +1206,7 @@ export default function App() {
       setNodeOutputs({});
       setCurrentExecution(null);
       setLiveItems([]);
+      resetDrawerItemsPaging();
       setTraceEvents([]);
       setActiveNodeId(null);
       setActiveHud(null);
@@ -1166,7 +1241,8 @@ export default function App() {
         .then(async (execs) => {
           if (activeWorkflowIdRef.current !== wf.id || execs.length === 0) return;
           const latest = execs.find((e) => e.mode !== 'dry_run') ?? execs[0];
-          const detail = await api.getExecutionDetail(latest.id);
+          // Only node outputs are needed here — skip item logs (tens of MB on bulk runs).
+          const detail = await api.getExecutionDetail(latest.id, { items: 'none' });
           if (activeWorkflowIdRef.current !== wf.id) return;
           const hydrated: Record<string, unknown> = {};
           for (const nr of detail.nodeRuns) {
@@ -2364,9 +2440,10 @@ export default function App() {
     watchingExecutionIdRef.current = summary.id;
     seenRunningIdsRef.current.add(summary.id);
     setCurrentExecution(summary);
-    setIsRunning(summary.status === 'running');
+    setIsRunning(summary.status === 'running' || summary.status === 'paused');
     setNodeRuntime({});
     setLiveItems([]);
+    resetDrawerItemsPaging();
     setTraceEvents([]);
     setActiveNodeId(null);
     setActiveHud({
@@ -2502,6 +2579,23 @@ export default function App() {
             );
             return next;
           });
+        } else if (ev.type === 'execution:paused') {
+          setCurrentExecution(ev.execution);
+          setActiveNodeId(null);
+          setActiveHud({
+            nodeLabel: 'Paused on Error',
+            dataPreview: ev.reason,
+            status: 'failed',
+            triggerType: ev.execution.triggerType ?? summary.triggerType,
+          });
+        } else if (ev.type === 'execution:resumed') {
+          setCurrentExecution(ev.execution);
+          setActiveHud({
+            nodeLabel: 'Resumed Execution',
+            dataPreview: ev.retryFailed ? 'Retrying failed rows…' : 'Continuing remaining rows…',
+            status: 'running',
+            triggerType: ev.execution.triggerType ?? summary.triggerType,
+          });
         } else if (ev.type === 'execution:finished') {
           setCurrentExecution(ev.execution);
           setIsRunning(false);
@@ -2555,6 +2649,7 @@ export default function App() {
       setIsRunning(true);
       setNodeRuntime({});
       setLiveItems([]);
+      resetDrawerItemsPaging();
       setTraceEvents([]);
       setActiveNodeId(null);
       setActiveHud({ nodeLabel: 'Initializing pipeline...', status: 'running' });
@@ -2604,7 +2699,7 @@ export default function App() {
       setActiveEnv(ex.env);
       setDismissedBannerIds((prev) => prev.filter((id) => id !== ex.id));
 
-      if (ex.status === 'running') {
+      if (ex.status === 'running' || ex.status === 'paused') {
         attachToExecution(ex);
         showToast(`Watching "${ex.workflowName}" live (${ex.env})`);
         return;
@@ -2614,10 +2709,12 @@ export default function App() {
       try {
         unsubscribeRef.current?.();
         unsubscribeRef.current = null;
-        const detail = await api.getExecutionDetail(ex.id);
+        // Node outputs for the canvas; item logs are paged separately (a 20k-row run is ~60 MB of logs).
+        const detail = await api.getExecutionDetail(ex.id, { items: 'none' });
         watchingExecutionIdRef.current = detail.id;
         setCurrentExecution(detail);
-        setLiveItems(detail.itemLogs);
+        setLiveItems([]);
+        void loadDrawerItemsPage(detail.id, 'all', 0);
         setTraceEvents([]);
         setIsRunning(false);
         setActiveNodeId(null);
@@ -2647,7 +2744,7 @@ export default function App() {
         showToast(err instanceof Error ? err.message : 'Failed to load execution detail');
       }
     },
-    [attachToExecution, loadWorkflowIntoCanvas, showToast]
+    [attachToExecution, loadDrawerItemsPage, loadWorkflowIntoCanvas, showToast]
   );
 
   const handleStopTaskById = useCallback(
@@ -2691,7 +2788,7 @@ export default function App() {
         if (ev.type === 'active:upsert') {
           const task = ev.task;
           const ex = task.execution;
-          if (ex.status === 'running') {
+          if (ex.status === 'running' || ex.status === 'paused') {
             setActiveTasks((prev) => {
               const filtered = prev.filter((t) => t.execution.id !== ex.id);
               return [task, ...filtered].sort((a, b) =>
@@ -2898,6 +2995,15 @@ export default function App() {
     if (!currentExecution) return;
     await api.stopExecution(currentExecution.id);
     showToast('Stop signal sent');
+  };
+
+  const handleResumePaused = async (executionId: string) => {
+    try {
+      await api.resumeExecution(executionId, true);
+      showToast('Resumed execution (retrying patched rows)');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to resume execution');
+    }
   };
 
   const handleConnect = useCallback(
@@ -4222,7 +4328,11 @@ export default function App() {
             activeTasks={activeTasks}
             recentTasks={recentTasks}
             streamConnected={tasksStreamConnected}
-            watchingExecutionId={currentExecution?.status === 'running' ? currentExecution.id : null}
+            watchingExecutionId={
+              currentExecution?.status === 'running' || currentExecution?.status === 'paused'
+                ? currentExecution.id
+                : null
+            }
             autoFollow={autoFollowActive}
             onToggleAutoFollow={handleToggleAutoFollow}
             onWatchTask={(task) => void handleWatchTask(task)}
@@ -6077,9 +6187,25 @@ export default function App() {
             <ExecutionDrawer
               execution={currentExecution}
               items={liveItems}
+              itemsPaging={
+                liveItemsPaging && currentExecution && liveItemsPaging.executionId === currentExecution.id
+                  ? {
+                      ...liveItemsPaging,
+                      onLoadMore: () =>
+                        void loadDrawerItemsPage(
+                          liveItemsPaging.executionId,
+                          liveItemsPaging.statusFilter,
+                          liveItems.length
+                        ),
+                      onStatusFilterChange: (filter) =>
+                        void loadDrawerItemsPage(liveItemsPaging.executionId, filter, 0),
+                    }
+                  : null
+              }
               traceEvents={traceEvents}
               isRunning={isRunning}
               onStop={() => void handleStop()}
+              onResumePaused={(execId) => void handleResumePaused(execId)}
               onTestFirstRow={() => void requestRun('test_first_row')}
               onRunFull={() => void requestRun('full')}
               onRetryFailed={(execId) => void requestRun('retry_failed', { parentExecutionId: execId })}

@@ -1412,9 +1412,72 @@ export type ExecutionMode =
   | 'retry_failed'
   | 'dry_run'
   | 'resume_incomplete';
-export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'stopped';
+export type ExecutionStatus = 'running' | 'paused' | 'completed' | 'failed' | 'stopped';
 export type ItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped' | 'stopped';
 export type TriggerType = 'manual' | 'schedule' | 'webhook' | 'mcp';
+
+export interface ExecutionItemPatch {
+  id: string;
+  executionId: string;
+  itemLogId: string;
+  itemIndex: number;
+  previousPayload: unknown;
+  nextPayload: unknown;
+  changedPaths: string[];
+  reason: string;
+  patchedBy: string;
+  actorType: 'mcp' | 'human';
+  createdAt: string;
+}
+
+export interface ExecutionFailureSampleItem {
+  itemId: string;
+  itemIndex: number;
+  loopNodeId: string;
+  mappedPayload: unknown;
+  requestUrl: string | null;
+  requestBody: unknown;
+  responseBody: unknown;
+  errorMessage: string | null;
+  failedStepIndex: number | null;
+  succeededStepsCount: number;
+  patchCount: number;
+}
+
+export interface ExecutionFailureGroup {
+  groupKey: string;
+  failedNodeId: string;
+  failedNodeLabel: string;
+  failedNodeType: NodeType | string | null;
+  httpMethod: string | null;
+  httpStatus: number | null;
+  errorCode: string | null;
+  field: string | null;
+  summary: string;
+  sampleMessage: string;
+  count: number;
+  itemIds: string[];
+  itemIndices: number[];
+  sampleItems: ExecutionFailureSampleItem[];
+}
+
+export interface ExecutionFailureSummary {
+  executionId: string;
+  workflowId: string;
+  workflowName: string;
+  env: EnvType;
+  mode: ExecutionMode;
+  status: ExecutionStatus;
+  totalItems: number;
+  successCount: number;
+  failedCount: number;
+  stoppedCount: number;
+  skippedCount: number;
+  totalFailedItems: number;
+  groupCount: number;
+  groups: ExecutionFailureGroup[];
+  pausedReason?: string | null;
+}
 
 export interface ExecutionSummary {
   id: string;
@@ -1464,8 +1527,10 @@ export interface ExecutionStepLog {
   requestBody: unknown;
   httpStatus: number | null;
   responseBody: unknown;
+  responseHeaders?: Record<string, string> | null;
   errorMessage: string | null;
   durationMs: number;
+  replayed?: boolean;
   dbDialect?: DbDialect | null;
   dbOperation?: DbOperationType | null;
   dbTable?: string | null;
@@ -1482,6 +1547,7 @@ export interface ExecutionItemLog {
   status: ItemStatus;
   originalRow: Record<string, unknown> | null;
   mappedPayload: unknown;
+  originalMappedPayload?: unknown;
   httpMethod: string | null;
   requestUrl: string | null;
   maskedHeaders: Record<string, string> | null;
@@ -1491,12 +1557,52 @@ export interface ExecutionItemLog {
   errorMessage: string | null;
   durationMs: number;
   steps?: ExecutionStepLog[];
+  patches?: ExecutionItemPatch[];
   createdAt: string;
 }
 
 export interface ExecutionDetail extends ExecutionSummary {
   nodeRuns: ExecutionNodeRun[];
   itemLogs: ExecutionItemLog[];
+  /** True when the caller asked for `items=none`: `itemLogs` is empty on purpose, not because the run logged nothing. */
+  itemLogsOmitted?: boolean;
+  /** True when the caller asked for `outputs=none`: each `nodeRuns[].output` is null; `outputPreview` is still filled. */
+  nodeOutputsOmitted?: boolean;
+}
+
+/**
+ * Optional slimmer views of an execution detail. Defaults return everything (the original contract).
+ * Large bulk runs can produce 100+ MB of detail JSON, so callers that only need status or node outputs
+ * should ask for less.
+ */
+export interface ExecutionDetailViewOptions {
+  /** `'none'` skips loading `execution_item_logs` (and their patches). Default `'all'`. */
+  items?: 'all' | 'none';
+  /** `'none'` drops the full `nodeRuns[].output` blobs but keeps `outputPreview`. Default `'full'`. */
+  outputs?: 'full' | 'none';
+}
+
+/** Query for `GET /api/executions/:id/items` (paged item logs). */
+export interface ExecutionItemLogPageQuery {
+  /** Rows to skip (default 0). */
+  offset?: number;
+  /** Page size (default 200, max 1000). */
+  limit?: number;
+  /** Only rows with this status (e.g. `'failed'` to fix & retry). */
+  status?: ItemStatus;
+}
+
+/** One page of item logs, ordered like `ExecutionDetail.itemLogs` (itemIndex, then createdAt). */
+export interface ExecutionItemLogPage {
+  items: ExecutionItemLog[];
+  /** Rows matching the status filter (all rows when no filter). */
+  total: number;
+  /** All item logs of the execution, regardless of filter. */
+  totalAll: number;
+  offset: number;
+  limit: number;
+  /** Item log count per status over the whole execution (all loop depths, like `itemLogs`). */
+  statusCounts: Partial<Record<ItemStatus, number>>;
 }
 
 export type ExecutionStreamEvent =
@@ -1540,6 +1646,8 @@ export type ExecutionStreamEvent =
       error?: string | null;
     }
   | { type: 'item:logged'; item: ExecutionItemLog; loopDepth?: number }
+  | { type: 'execution:paused'; execution: ExecutionSummary; reason: string }
+  | { type: 'execution:resumed'; execution: ExecutionSummary; retryFailed: boolean }
   | { type: 'execution:finished'; execution: ExecutionSummary };
 
 export interface ActiveExecutionSnapshot {

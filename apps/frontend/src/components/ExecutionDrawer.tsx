@@ -22,7 +22,13 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ExecutionItemLog, ExecutionSummary, NodeType, WikiHttpMethod } from '@api-ops/shared';
+import type {
+  ExecutionItemLog,
+  ExecutionSummary,
+  ItemStatus,
+  NodeType,
+  WikiHttpMethod,
+} from '@api-ops/shared';
 import { buildJsonDisplayPreview, JSON_DEBUG_PREVIEW_OPTIONS, trimJsonSample } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from './SyntaxEditor';
@@ -42,12 +48,32 @@ export interface LiveTraceEvent {
   error?: string | null;
 }
 
+/**
+ * Server-side paging for a finished run's item logs (set when inspecting a past run; null while
+ * streaming a live run, where `items` arrive over SSE). Counts come from the server because
+ * `items` holds only the loaded pages.
+ */
+export interface ExecutionItemsPaging {
+  /** Rows matching the current status filter. */
+  total: number;
+  /** All item logs of the execution. */
+  totalAll: number;
+  statusCounts: Partial<Record<ItemStatus, number>>;
+  statusFilter: 'all' | 'failed';
+  loading: boolean;
+  error: string | null;
+  onLoadMore: () => void;
+  onStatusFilterChange: (filter: 'all' | 'failed') => void;
+}
+
 interface ExecutionDrawerProps {
   execution: ExecutionSummary | null;
   items: ExecutionItemLog[];
+  itemsPaging?: ExecutionItemsPaging | null;
   traceEvents: LiveTraceEvent[];
   isRunning: boolean;
   onStop: () => void;
+  onResumePaused?: (executionId: string) => void;
   onTestFirstRow: () => void;
   onRunFull: () => void;
   onRetryFailed: (executionId: string) => void;
@@ -59,9 +85,11 @@ interface ExecutionDrawerProps {
 export function ExecutionDrawer({
   execution,
   items,
+  itemsPaging = null,
   traceEvents,
   isRunning,
   onStop,
+  onResumePaused,
   onTestFirstRow,
   onRunFull,
   onRetryFailed,
@@ -75,18 +103,28 @@ export function ExecutionDrawer({
   const [inspectStepIdx, setInspectStepIdx] = useState(0);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
+  const [editReason, setEditReason] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
-  const total = execution?.totalItems ?? items.length;
-  const completed = items.length;
+  const isPaused = execution?.status === 'paused';
+  // Paged mode: `items` is only the loaded pages, so counts come from the server.
+  const allItemsCount = itemsPaging ? itemsPaging.totalAll : items.length;
+  const total = execution?.totalItems ?? allItemsCount;
+  const completed = allItemsCount;
   const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
-  const failedCount = items.filter((i) => i.status === 'failed').length;
-  const successCount = items.filter((i) => i.status === 'success').length;
+  const failedCount = itemsPaging
+    ? (itemsPaging.statusCounts.failed ?? 0)
+    : items.filter((i) => i.status === 'failed').length;
+  const successCount = itemsPaging
+    ? (itemsPaging.statusCounts.success ?? 0)
+    : items.filter((i) => i.status === 'success').length;
+  const pagingRemaining = itemsPaging ? Math.max(0, itemsPaging.total - items.length) : 0;
 
   const openEditor = (item: ExecutionItemLog) => {
     setEditingItem(item);
     setEditJson(JSON.stringify(item.mappedPayload ?? item.requestBody ?? {}, null, 2));
+    setEditReason('');
     setEditError(null);
   };
 
@@ -100,7 +138,10 @@ export function ExecutionDrawer({
     try {
       const parsed = JSON.parse(editJson);
       setSavingEdit(true);
-      await api.patchExecutionItem(execution.id, editingItem.id, { mappedPayload: parsed });
+      await api.patchExecutionItem(execution.id, editingItem.id, {
+        mappedPayload: parsed,
+        ...(editReason.trim() ? { reason: editReason.trim() } : {}),
+      });
       onItemEdited(editingItem.id, parsed);
       setEditingItem(null);
     } catch (err) {
@@ -184,11 +225,11 @@ export function ExecutionDrawer({
           >
             <Eye className="inline h-3 w-3" />
           </button>
-          {item.status === 'failed' && !isRunning && (
+          {item.status === 'failed' && (!isRunning || isPaused) && (
             <button
               type="button"
               onClick={() => openEditor(item)}
-              title="Fix payload before Retry Failed"
+              title="Fix loop item input payload before Retry Failed or Resume"
               className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
             >
               <Edit3 className="h-3 w-3" /> Fix
@@ -245,7 +286,11 @@ export function ExecutionDrawer({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <ListChecks className="h-3 w-3" /> Items ({items.length})
+              <ListChecks className="h-3 w-3" /> Items (
+              {itemsPaging
+                ? `${items.length.toLocaleString()}/${itemsPaging.total.toLocaleString()}`
+                : items.length}
+              )
             </button>
             <button
               type="button"
@@ -269,11 +314,13 @@ export function ExecutionDrawer({
                 className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
                   execution.status === 'running'
                     ? 'bg-sky-500/20 text-sky-300'
-                    : execution.status === 'completed'
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : execution.status === 'stopped'
-                        ? 'bg-amber-500/20 text-amber-300'
-                        : 'bg-rose-500/20 text-rose-300'
+                    : execution.status === 'paused'
+                      ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                      : execution.status === 'completed'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : execution.status === 'stopped'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-rose-500/20 text-rose-300'
                 }`}
               >
                 {execution.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -396,7 +443,7 @@ export function ExecutionDrawer({
                 </div>
               )}
 
-              {execution && items.length > 0 && !execution.exportFileName && (
+              {execution && allItemsCount > 0 && !execution.exportFileName && (
                 <a
                   href={api.getExportDownloadUrl(execution.id, 'xlsx')}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
@@ -407,14 +454,26 @@ export function ExecutionDrawer({
               )}
             </>
           ) : (
-            <button
-              type="button"
-              onClick={onStop}
-              className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
-            >
-              <Square className="h-3 w-3" />
-              Stop Run
-            </button>
+            <>
+              {execution && isPaused && onResumePaused && (
+                <button
+                  type="button"
+                  onClick={() => onResumePaused(execution.id)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                >
+                  <Play className="h-3 w-3" />
+                  Resume Run
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onStop}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+              >
+                <Square className="h-3 w-3" />
+                Stop Run
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -481,6 +540,76 @@ export function ExecutionDrawer({
                   ))}
                 </div>
               )}
+            </div>
+          ) : itemsPaging ? (
+            <div className="flex h-full flex-col">
+              <div className="flex h-7 shrink-0 items-center gap-2 border-b border-slate-800 px-3 text-[11px] text-slate-400">
+                <div className="flex rounded-md border border-slate-800 bg-slate-950 p-0.5">
+                  {(['all', 'failed'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      disabled={itemsPaging.loading}
+                      onClick={() => itemsPaging.onStatusFilterChange(f)}
+                      className={`rounded px-2 py-0.5 font-medium transition disabled:opacity-60 ${
+                        itemsPaging.statusFilter === f
+                          ? f === 'failed'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-700 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {f === 'all'
+                        ? `All (${itemsPaging.totalAll.toLocaleString()})`
+                        : `Failed (${(itemsPaging.statusCounts.failed ?? 0).toLocaleString()})`}
+                    </button>
+                  ))}
+                </div>
+                <span>
+                  แสดง {items.length.toLocaleString()} จาก {itemsPaging.total.toLocaleString()} แถว
+                </span>
+                {itemsPaging.loading && <Loader2 className="h-3 w-3 animate-spin text-sky-400" />}
+                {itemsPaging.error && <span className="truncate text-rose-300">{itemsPaging.error}</span>}
+                {pagingRemaining > 0 && (
+                  <button
+                    type="button"
+                    disabled={itemsPaging.loading}
+                    onClick={itemsPaging.onLoadMore}
+                    className="ml-auto inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-60"
+                  >
+                    โหลดเพิ่ม ({pagingRemaining.toLocaleString()} แถวที่เหลือ)
+                  </button>
+                )}
+              </div>
+              <div className="min-h-0 flex-1">
+                {items.length === 0 ? (
+                  <div className="flex h-full items-center justify-center text-xs text-slate-500">
+                    {itemsPaging.loading
+                      ? 'กำลังโหลด item logs…'
+                      : itemsPaging.statusFilter === 'failed'
+                        ? 'ไม่มีแถวที่ failed ใน execution นี้'
+                        : 'ไม่มี item logs ใน execution นี้'}
+                  </div>
+                ) : items.length > 100 ? (
+                  <VirtualTable
+                    items={items}
+                    rowHeight={34}
+                    maxHeight={148}
+                    colSpan={7}
+                    header={tableHeader}
+                    renderRow={(it) => renderItemRow(it)}
+                    tableClassName="w-full text-left text-xs"
+                    containerClassName="h-full overflow-auto"
+                  />
+                ) : (
+                  <div className="h-full overflow-auto">
+                    <table className="w-full text-left text-xs">
+                      {tableHeader}
+                      <tbody>{items.map((item) => renderItemRow(item))}</tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           ) : items.length === 0 ? (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">
@@ -626,6 +755,11 @@ export function ExecutionDrawer({
                     <span className="font-mono text-[10px] opacity-75">
                       {st.httpMethod} {st.httpStatus === 0 ? 'DRY' : (st.httpStatus ?? 'ERR')} ({st.durationMs}ms)
                     </span>
+                    {st.replayed && (
+                      <span className="rounded bg-cyan-500/20 px-1 py-0.2 text-[9px] font-bold uppercase text-cyan-300">
+                        Replayed
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -664,6 +798,63 @@ export function ExecutionDrawer({
                   })()}
                 </pre>
               </div>
+              {inspectItem.patches && inspectItem.patches.length > 0 && (
+                <div className="col-span-2 mt-1 rounded-xl border border-amber-500/30 bg-amber-950/15 p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-amber-200">
+                      Payload Patch Audit History ({inspectItem.patches.length})
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Loop input (`loop.item`) edits preserved permanently
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {inspectItem.patches.map((p) => (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-[11px]"
+                      >
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.2 text-[9px] font-bold uppercase ${
+                                p.actorType === 'mcp'
+                                  ? 'bg-fuchsia-500/20 text-fuchsia-200'
+                                  : 'bg-sky-500/20 text-sky-200'
+                              }`}
+                            >
+                              {p.patchedBy}
+                            </span>
+                            <span className="font-medium text-amber-100">{p.reason}</span>
+                            {p.changedPaths.length > 0 && (
+                              <span className="font-mono text-[10px] text-cyan-300">
+                                [{p.changedPaths.join(', ')}]
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-500">
+                            {new Date(p.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <div className="mb-0.5 text-[10px] text-rose-300">Before</div>
+                            <pre className="max-h-28 overflow-auto rounded bg-slate-900 p-1.5 font-mono text-[10px] text-slate-300">
+                              {JSON.stringify(p.previousPayload, null, 2)}
+                            </pre>
+                          </div>
+                          <div>
+                            <div className="mb-0.5 text-[10px] text-emerald-300">After</div>
+                            <pre className="max-h-28 overflow-auto rounded bg-slate-900 p-1.5 font-mono text-[10px] text-emerald-200">
+                              {JSON.stringify(p.nextPayload, null, 2)}
+                            </pre>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -691,6 +882,18 @@ export function ExecutionDrawer({
                   Error: {editingItem.errorMessage}
                 </div>
               )}
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  Patch Reason (recorded in permanent audit log)
+                </label>
+                <input
+                  type="text"
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                  placeholder="e.g. Fix invalid email format before retry"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
               <SyntaxEditor
                 value={editJson}
                 onChange={setEditJson}

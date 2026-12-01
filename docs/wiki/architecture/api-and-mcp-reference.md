@@ -100,14 +100,18 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `POST` | `/api/executions/inspect-risk` | ตรวจจับ Mutating HTTP requests และประมาณจำนวนแถวก่อนยิง `PROD` |
-| `POST` | `/api/executions/run` | เริ่มรัน (`full` / `run_to_node` / `test_first_row` / `retry_failed`) คืน `202` พร้อม `execution` (หรือ `409` หาก PROD ขาด `confirmProd`) |
-| `POST` | `/api/executions/:id/stop` | ส่งสัญญาณ `AbortController.abort()` หยุดการรันทันที |
-| `GET` | `/api/executions/active` | รายการงานที่กำลังรันอยู่ (`active`) และงานที่เพิ่งจบใน 5 นาที (`recent`) พร้อมโหนดปัจจุบัน, `currentRowText`, ตัวนับ items และ `triggerType` |
+| `POST` | `/api/executions/run` | เริ่มรัน (`full` / `run_to_node` / `test_first_row` / `retry_failed` / `dry_run` / `resume_incomplete`, รองรับ `pauseOnError` + `pauseAfterFailures`) คืน `202` พร้อม `execution` (หรือ `409` หาก PROD ขาด `confirmProd`) |
+| `POST` | `/api/executions/:id/stop` | ส่งสัญญาณ `AbortController.abort()` หยุดการรันทันที (ปลุก execution ที่ `paused` อยู่ด้วย) |
+| `POST` | `/api/executions/:id/resume` | ปลุก execution ที่อยู่ในสถานะ `paused` ให้ทำงานต่อใน execution เดิม (`{ retryFailed?: boolean }`, ค่าเริ่มต้น `true`) |
+| `GET` | `/api/executions/:id/failure-summary` | คืนสรุป error แบบจัดกลุ่ม (`groups[]` พร้อม `count`, `itemIds`, `sampleItems`) เพื่อลดภาระการไล่อ่านทีละแถว |
+| `GET` | `/api/executions/active` | รายการงานที่กำลังรัน/paused อยู่ (`active`) และงานที่เพิ่งจบใน 5 นาที (`recent`) พร้อมโหนดปัจจุบัน, `currentRowText`, ตัวนับ items และ `triggerType` |
 | `GET` | `/api/executions/active/stream` | Global SSE stream broadcast (`active:snapshot` / `active:upsert` / `active:removed`) ให้ UI เห็นงานจาก MCP, Cron, Webhook และแท็บอื่นแบบ real-time |
-| `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time (replay event ที่ผ่านมาทั้งหมดเมื่อ attach กลางคัน) |
+| `GET` | `/api/executions/:id/stream` | SSE stream ส่ง events แบบ real-time (รองรับ `?after=` / `Last-Event-ID`, `execution:paused`, `execution:resumed`) — replay ได้ระหว่างรันและ 30 วิหลังจบ; หลังจากนั้น (หรือเมื่อ handle ถูกลบแล้ว) ส่งเฉพาะ `execution:finished` พร้อม `ExecutionSummary` |
 | `GET` | `/api/executions` | ประวัติ Execution ทั้งหมด (Audit Logs — รองรับ `?workflowId=&projectId=&env=&status=&limit=`) |
-| `GET` | `/api/executions/:id` | รายละเอียดเต็ม (`nodeRuns` + `itemLogs`) |
-| `PATCH` | `/api/executions/:id/items/:itemId` | แก้ `mappedPayload` ของแถวที่ failed เพื่อเตรียม `retry_failed` |
+| `GET` | `/api/executions/:id` | รายละเอียดเต็ม (`nodeRuns` + `itemLogs` พร้อม `steps[]`, `patches[]` และ `originalMappedPayload`) — **Slim views (opt-in, ค่าเริ่มต้นยังเต็มเหมือนเดิม):** `?items=none` ไม่โหลด `execution_item_logs`/patches (`itemLogs: []`, `itemLogsOmitted: true`) ใช้ตอน hydrate node outputs เมื่อเปิด Workflow; `?outputs=none` ตัด `nodeRuns[].output` (คง `outputPreview`, `nodeOutputsOmitted: true`); ค่าอื่นได้ `400` — งาน 20k แถว: เต็ม ≈ 135 MB, `items=none` ≈ 76 MB, `items=none&outputs=none` ≈ 23 KB (ใช้กับ status probe ตอน SSE หลุด) |
+| `GET` | `/api/executions/:id/items` | **Paged item logs** (`?offset=` default 0, `?limit=` default 200 / max 1000, `?status=` เช่น `failed`) เรียงเหมือน `itemLogs` ใน detail (`item_index`, `created_at`) ใช้ index `idx_item_logs_execution`; คืน `{ items, total (ตาม filter), totalAll, offset, limit, statusCounts }` — `statusCounts` นับทุก item log ของ execution (ทุก loop depth) ไม่ขึ้นกับ filter; ใช้โดย Execution Drawer (ดูงานที่จบแล้ว) และ Audit Logs แทนการโหลด detail เต็ม (20k แถว: หน้า 500 แถว ≈ 1.6 MB vs detail ≈ 135 MB); ค่าผิด → `400`, ไม่พบ execution → `404` |
+| `PATCH` | `/api/executions/:id/items/:itemId` | แก้ loop item input (`mappedPayload` หรือ `setFields` + `reason`) พร้อมบันทึกประวัติถาวรลง `execution_item_patches` |
+| `PATCH` | `/api/executions/:id/items` | แก้หลายแถวในครั้งเดียวแบบ atomic transaction (1–500 แถว) พร้อมบันทึก `execution_item_patches` |
 | `GET` | `/api/executions/:id/export` | ดาวน์โหลดรายงาน `.xlsx` / `.csv` |
 
 ### Code Sandbox, SQL Query Preview & Custom Nodes
@@ -130,7 +134,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (28 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (32 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
 
@@ -153,10 +157,14 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
 | `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
 | `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |
-| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed`, `dry_run`) พร้อมคืน `liveSnapshot` เมื่อ `waitForCompletion: false` หรือ timeout | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
-| `get_execution_detail` | ดูผลทุกโหนดและ item logs | Mask secret headers อัตโนมัติ |
-| `list_active_executions` | ดูรายการงานที่กำลังรันและเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
-| `patch_execution_item` | แก้ payload แถวที่ failed ก่อน `retry_failed` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed` พร้อม step-level replay, `resume_incomplete`, `dry_run`) รองรับ `pauseOnError` + `pauseAfterFailures` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD` และ `parentExecutionId` ที่เป็น `PROD`**) |
+| `get_execution_detail` | ดูผลทุกโหนด, `itemLogs`, `steps[]` และประวัติ `patches[]` + `originalMappedPayload` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**), mask secret headers อัตโนมัติ |
+| `get_failure_summary` | สรุป error แบบจัดกลุ่ม (ตามโหนดที่พัง, HTTP status, error code/field, normalized message) พร้อม `itemIds` ทั้งกลุ่มและ `sampleItems` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `wait_for_execution` | รอแบบ event-driven จนจบ, `paused`, fail ถึงเกณฑ์ `stopOnFailCount`, หรือ timeout แล้วคืนสถานะ + `failureSummary` ในคำสั่งเดียว | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `list_active_executions` | ดูรายการงานที่กำลังรัน/paused และเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
+| `patch_execution_item` | แก้ loop item input (`loop.item` ผ่าน `mappedPayload` หรือ `setFields`) ทีละแถว พร้อมบันทึกประวัติถาวรใน `execution_item_patches` | บังคับ `reason`, ห้ามแก้แถว `success`, **บล็อก `PROD`** |
+| `patch_execution_items` | แก้ loop item input (`loop.item`) หลายแถวพร้อมกัน (1–500 แถว) แบบ atomic transaction พร้อมบันทึกประวัติถาวร (`previousPayload`, `nextPayload`, `changedPaths`, `reason`, `patchedBy='mcp'`) | บังคับ `reason`, ห้ามแก้แถว `success`, **บล็อก `PROD`** |
+| `resume_execution` | สั่งรันต่อ execution ที่อยู่ในสถานะ `paused` ใน execution เดิม (`retryFailed: true` รันซ้ำแถวที่แก้แล้วพร้อม step-level replay ก่อนต่อแถวที่เหลือ) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `list_wiki_shelves` | ดูรายชื่อชั้นหนังสือ API Wiki ทั้งหมดพร้อม `pageCount`, `unverifiedCount`, `connectionId` และ `overviewNotes` | Read-only (Progressive Disclosure) |
 | `create_wiki_shelf` | สร้างชั้นหนังสือใหม่ (เช่น `Kissflow API`) และผูก `connectionId` ได้ | ห้ามลบชั้นหนังสือผ่าน MCP |
 | `search_wiki_pages` | ค้นหาหน้า Wiki (กรองตาม `shelfId`, `query`, `section`, `pageType`, `source`, `method`, `tag`, `verificationStatus`) คืน index แบบประหยัด token | Read-only |

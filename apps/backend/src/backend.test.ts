@@ -294,6 +294,148 @@ describe('@api-ops/backend E2E integration', () => {
     expect(exportRes.rawPayload.length).toBeGreaterThan(500);
   });
 
+  it('serves slim execution detail views and a summary-only stream once the replay buffer is released', async () => {
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: DEMO_WORKFLOW_ID, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const execId = runRes.json().execution.id as string;
+    const full = (await waitForExecutionDone(execId)) as {
+      itemLogs: unknown[];
+      nodeRuns: Array<{ nodeId: string; output: unknown; outputPreview: unknown }>;
+      itemLogsOmitted?: boolean;
+      nodeOutputsOmitted?: boolean;
+    };
+    // Default view keeps the original full contract
+    expect(full.itemLogs.length).toBe(4);
+    expect(full.itemLogsOmitted).toBeUndefined();
+    expect(full.nodeOutputsOmitted).toBeUndefined();
+    const loopRun = full.nodeRuns.find((n) => n.nodeId === 'loop_1')!;
+    expect(loopRun.output).not.toBeNull();
+
+    // items=none: same node outputs, no item logs
+    const noItemsRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}?items=none`,
+    });
+    expect(noItemsRes.statusCode).toBe(200);
+    const noItems = noItemsRes.json().item as typeof full & { status: string; successCount: number };
+    expect(noItems.itemLogs).toEqual([]);
+    expect(noItems.itemLogsOmitted).toBe(true);
+    expect(noItems.nodeOutputsOmitted).toBeUndefined();
+    expect(noItems.successCount).toBeGreaterThanOrEqual(0);
+    expect(noItems.nodeRuns.find((n) => n.nodeId === 'loop_1')!.output).toEqual(loopRun.output);
+
+    // outputs=none: previews kept, full output blobs dropped
+    const statusOnlyRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}?items=none&outputs=none`,
+    });
+    expect(statusOnlyRes.statusCode).toBe(200);
+    const statusOnly = statusOnlyRes.json().item as typeof full & { status: string };
+    expect(statusOnly.status).toBe('completed');
+    expect(statusOnly.nodeOutputsOmitted).toBe(true);
+    expect(statusOnly.nodeRuns.length).toBe(full.nodeRuns.length);
+    expect(statusOnly.nodeRuns.every((n) => n.output === null)).toBe(true);
+    expect(statusOnly.nodeRuns.find((n) => n.nodeId === 'loop_1')!.outputPreview).toEqual(
+      loopRun.outputPreview
+    );
+
+    const badViewRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}?items=some`,
+    });
+    expect(badViewRes.statusCode).toBe(400);
+
+    // Within the grace window the finished run still replays every event (reconnect safety)
+    const replayRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}/stream`,
+    });
+    expect(replayRes.body).toContain('"type":"item:logged"');
+    expect(replayRes.body).toContain('"type":"execution:finished"');
+
+    // After the buffer is released, a late subscriber gets only the terminal summary (no item logs)
+    const handle = runRegistry.get(execId)!;
+    expect(handle.finished).toBe(true);
+    expect(handle.eventsReleased).toBe(false);
+    handle.events = [];
+    handle.eventsReleased = true;
+    const lateRes = await backend.app.inject({
+      method: 'GET',
+      url: `/api/executions/${execId}/stream`,
+    });
+    const dataLines = lateRes.body.split('\n').filter((l) => l.startsWith('data: '));
+    expect(dataLines.length).toBe(1);
+    const finishedEv = JSON.parse(dataLines[0].slice('data: '.length)) as {
+      type: string;
+      execution: Record<string, unknown>;
+    };
+    expect(finishedEv.type).toBe('execution:finished');
+    expect(finishedEv.execution.id).toBe(execId);
+    expect(finishedEv.execution.status).toBe('completed');
+    expect(finishedEv.execution).not.toHaveProperty('itemLogs');
+  });
+
+  it('pages item logs with status filter and counts, matching full-detail ordering', async () => {
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: DEMO_WORKFLOW_ID, env: 'DEV', mode: 'full' },
+    });
+    const execId = runRes.json().execution.id as string;
+    const full = (await waitForExecutionDone(execId)) as {
+      itemLogs: Array<{ id: string; status: string; itemIndex: number }>;
+    };
+    expect(full.itemLogs.length).toBe(4);
+
+    type Page = {
+      items: Array<{ id: string; status: string; itemIndex: number; maskedHeaders: Record<string, string> }>;
+      total: number;
+      totalAll: number;
+      offset: number;
+      limit: number;
+      statusCounts: Record<string, number>;
+    };
+    const getPage = async (qs: string) => {
+      const res = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}/items${qs}` });
+      return { status: res.statusCode, body: res.json() as Page };
+    };
+
+    // Two pages of 3 + 1 reproduce the full-detail order exactly
+    const p1 = await getPage('?offset=0&limit=3');
+    const p2 = await getPage('?offset=3&limit=3');
+    expect(p1.status).toBe(200);
+    expect(p1.body.items.length).toBe(3);
+    expect(p2.body.items.length).toBe(1);
+    expect([...p1.body.items, ...p2.body.items].map((i) => i.id)).toEqual(full.itemLogs.map((i) => i.id));
+    expect(p1.body.total).toBe(4);
+    expect(p1.body.totalAll).toBe(4);
+    const expectedCounts: Record<string, number> = {};
+    for (const it of full.itemLogs) expectedCounts[it.status] = (expectedCounts[it.status] ?? 0) + 1;
+    expect(p1.body.statusCounts).toEqual(expectedCounts);
+    // Secrets stay masked on the paged path too
+    expect(p1.body.items[0].maskedHeaders['X-API-Key']).toContain('****');
+
+    // Status filter: total reflects the filter, counts stay global
+    const failed = await getPage('?status=failed&limit=1000');
+    const expectedFailed = full.itemLogs.filter((i) => i.status === 'failed').map((i) => i.id);
+    expect(failed.body.items.map((i) => i.id)).toEqual(expectedFailed);
+    expect(failed.body.total).toBe(expectedFailed.length);
+    expect(failed.body.totalAll).toBe(4);
+
+    // Defaults + validation
+    const def = await getPage('');
+    expect(def.body.offset).toBe(0);
+    expect(def.body.limit).toBe(200);
+    expect((await getPage('?limit=5000')).status).toBe(400);
+    expect((await getPage('?status=bogus')).status).toBe(400);
+    const missing = await backend.app.inject({ method: 'GET', url: '/api/executions/exec_does_not_exist/items' });
+    expect(missing.statusCode).toBe(404);
+  });
+
   it('executes JavaScript Code Node with logs, filtering, timeout, and env isolation', async () => {
     process.env.APP_SECRET_KEY = 'super-top-secret-test-key';
 

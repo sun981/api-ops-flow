@@ -37,7 +37,7 @@ data/ (Docker: /app/data — volume api_ops_data)
 
 ---
 
-## 3. Tables Schema (20 Tables — `apps/backend/src/db/schema.ts`)
+## 3. Tables Schema (21 Tables — `apps/backend/src/db/schema.ts`)
 
 | Table | Primary Key | Purpose & Notable Columns |
 | :--- | :--- | :--- |
@@ -51,7 +51,8 @@ data/ (Docker: /app/data — volume api_ops_data)
 | `app_settings` | `key` | Key-value settings (`mcp_enabled`, `mcp_token_encrypted`, `auth_enabled`) |
 | `executions` | `id` | Top-level audit run summary (`workflow_id`, `env`, `mode`, `target_node_id`, `parent_execution_id`, `triggered_by`, `trigger_type`, `status`, `total_items`, `success_count`, `failed_count`, `skipped_count`, `export_file_name`, `error`, `started_at`, `finished_at`) |
 | `execution_node_runs` | `id` | Per-node execution audit (`execution_id` FK cascade, `node_id`, `node_type`, `node_label`, `status`, `item_count`, `output_preview_json`, `output_json`, `error`) |
-| `execution_item_logs` | `id` | Permanent per-item HTTP audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`, `steps_json`) |
+| `execution_item_logs` | `id` | Permanent per-item HTTP/DB audit log (`execution_id` FK cascade, `loop_node_id`, `item_index`, `status`, `original_row_json`, `mapped_payload_json`, `http_method`, `request_url`, `masked_headers_json`, `request_body_json`, `http_status`, `response_body_json`, `error_message`, `duration_ms`, `steps_json`) |
+| `execution_item_patches` | `id` | Permanent audit history of every payload patch made by Human UI or MCP Agent (`execution_id` FK cascade, `item_log_id` FK cascade, `item_index`, `previous_payload_json`, `next_payload_json`, `changed_paths_json`, `reason`, `patched_by`, `actor_type`: `mcp`\|`human`, `created_at`) |
 | `users` | `id` | Opt-in Multi-User accounts (`username` unique, `display_name`, `password_hash` scrypt+salt, `role`: `admin`/`builder`/`operator`, `is_active`) — seed default `admin` / `admin1234` เมื่อตารางว่าง |
 | `sessions` | `id` | Active login sessions (`user_id` FK cascade, `token_hash` SHA-256, `expires_at` 7-day TTL) |
 | `uploaded_files` | `id` | Metadata ของไฟล์ใน `data/uploads/` (`original_name`, `stored_name`, `mime_type`, `size_bytes`, `uploaded_by`, `created_at`) สำหรับ HTTP `multipart/form-data` และ MCP `upload_file` |

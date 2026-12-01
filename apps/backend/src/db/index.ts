@@ -238,6 +238,20 @@ function initTables(sqlite: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS execution_item_patches (
+      id TEXT PRIMARY KEY,
+      execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+      item_log_id TEXT NOT NULL REFERENCES execution_item_logs(id) ON DELETE CASCADE,
+      item_index INTEGER NOT NULL,
+      previous_payload_json TEXT,
+      next_payload_json TEXT NOT NULL,
+      changed_paths_json TEXT NOT NULL DEFAULT '[]',
+      reason TEXT NOT NULL DEFAULT '',
+      patched_by TEXT NOT NULL DEFAULT 'human',
+      actor_type TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
@@ -369,6 +383,8 @@ function initTables(sqlite: DatabaseSync): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
+    CREATE INDEX IF NOT EXISTS idx_item_patches_execution ON execution_item_patches(execution_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_item_patches_item ON execution_item_patches(item_log_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
     CREATE INDEX IF NOT EXISTS idx_executions_started ON executions(started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_custom_nodes_status ON custom_nodes(review_status, updated_at DESC);

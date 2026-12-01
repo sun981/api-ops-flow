@@ -18,10 +18,15 @@ import type { DbContext } from '../db/index.js';
 import { executionItemLogs, executions, workflows } from '../db/schema.js';
 import {
   getExecutionDetail,
+  getExecutionFailureSummary,
   inspectProdRiskDeep,
+  ITEM_LOG_PAGE_MAX_LIMIT,
+  listExecutionItemLogs,
+  resumePausedExecution,
   runRegistry,
   startWorkflowExecution,
 } from '../engine/executor.js';
+import { patchExecutionItems } from '../services/executionPatchService.js';
 import { generateExportReport } from '../services/excelService.js';
 
 const ExecutionModeEnum = z.enum([
@@ -32,6 +37,17 @@ const ExecutionModeEnum = z.enum([
   'dry_run',
   'resume_incomplete',
 ]);
+
+const ExecutionDetailQuerySchema = z.object({
+  items: z.enum(['all', 'none']).optional(),
+  outputs: z.enum(['full', 'none']).optional(),
+});
+
+const ItemLogPageQuerySchema = z.object({
+  offset: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().min(1).max(ITEM_LOG_PAGE_MAX_LIMIT).optional(),
+  status: z.enum(['pending', 'running', 'success', 'failed', 'skipped', 'stopped']).optional(),
+});
 
 const RunExecutionBodySchema = z
   .object({
@@ -44,6 +60,8 @@ const RunExecutionBodySchema = z
     graphOverride: WorkflowGraphSchema.optional(),
     draftId: z.string().optional(),
     requireApprovedDraft: z.boolean().optional().default(false),
+    pauseOnError: z.boolean().optional().default(false),
+    pauseAfterFailures: z.number().int().min(1).max(1000).optional(),
   })
   .superRefine((data, ctx) => {
     if (
@@ -60,7 +78,25 @@ const RunExecutionBodySchema = z
 
 const PatchItemBodySchema = z.object({
   mappedPayload: z.unknown().optional(),
+  setFields: z.record(z.unknown()).optional(),
   originalRow: z.record(z.unknown()).optional(),
+  reason: z.string().optional(),
+});
+
+const BatchPatchItemsBodySchema = z.object({
+  reason: z.string().optional(),
+  patches: z
+    .array(
+      z.object({
+        itemId: z.string().min(1),
+        mappedPayload: z.unknown().optional(),
+        setFields: z.record(z.unknown()).optional(),
+        originalRow: z.record(z.unknown()).optional(),
+        reason: z.string().optional(),
+      })
+    )
+    .min(1)
+    .max(500),
 });
 
 function rowToSummary(
@@ -134,6 +170,44 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     return { ok: true, stopped };
   });
 
+  app.post('/api/executions/:id/resume', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = z
+      .object({
+        retryFailed: z.boolean().optional().default(true),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const res = await resumePausedExecution(ctx, id, {
+        retryFailed: parsed.data.retryFailed,
+        forbidProd: false,
+      });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 409).send({ error: msg });
+    }
+  });
+
+  app.get('/api/executions/:id/failure-summary', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as { sampleSize?: string; maxItemIdsPerGroup?: string };
+    try {
+      const summary = await getExecutionFailureSummary(ctx, id, {
+        forbidProd: false,
+        sampleSize: q.sampleSize ? Number(q.sampleSize) : undefined,
+        maxItemIdsPerGroup: q.maxItemIdsPerGroup ? Number(q.maxItemIdsPerGroup) : undefined,
+      });
+      return { summary };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
+  });
+
   app.get('/api/executions/:id/stream', async (req, reply) => {
     const { id } = req.params as { id: string };
     const query = (req.query ?? {}) as { after?: string };
@@ -161,10 +235,16 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     };
 
     const handle = runRegistry.get(id);
-    if (!handle) {
-      const detail = await getExecutionDetail(ctx, id);
-      if (detail) {
-        writeEvent({ type: 'execution:finished', execution: detail });
+    if (!handle || handle.eventsReleased) {
+      // Finished run whose replay buffer is gone: send only the terminal summary.
+      // (The event type carries an ExecutionSummary, never the full detail with item logs.)
+      let finishedSummary: ExecutionSummary | null = handle ? { ...handle.snapshot.execution } : null;
+      if (!finishedSummary) {
+        const row = await ctx.db.select().from(executions).where(eq(executions.id, id)).get();
+        finishedSummary = row ? rowToSummary(row) : null;
+      }
+      if (finishedSummary) {
+        writeEvent({ type: 'execution:finished', execution: finishedSummary });
       }
       if (!reply.raw.writableEnded) reply.raw.end();
       return reply;
@@ -282,9 +362,24 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
 
   app.get('/api/executions/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const detail = await getExecutionDetail(ctx, id);
+    const view = ExecutionDetailQuerySchema.safeParse(req.query ?? {});
+    if (!view.success) {
+      return reply.code(400).send({ error: view.error.flatten() });
+    }
+    const detail = await getExecutionDetail(ctx, id, view.data);
     if (!detail) return reply.code(404).send({ error: 'Execution not found' });
     return { item: detail };
+  });
+
+  app.get('/api/executions/:id/items', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = ItemLogPageQuerySchema.safeParse(req.query ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    const page = await listExecutionItemLogs(ctx, id, parsed.data);
+    if (!page) return reply.code(404).send({ error: 'Execution not found' });
+    return page;
   });
 
   app.patch('/api/executions/:id/items/:itemId', async (req, reply) => {
@@ -304,37 +399,70 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply.code(404).send({ error: 'Item log not found' });
     }
 
-    await ctx.db
-      .update(executionItemLogs)
-      .set({
-        mappedPayloadJson:
-          parsed.data.mappedPayload !== undefined
-            ? JSON.stringify(parsed.data.mappedPayload)
-            : existing.mappedPayloadJson,
-        originalRowJson:
-          parsed.data.originalRow !== undefined
-            ? JSON.stringify(parsed.data.originalRow)
-            : existing.originalRowJson,
-      })
-      .where(eq(executionItemLogs.id, itemId))
-      .run();
+    try {
+      const patched = await patchExecutionItems(ctx, {
+        executionId: id,
+        patches: [
+          {
+            itemId,
+            mappedPayload: parsed.data.mappedPayload,
+            setFields: parsed.data.setFields,
+            originalRow: parsed.data.originalRow,
+            reason: parsed.data.reason,
+          },
+        ],
+        defaultReason: 'Edited in UI',
+        requireReason: false,
+        forbidProd: false,
+        forbidSucceededItems: false,
+        patchedBy: req.currentUser?.username ?? 'human',
+        actorType: 'human',
+      });
 
-    const updated = await ctx.db
-      .select()
-      .from(executionItemLogs)
-      .where(eq(executionItemLogs.id, itemId))
-      .get();
+      const updated = await ctx.db
+        .select()
+        .from(executionItemLogs)
+        .where(eq(executionItemLogs.id, itemId))
+        .get();
 
-    return {
-      item: {
-        id: updated!.id,
-        executionId: updated!.executionId,
-        itemIndex: updated!.itemIndex,
-        status: updated!.status,
-        mappedPayload: updated!.mappedPayloadJson ? JSON.parse(updated!.mappedPayloadJson) : null,
-        originalRow: updated!.originalRowJson ? JSON.parse(updated!.originalRowJson) : null,
-      },
-    };
+      return {
+        item: {
+          id: updated!.id,
+          executionId: updated!.executionId,
+          itemIndex: updated!.itemIndex,
+          status: updated!.status,
+          mappedPayload: updated!.mappedPayloadJson ? JSON.parse(updated!.mappedPayloadJson) : null,
+          originalRow: updated!.originalRowJson ? JSON.parse(updated!.originalRowJson) : null,
+          patch: patched.items[0] ?? null,
+        },
+      };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/executions/:id/items', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = BatchPatchItemsBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const res = await patchExecutionItems(ctx, {
+        executionId: id,
+        patches: parsed.data.patches,
+        defaultReason: parsed.data.reason ?? 'Batch edited in UI',
+        requireReason: false,
+        forbidProd: false,
+        forbidSucceededItems: false,
+        patchedBy: req.currentUser?.username ?? 'human',
+        actorType: 'human',
+      });
+      return { ok: true, ...res };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg.includes('not found') ? 404 : 400).send({ error: msg });
+    }
   });
 
   app.get('/api/executions/:id/export', async (req, reply) => {
@@ -427,7 +555,8 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
 
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { file?: string };
-    const detail = await getExecutionDetail(ctx, id);
+    // Only needs export file names from node outputs — skip the (potentially huge) item logs.
+    const detail = await getExecutionDetail(ctx, id, { items: 'none' });
     if (!detail) return reply.code(404).send({ error: 'Execution not found' });
 
     const exportDir = path.resolve(ctx.dataDir, 'exports');

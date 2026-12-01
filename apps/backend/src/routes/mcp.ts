@@ -59,14 +59,18 @@ import {
 } from '../services/mcpSettingsService.js';
 import {
   getExecutionDetail,
+  getExecutionFailureSummary,
+  resumePausedExecution,
   runRegistry,
   startWorkflowExecution,
   testCompositeCustomNode,
+  waitForExecutionProgress,
 } from '../engine/executor.js';
 import { runSqlQueryPreview } from '../services/sqlQueryRunner.js';
 import { submitWorkflowChangeDraft } from '../services/draftReviewService.js';
 import { emitWorkflowEventById } from '../services/workflowEvents.js';
-import { executionItemLogs } from '../db/schema.js';
+import { patchExecutionItems } from '../services/executionPatchService.js';
+import { executions } from '../db/schema.js';
 import {
   createWikiPage,
   createWikiShelf,
@@ -377,7 +381,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'run_workflow_dev',
     description:
-      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked). Supports modes: run_to_node, test_first_row, full, retry_failed, dry_run (zero HTTP calls). Waits for completion by default and returns node outputs and masked item logs.',
+      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked, including PROD parentExecutionId). Supports modes: run_to_node, test_first_row, full, retry_failed (replays leading succeeded HTTP/DB steps before the failing node to avoid duplicate POSTs), resume_incomplete (skips already-succeeded rows across ancestor runs), dry_run (zero HTTP calls). Optional pauseOnError=true pauses the execution in-place when failures occur so you can inspect, patch payloads, and call resume_execution. Waits for completion/pause by default.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -389,11 +393,24 @@ export const MCP_TOOLS_CATALOG = [
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
         mode: {
           type: 'string',
-          enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed', 'dry_run'],
+          enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed', 'dry_run', 'resume_incomplete'],
           default: 'run_to_node',
         },
         targetNodeId: { type: 'string', description: 'Required when mode=run_to_node' },
-        parentExecutionId: { type: 'string', description: 'Required when mode=retry_failed' },
+        parentExecutionId: {
+          type: 'string',
+          description: 'Required when mode=retry_failed or mode=resume_incomplete (must be a non-PROD execution of the same workflow)',
+        },
+        pauseOnError: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, pause execution in-place (status="paused") when failures reach pauseAfterFailures so you can patch failed rows and call resume_execution.',
+        },
+        pauseAfterFailures: {
+          type: 'number',
+          default: 1,
+          description: 'Number of failed rows before pausing when pauseOnError=true (default: 1)',
+        },
         waitForCompletion: { type: 'boolean', default: true },
       },
       required: ['workflowId'],
@@ -402,7 +419,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_execution_detail',
     description:
-      'Inspect the full result of a workflow execution including every node output and item-level HTTP request/response logs (API key headers are masked).',
+      'Inspect the full result of a DEV/UAT workflow execution (PROD is blocked) including every node output, item-level HTTP/DB logs (API key headers masked), multi-step timeline (steps[]), and permanent payload patch audit history (patches[] + originalMappedPayload). For large runs with many rows, prefer get_failure_summary first to save tokens.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -412,9 +429,62 @@ export const MCP_TOOLS_CATALOG = [
     },
   },
   {
+    name: 'get_failure_summary',
+    description:
+      'Return a compact, token-efficient grouped summary of failed items for a DEV/UAT execution (PROD is blocked). Groups errors by failing node, HTTP status, error code/field, and normalized message (e.g. "400 INVALID_EMAIL (5 rows) — Invalid email \\"<value>\\""), returning all itemIds per group and sample items for quick root-cause analysis and batch patching.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+        sampleSize: {
+          type: 'number',
+          default: 3,
+          description: 'Number of sample failed items included per error group (1-20, default 3)',
+        },
+        maxItemIdsPerGroup: {
+          type: 'number',
+          default: 200,
+          description: 'Maximum itemIds listed per group (1-1000, default 200)',
+        },
+      },
+      required: ['executionId'],
+    },
+  },
+  {
+    name: 'wait_for_execution',
+    description:
+      'Wait (event-driven, no busy polling) until a DEV/UAT execution finishes, pauses (pauseOnError), hits stopOnFailCount failures, or times out — then immediately returns status and a grouped failureSummary in one call. Strictly rejects PROD executions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+        timeoutMs: {
+          type: 'number',
+          default: 30000,
+          description: 'Max milliseconds to wait (100-120000, default 30000)',
+        },
+        stopOnFailCount: {
+          type: 'number',
+          description: 'Optional failure count threshold to wake up early while still running (e.g. 5)',
+        },
+        stopExecutionOnThreshold: {
+          type: 'boolean',
+          default: false,
+          description: 'If true and stopOnFailCount is reached, also send stop signal to the execution',
+        },
+        sampleSize: {
+          type: 'number',
+          default: 3,
+          description: 'Number of sample failed items per failure group (1-20, default 3)',
+        },
+      },
+      required: ['executionId'],
+    },
+  },
+  {
     name: 'list_active_executions',
     description:
-      'List currently running and recently finished non-PROD workflow executions with live node progress, row counters, and trigger source.',
+      'List currently running, paused, and recently finished non-PROD workflow executions with live node progress, row counters, and trigger source.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -425,15 +495,93 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'patch_execution_item',
     description:
-      'Fix a failed execution item payload on DEV/UAT prior to calling run_workflow_dev with mode=retry_failed.',
+      'Fix a single failed DEV/UAT execution item prior to calling run_workflow_dev(mode="retry_failed") or resume_execution. IMPORTANT: mappedPayload / setFields edits the LOOP ITEM INPUT (`loop.item` / `{{input}}` entering the loop body), NOT the raw rendered HTTP requestBody — if the error comes from a node expression/mapping bug rather than row data, fix the workflow draft instead. Requires a non-empty reason and permanently records previousPayload, nextPayload, changedPaths, reason, and patchedBy="mcp" in audit history. Blocks PROD and already-succeeded items.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
         itemId: { type: 'string' },
-        mappedPayload: { type: 'object' },
+        mappedPayload: {
+          type: 'object',
+          description: 'Full replacement object for the loop item input (`loop.item`). Mutually exclusive with setFields.',
+        },
+        setFields: {
+          type: 'object',
+          description: 'Partial field updates merged into the existing loop item input (`loop.item`), supporting dot-paths like {"profile.firstName": "Somchai"}. Mutually exclusive with mappedPayload.',
+        },
+        reason: {
+          type: 'string',
+          description: 'REQUIRED explanation of why this payload was changed (stored permanently in audit history).',
+        },
       },
-      required: ['executionId', 'itemId', 'mappedPayload'],
+      required: ['executionId', 'itemId', 'reason'],
+    },
+  },
+  {
+    name: 'patch_execution_items',
+    description:
+      'Atomically fix multiple failed DEV/UAT execution items (1-500 rows) in a single call before retry_failed or resume_execution. IMPORTANT: mappedPayload / setFields edits the LOOP ITEM INPUT (`loop.item` / `{{input}}` entering the loop body), NOT the raw rendered HTTP requestBody. Requires a non-empty reason and permanently records previousPayload, nextPayload, changedPaths, reason, and patchedBy="mcp" for every row in audit history. Blocks PROD and already-succeeded items.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+        reason: {
+          type: 'string',
+          description: 'REQUIRED shared reason explaining why these rows are being patched (can be overridden per item).',
+        },
+        patches: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 500,
+          items: {
+            type: 'object',
+            properties: {
+              itemId: { type: 'string', description: 'Failed item ID from get_failure_summary or get_execution_detail' },
+              mappedPayload: {
+                type: 'object',
+                description: 'Full replacement loop item input (`loop.item`). Mutually exclusive with setFields.',
+              },
+              setFields: {
+                type: 'object',
+                description: 'Partial field updates (supports dot-paths) merged into existing loop item input (`loop.item`). Mutually exclusive with mappedPayload.',
+              },
+              reason: {
+                type: 'string',
+                description: 'Optional per-item reason overriding the batch reason',
+              },
+            },
+            required: ['itemId'],
+          },
+        },
+      },
+      required: ['executionId', 'reason', 'patches'],
+    },
+  },
+  {
+    name: 'resume_execution',
+    description:
+      'Resume a DEV/UAT execution currently in status="paused" (started with pauseOnError=true) in-place within the same execution. By default retries the failed row(s) that triggered the pause (loading any patched payloads and replaying leading succeeded HTTP/DB steps to avoid duplicate POSTs) before continuing remaining rows. Strictly blocks PROD executions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executionId: { type: 'string' },
+        retryFailed: {
+          type: 'boolean',
+          default: true,
+          description: 'If true (default), retry the failed item(s) that triggered the pause using their latest patched payloads before continuing remaining rows.',
+        },
+        waitForCompletion: {
+          type: 'boolean',
+          default: true,
+          description: 'If true (default), wait until the execution finishes or pauses again and return failureSummary.',
+        },
+        timeoutMs: {
+          type: 'number',
+          default: 60000,
+          description: 'Max milliseconds to wait when waitForCompletion=true (100-120000, default 60000)',
+        },
+      },
+      required: ['executionId'],
     },
   },
   {
@@ -1364,20 +1512,49 @@ async function executeMcpTool(
         throw new Error(`Invalid env "${env}". Allowed: DEV, UAT`);
       }
 
-      const mode = (String(args.mode ?? 'run_to_node') as
-        | 'run_to_node'
-        | 'test_first_row'
-        | 'full'
-        | 'retry_failed'
-        | 'dry_run');
+      const ALLOWED_MODES = [
+        'run_to_node',
+        'test_first_row',
+        'full',
+        'retry_failed',
+        'dry_run',
+        'resume_incomplete',
+      ] as const;
+      const rawMode = String(args.mode ?? 'run_to_node');
+      if (!(ALLOWED_MODES as readonly string[]).includes(rawMode)) {
+        throw new Error(`Invalid mode "${rawMode}". Allowed: ${ALLOWED_MODES.join(', ')}`);
+      }
+      const mode = rawMode as (typeof ALLOWED_MODES)[number];
       const workflowId = String(args.workflowId ?? '');
       if (!workflowId) throw new Error('workflowId is required');
       if (mode === 'run_to_node' && !args.targetNodeId) {
         throw new Error('targetNodeId is required when mode is run_to_node');
       }
-      if (mode === 'retry_failed' && !args.parentExecutionId) {
-        throw new Error('parentExecutionId is required when mode is retry_failed');
+      const parentExecutionId =
+        typeof args.parentExecutionId === 'string' && args.parentExecutionId.trim()
+          ? args.parentExecutionId.trim()
+          : undefined;
+      if ((mode === 'retry_failed' || mode === 'resume_incomplete') && !parentExecutionId) {
+        throw new Error(`parentExecutionId is required when mode is ${mode}`);
       }
+      if (parentExecutionId) {
+        const parentRow = await ctx.db
+          .select({ id: executions.id, env: executions.env })
+          .from(executions)
+          .where(eq(executions.id, parentExecutionId))
+          .get();
+        if (parentRow && parentRow.env === 'PROD') {
+          throw new Error(
+            'MCP security guardrail: Cannot reference a PROD parentExecutionId via MCP.'
+          );
+        }
+      }
+
+      const pauseOnError = args.pauseOnError === true;
+      const pauseAfterFailures =
+        typeof args.pauseAfterFailures === 'number' && Number.isFinite(args.pauseAfterFailures)
+          ? Math.max(1, Math.min(1000, Math.floor(args.pauseAfterFailures)))
+          : undefined;
 
       const summary = await startWorkflowExecution(ctx, {
         workflowId,
@@ -1385,8 +1562,9 @@ async function executeMcpTool(
         env,
         mode,
         targetNodeId: typeof args.targetNodeId === 'string' ? args.targetNodeId : undefined,
-        parentExecutionId:
-          typeof args.parentExecutionId === 'string' ? args.parentExecutionId : undefined,
+        parentExecutionId,
+        pauseOnError,
+        pauseAfterFailures,
         confirmProd: false,
         triggeredBy: 'mcp-agent',
         triggerType: 'mcp',
@@ -1400,27 +1578,80 @@ async function executeMcpTool(
         };
       }
 
-      const deadline = Date.now() + 60000;
-      while (Date.now() < deadline) {
-        const detail = await getExecutionDetail(ctx, summary.id);
-        if (detail && detail.status !== 'running') {
-          return { execution: detail };
-        }
-        await new Promise((r) => setTimeout(r, 100));
+      const waited = await waitForExecutionProgress(ctx, summary.id, {
+        timeoutMs: 60_000,
+        forbidProd: true,
+      });
+      const detail = await getExecutionDetail(ctx, summary.id);
+      if (waited.paused) {
+        return {
+          execution: detail ?? summary,
+          paused: true,
+          failureSummary: waited.failureSummary,
+          liveSnapshot: waited.liveSnapshot,
+        };
       }
-      const latest = await getExecutionDetail(ctx, summary.id);
-      return {
-        execution: latest ?? summary,
-        liveSnapshot: runRegistry.getSnapshot(summary.id) ?? null,
-        timedOutWaiting: true,
-      };
+      if (waited.timedOut) {
+        return {
+          execution: detail ?? summary,
+          liveSnapshot: waited.liveSnapshot,
+          timedOutWaiting: true,
+        };
+      }
+      return { execution: detail ?? summary };
     }
 
     case 'get_execution_detail': {
       const executionId = String(args.executionId ?? '');
       const detail = await getExecutionDetail(ctx, executionId);
       if (!detail) throw new Error(`Execution "${executionId}" not found`);
+      if (detail.env === 'PROD') {
+        throw new Error('MCP security guardrail: Cannot inspect PROD executions via MCP.');
+      }
       return { execution: detail };
+    }
+
+    case 'get_failure_summary': {
+      const executionId = String(args.executionId ?? '').trim();
+      if (!executionId) throw new Error('executionId is required');
+      const sampleSize =
+        typeof args.sampleSize === 'number' && Number.isFinite(args.sampleSize)
+          ? Math.floor(args.sampleSize)
+          : undefined;
+      const maxItemIdsPerGroup =
+        typeof args.maxItemIdsPerGroup === 'number' && Number.isFinite(args.maxItemIdsPerGroup)
+          ? Math.floor(args.maxItemIdsPerGroup)
+          : undefined;
+      const summary = await getExecutionFailureSummary(ctx, executionId, {
+        forbidProd: true,
+        sampleSize,
+        maxItemIdsPerGroup,
+      });
+      return { summary };
+    }
+
+    case 'wait_for_execution': {
+      const executionId = String(args.executionId ?? '').trim();
+      if (!executionId) throw new Error('executionId is required');
+      const timeoutMs =
+        typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+          ? Math.floor(args.timeoutMs)
+          : undefined;
+      const stopOnFailCount =
+        typeof args.stopOnFailCount === 'number' && Number.isFinite(args.stopOnFailCount)
+          ? Math.floor(args.stopOnFailCount)
+          : undefined;
+      const sampleSize =
+        typeof args.sampleSize === 'number' && Number.isFinite(args.sampleSize)
+          ? Math.floor(args.sampleSize)
+          : undefined;
+      return await waitForExecutionProgress(ctx, executionId, {
+        timeoutMs,
+        stopOnFailCount,
+        stopExecutionOnThreshold: args.stopExecutionOnThreshold === true,
+        forbidProd: true,
+        sampleSize,
+      });
     }
 
     case 'list_active_executions': {
@@ -1436,27 +1667,98 @@ async function executeMcpTool(
     }
 
     case 'patch_execution_item': {
-      const executionId = String(args.executionId ?? '');
-      const itemId = String(args.itemId ?? '');
-      const detail = await getExecutionDetail(ctx, executionId);
-      if (!detail) throw new Error(`Execution "${executionId}" not found`);
-      if (detail.env === 'PROD') {
-        throw new Error('MCP security guardrail: Cannot mutate PROD execution items via MCP.');
+      const executionId = String(args.executionId ?? '').trim();
+      const itemId = String(args.itemId ?? '').trim();
+      const reason = typeof args.reason === 'string' ? args.reason : '';
+      const result = await patchExecutionItems(ctx, {
+        executionId,
+        patches: [
+          {
+            itemId,
+            mappedPayload: args.mappedPayload,
+            setFields:
+              args.setFields && typeof args.setFields === 'object' && !Array.isArray(args.setFields)
+                ? (args.setFields as Record<string, unknown>)
+                : undefined,
+            reason,
+          },
+        ],
+        defaultReason: reason,
+        requireReason: true,
+        forbidProd: true,
+        forbidSucceededItems: true,
+        patchedBy: 'mcp',
+        actorType: 'mcp',
+      });
+      const patch = result.items[0];
+      return {
+        ok: true,
+        executionId,
+        itemId,
+        mappedPayload: patch.nextPayload,
+        patch,
+      };
+    }
+
+    case 'patch_execution_items': {
+      const executionId = String(args.executionId ?? '').trim();
+      const reason = typeof args.reason === 'string' ? args.reason : '';
+      const rawPatches = Array.isArray(args.patches) ? args.patches : [];
+      const patches = rawPatches.map((p) => {
+        const obj = (p && typeof p === 'object' ? p : {}) as Record<string, unknown>;
+        return {
+          itemId: String(obj.itemId ?? '').trim(),
+          mappedPayload: obj.mappedPayload,
+          setFields:
+            obj.setFields && typeof obj.setFields === 'object' && !Array.isArray(obj.setFields)
+              ? (obj.setFields as Record<string, unknown>)
+              : undefined,
+          reason: typeof obj.reason === 'string' ? obj.reason : undefined,
+        };
+      });
+      const result = await patchExecutionItems(ctx, {
+        executionId,
+        patches,
+        defaultReason: reason,
+        requireReason: true,
+        forbidProd: true,
+        forbidSucceededItems: true,
+        patchedBy: 'mcp',
+        actorType: 'mcp',
+      });
+      return {
+        ok: true,
+        ...result,
+      };
+    }
+
+    case 'resume_execution': {
+      const executionId = String(args.executionId ?? '').trim();
+      if (!executionId) throw new Error('executionId is required');
+      const retryFailed = args.retryFailed !== false;
+      const resumed = await resumePausedExecution(ctx, executionId, {
+        retryFailed,
+        forbidProd: true,
+      });
+      const shouldWait = args.waitForCompletion !== false;
+      if (!shouldWait) {
+        return {
+          ...resumed,
+          liveSnapshot: runRegistry.getSnapshot(executionId) ?? null,
+        };
       }
-      const existing = await ctx.db
-        .select()
-        .from(executionItemLogs)
-        .where(eq(executionItemLogs.id, itemId))
-        .get();
-      if (!existing || existing.executionId !== executionId) {
-        throw new Error(`Item "${itemId}" not found in execution "${executionId}"`);
-      }
-      await ctx.db
-        .update(executionItemLogs)
-        .set({ mappedPayloadJson: JSON.stringify(args.mappedPayload ?? {}) })
-        .where(eq(executionItemLogs.id, itemId))
-        .run();
-      return { ok: true, executionId, itemId, mappedPayload: args.mappedPayload };
+      const timeoutMs =
+        typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+          ? Math.floor(args.timeoutMs)
+          : 60_000;
+      const waited = await waitForExecutionProgress(ctx, executionId, {
+        timeoutMs,
+        forbidProd: true,
+      });
+      return {
+        ...resumed,
+        ...waited,
+      };
     }
 
     case 'upload_spreadsheet_to_node': {
