@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from './server.js';
+import { emitWorkflowEvent, nowIso, subscribeWorkflowEvents } from './services/workflowEvents.js';
 
 type Backend = Awaited<ReturnType<typeof buildApp>>;
 
@@ -207,6 +208,57 @@ describe('live workflow sync: revision & conflict guard', () => {
     } finally {
       await legacy.app.close();
       fs.rmSync(oldDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('live workflow sync: event bus & stream', () => {
+  it('workflow event bus isolates listener errors', () => {
+    const received: unknown[] = [];
+    const offThrow = subscribeWorkflowEvents(() => {
+      throw new Error('listener boom');
+    });
+    const offCollect = subscribeWorkflowEvents((ev) => received.push(ev));
+    try {
+      expect(() =>
+        emitWorkflowEvent({ type: 'workflow.deleted', workflowId: 'wf_bus', at: nowIso(), actorType: 'human' })
+      ).not.toThrow();
+      expect(received).toEqual([
+        expect.objectContaining({ type: 'workflow.deleted', workflowId: 'wf_bus' }),
+      ]);
+    } finally {
+      offThrow();
+      offCollect();
+    }
+  });
+
+  it('events stream sends hello then forwarded events', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-stream-'));
+    const srv = await buildApp({ dataDir: dir, serveStatic: false });
+    const controller = new AbortController();
+    try {
+      const address = await srv.app.listen({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`${address}/api/events/stream`, { signal: controller.signal });
+      expect(res.headers.get('content-type') ?? '').toMatch(/^text\/event-stream/);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      const readUntil = async (needle: string) => {
+        const deadline = Date.now() + 5000;
+        while (!text.includes(needle)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}; got: ${text}`);
+          const { value, done } = await reader.read();
+          if (done) throw new Error(`stream ended before ${needle}`);
+          text += decoder.decode(value, { stream: true });
+        }
+      };
+      await readUntil('"type":"hello"');
+      emitWorkflowEvent({ type: 'workflow.deleted', workflowId: 'wf_x', at: nowIso(), actorType: 'human' });
+      await readUntil('"workflowId":"wf_x"');
+    } finally {
+      controller.abort();
+      await srv.app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

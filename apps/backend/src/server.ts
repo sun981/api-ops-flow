@@ -14,6 +14,7 @@ import { registerPresetRoutes } from './routes/presets.js';
 import { registerExcelRoutes } from './routes/excel.js';
 import { registerFileRoutes } from './routes/files.js';
 import { registerExecutionRoutes } from './routes/executions.js';
+import { registerEventRoutes } from './routes/events.js';
 import { registerCodeRoutes } from './routes/code.js';
 import { registerSqlRoutes } from './routes/sql.js';
 import { registerCustomNodeRoutes } from './routes/customNodes.js';
@@ -102,6 +103,7 @@ export async function buildApp(options?: {
   registerExcelRoutes(app);
   registerFileRoutes(app, dbCtx);
   registerExecutionRoutes(app, dbCtx);
+  registerEventRoutes(app);
   registerCodeRoutes(app);
   registerSqlRoutes(app);
   registerCustomNodeRoutes(app, dbCtx);
