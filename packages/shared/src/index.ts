@@ -11,3 +11,4 @@ export * from './csvParser.js';
 export * from './exportTables.js';
 export * from './curlParser.js';
 export * from './workflowDiff.js';
+export * from './liveSync.js';

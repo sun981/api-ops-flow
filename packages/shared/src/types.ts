@@ -819,6 +819,8 @@ export interface Workflow {
   approvedBy?: string | null;
   approvedAt?: string | null;
   createdBy: string | null;
+  /** Optimistic-concurrency token; bumps only on canvas-content writes. */
+  revision: number;
   scheduleEnabled?: boolean;
   scheduleCron?: string;
   webhookEnabled?: boolean;
