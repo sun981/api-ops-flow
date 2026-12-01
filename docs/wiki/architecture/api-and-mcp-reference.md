@@ -1,13 +1,15 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-11-29
+updated: 2026-12-01
 source_files:
   - apps/backend/src/server.ts
   - apps/backend/src/routes/projects.ts
   - apps/backend/src/routes/connections.ts
   - apps/backend/src/routes/workflows.ts
   - apps/backend/src/routes/executions.ts
+  - apps/backend/src/routes/events.ts
+  - apps/backend/src/services/workflowEvents.ts
   - apps/backend/src/routes/customNodes.ts
   - apps/backend/src/routes/code.ts
   - apps/backend/src/routes/presets.ts
@@ -50,7 +52,8 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `GET / POST` | `/api/projects` | แสดงรายการ Project พร้อม `workflowCount` และ `unassignedCount` / สร้าง Project ใหม่ |
 | `PUT / DELETE` | `/api/projects/:id` | แก้ไขชื่อ/สี/คำอธิบาย หรือลบ Project (ย้าย workflows ข้างในกลับไป `Unassigned` อย่างปลอดภัย ไม่ลบ workflow) |
 | `GET / POST` | `/api/workflows` | แสดงรายการ (รองรับ `?projectId=<id>\|__unassigned__`) / สร้าง Workflow (รับ `projectId`) |
-| `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / เปลี่ยน `projectId` / ลบ Workflow |
+| `GET / PUT / DELETE` | `/api/workflows/:id` | อ่าน / บันทึกกราฟ / เปลี่ยน `projectId` / ลบ Workflow — `PUT` รับ `expectedRevision` (Optimistic Concurrency: ถ้า `workflows.revision` ไม่ตรงตอบ **`409 { error: 'workflow_conflict', current: { revision, updatedAt, reviewStatus } }`** โดยไม่ส่ง graph กลับ, เช็กแบบ atomic `WHERE revision = ?`) และ `force: true` สำหรับเซฟทับอย่างตั้งใจ; ไม่ส่ง `expectedRevision` = last-write-wins แบบเดิม |
+| `GET` | `/api/events/stream` | **Live Sync SSE** (global, ผ่าน session auth hook): ส่ง `hello` ตอนเชื่อมต่อ + heartbeat ทุก 25 วิ, ไม่มี replay — events แบบ "บาง" (ids/revision/status/actorType เท่านั้น ไม่มี graph/config/header/summary/comment body): `workflow.created` / `workflow.updated` (`revision`, `reviewStatus`, `projectId`), `workflow.deleted`, `draft.updated` (`draftId`, `draftRevision`, `status`), `comments.changed` (`nodeId`); `actorType`: `human` / `agent` (MCP) / `system` (invalidation) |
 | `POST` | `/api/workflows/:id/duplicate` | คัดลอก Workflow (สืบทอด `projectId` เดิม) |
 | `POST` | `/api/workflows/:id/review` | อนุมัติหรือปฏิเสธ AI Draft (`approved` / `rejected` + `reviewNote`) |
 | `GET` | `/api/workflows/:id/versions` | รายการ Version snapshots ทั้งหมดของ Workflow |

@@ -1,7 +1,7 @@
 ---
 title: Architecture Decision Records (ADR)
 type: decision
-updated: 2026-11-28
+updated: 2026-12-01
 ---
 
 # Architecture Decision Records (ADR)
@@ -123,3 +123,13 @@ updated: 2026-11-28
   3. **Zero-Side-Effect Reference ID Trace (`runDraftTracePreview`):** แยก engine จำลองที่ไม่มี `fetch`/DB driver/file write เลย — รับประกัน 0 HTTP requests และ 0 DB writes, ไล่แถวต้นทางของ Reference ID ผ่านโหนดจนถึง JSON payload พร้อมรายงาน `testedSummary` & `untestedNodes` ชัดเจน
   4. **Approval Fingerprint Invalidation (`computeApprovalFingerprint`):** แฮช SHA-256 ครอบคลุม graph + defaultEnv + referenced custom nodes/composites (recursive) + referenced connection destinations + input data scope และตรวจสอบซ้ำทั้งตอนโหลดหน้าตรวจและใน `startWorkflowExecution()` เพื่อบล็อกการใช้ approval เก่ากับร่างหรือ dependency ที่เปลี่ยนไป
 - **Consequences:** ผู้ตรวจสายธุรกิจ/Ops ตรวจการเปลี่ยนแปลงของ AI บน Canvas ได้ทันทีโดยไม่ต้องอ่านโค้ด CLI, มั่นใจว่า preview ไม่ยิง API จริง, รีเฟรชแล้วประวัติอยู่ครบ, และ approval เก่าไม่มีทางถูกนำมารันซ้ำหลังการแก้ไข.
+
+## ADR-013: Realtime Live Sync via Thin SSE Events + Revision-Based Optimistic Concurrency & Watch AI Overlay
+- **Status:** Accepted (2026-12-01)
+- **Context:** เมื่อ AI Agent แก้ workflow ผ่าน MCP หน้าเว็บที่เปิดอยู่ไม่รู้เลยจนกว่าจะสลับ workflow หรือ refresh เอง และ `PUT /api/workflows/:id` เป็น last-write-wins — ถ้าเปิด Canvas ค้างแล้วกด Save ทีหลัง (หรือ agent `upload_spreadsheet_to_node` เขียนทับตรง) งานอีกฝั่งหายเงียบ ๆ
+- **Decision:**
+  1. **Thin SSE events (`GET /api/events/stream` + in-process `workflowEvents` bus):** emit หลังเขียน DB สำเร็จเท่านั้น และส่งเฉพาะ ids/revision/status/actorType — ไม่มี graph/config/header/summary/comment body; client refetch ผ่าน REST ที่ redact secret อยู่แล้ว จึงไม่ต้องสร้างเส้นทาง redact ใหม่ (ปฏิเสธทางเลือก "fat events" ที่ส่ง graph/diff มาใน event และทางเลือก polling)
+  2. **`workflows.revision` แทน `updated_at` เป็น concurrency token:** เพราะ `updated_at` ถูกเปลี่ยนจากการเขียนที่ไม่เกี่ยวกับ Canvas (review, rotate webhook token) ซึ่งจะทำให้เกิด 409/banner ปลอม — `revision` เพิ่มเฉพาะ canvas-content writes และ PUT เช็กแบบ atomic `UPDATE ... WHERE revision = ? RETURNING` (proxy `run()` ไม่คืน change count)
+  3. **Client decision logic เป็น pure function ใน shared (`decideRemoteAction`)** — reload อัตโนมัติเมื่อไม่มีของค้าง, ขึ้น banner เมื่อ dirty หรือ busy (execution กำลังรัน / อยู่ใน component subgraph) เพื่อไม่ตัดการแสดงผลรันสดหรือทิ้ง component stack
+  4. **Watch AI เป็นชั้น read-only แยก (`WatchAiCanvas`)** ทับ Canvas จริงที่ยัง mount อยู่ แทนการสลับข้อมูลใน React Flow หลัก — ไม่ต้องไล่ปิด handler แก้ไขหลายสิบจุด และกราฟจริงไม่ถูกแตะโดยโครงสร้าง; overlay สร้างจาก `WorkflowChangeDiff` ที่ redact แล้ว (`buildDiffOverlayGraph`)
+- **Consequences:** แท็บที่เปิดอยู่เห็นการแก้ของ agent ภายใน ~1 วินาที, การเซฟชนกันถูกบล็อกด้วย 409 พร้อมทางเลือกชัดเจน, event bus เป็น in-memory จึงรองรับ backend process เดียว (หลาย instance ต้องมี fan-out ภายนอกในอนาคต)

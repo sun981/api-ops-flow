@@ -1,7 +1,7 @@
 ---
 title: Frontend Canvas & UX
 type: architecture
-updated: 2026-11-29
+updated: 2026-12-01
 source_files:
   - apps/frontend/src/App.tsx
   - apps/frontend/src/components/ProjectManagerModal.tsx
@@ -20,6 +20,12 @@ source_files:
   - apps/frontend/src/components/ExecutionDrawer.tsx
   - apps/frontend/src/components/CurrentTasksMenu.tsx
   - apps/frontend/src/utils/graphLayout.ts
+  - apps/frontend/src/hooks/useWorkflowLiveSync.ts
+  - apps/frontend/src/hooks/useWatchAiMode.ts
+  - apps/frontend/src/components/RemoteChangeBanner.tsx
+  - apps/frontend/src/components/WatchAiCanvas.tsx
+  - packages/shared/src/liveSync.ts
+  - packages/shared/src/diffOverlay.ts
 ---
 
 # Frontend Canvas & UX
@@ -58,6 +64,9 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
   - **Right-Click Context Menu:** คลิกขวาบนพื้นว่าง (`Add Node`, `Add Sticky Note`, `Paste Here`, `Auto Layout`, `Fit View`), บนโหนด (`Edit Subgraph`, `Group into Component`, `Run to Here`, `Duplicate`, `Copy`, `Mute`, `Delete`), บน Multi-Selection และบนสายไฟ (**`Insert Node Between...`** แทรกโหนดกลางสายพร้อมแตกสายเป็น 2 เส้นอัตโนมัติ / `Delete Wire`)
   - **Semantic Port-Colored Edges (`renderedEdges`):** ย้อมสีสายไฟ + หัวลูกศรอัตโนมัติตามสี Output Port ของ Composite Component (`emerald`/`amber`/`rose`/`sky`/`cyan`/`violet`), `If` (`true`/`false`), `Loop` (`item`/`done`), `Switch` cases และประเภทโหนดต้นทาง โดยยังคง animated glow สีฟ้า/เขียว/แดงขณะรันจริง
 - **Live Edge Animation:** Edge ที่กำลังส่งข้อมูลเข้าโหนด `running` จะเป็นเส้นฟ้า animated และเปลี่ยนเป็นเขียว/แดงตามผลรันจริง
+- **Realtime Live Sync (`hooks/useWorkflowLiveSync.ts` + shared `decideRemoteAction`):** เปิด `EventSource('/api/events/stream')` เส้นเดียวต่อแท็บ (จุดสถานะเขียว/เทาข้างปุ่ม Save) แล้ว refetch ผ่าน REST ที่ redact แล้วเสมอ — Sidebar อัปเดตเมื่อมี workflow ใหม่/ลบ/ย้าย, Draft ใหม่จาก MCP ขึ้น toast `AI proposed changes (rev N)` พร้อมปุ่ม Review + badge, คอมเมนต์รีเฟรชเอง; ถ้า workflow ที่เปิดอยู่ถูกแก้จากที่อื่นและ Canvas **ไม่มีของค้าง** → reload อัตโนมัติ + toast `Workflow updated by AI Agent`; ถ้า **มีของค้าง หรือกำลังรัน execution / อยู่ใน Component subgraph (busy)** → ไม่ reload แต่ขึ้น **`RemoteChangeBanner`** (Load latest / View diff แบบ diff-only ใน ReviewChangesModal / Overwrite ด้วย `force`) — event ของการเซฟตัวเองถูกพักคิวระหว่าง `saving` และกรองด้วย `revision <= known` จึงไม่ reload ตัวเอง; หลุดแล้วต่อใหม่จะ resync ทั้งหมด
+- **Save Conflict Guard:** `handleSaveWorkflow` ส่ง `expectedRevision` เสมอ — ได้ 409 จะคง `dirty` ไว้, ขึ้น banner และคืน `null`; ปุ่ม Run/Export ที่เซฟก่อนจะ **ยกเลิกการกระทำ** ถ้าเซฟชน (Dry-Run ไม่ถูกบล็อกเพราะไม่เซฟและเป็น zero-HTTP preview ของ canvas ปัจจุบัน)
+- **Watch AI Mode (`hooks/useWatchAiMode.ts` + `WatchAiCanvas.tsx` + shared `buildDiffOverlayGraph`):** ปุ่ม `Watch AI (N)` เปิดได้เมื่อไม่มีของค้าง — ตาม draft `pending_review` ล่าสุด (เลือกตัวอื่นได้), แสดงชั้น React Flow แบบ read-only ทับ Canvas จริง (Canvas จริงยัง mount อยู่และไม่ถูกแตะ; `effectiveLocked` รวมสถานะ watching) โดยใช้ `WorkflowNodeCard` จริงพร้อม `diffStatus` (เขียว `+ Added` / เหลือง `~ Modified` / แดงจางขีดฆ่า `− Removed`), แถบม่วงแสดง `rev N · +a ~b −c` + `aiSummary` + ปุ่ม Review / Approve; ทุก `draft.updated` จะ rebuild overlay และ pulse ~2 วิเฉพาะโหนดที่เปลี่ยนจาก revision ก่อน (`changedNodeIdsBetween`), คลิกโหนดเปิด ReviewChangesModal โฟกัสโหนดนั้น (`initialNodeId`), ออกจากโหมดอัตโนมัติเมื่อ draft ถูก approve/request changes/invalidate/ลบ หรือสลับ workflow — ReviewChangesModal รีเซ็ต state เฉพาะตอนเปิด (ไม่รีเซ็ตทุกครั้งที่ drafts ถูก refetch)
 
 ---
 

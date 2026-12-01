@@ -10,6 +10,15 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-01] feature | Realtime MCP Workflow Sync (SSE Live Events), Revision-Based Save Conflict Guard & Watch AI Overlay
+- **Problem:** เมื่อ AI Agent แก้ workflow ผ่าน MCP หน้าเว็บที่เปิดอยู่ไม่เห็นแบบ realtime (ต้องสลับ workflow/refresh เอง) และการ Save เป็น last-write-wins ทำให้งานของ agent หรือคนหายเงียบ ๆ เมื่อแก้พร้อมกัน
+- **Change:**
+  - **Shared (`liveSync.ts`, `diffOverlay.ts`, `types.ts`):** `WorkflowLiveEvent` union, `decideRemoteAction()` (ignore own echo / reload when clean / conflict when dirty or busy / deleted / drafts / comments), `LIVE_EVENT_FORBIDDEN_KEYS`, `buildDiffOverlayGraph()` + `changedNodeIdsBetween()`, `Workflow.revision`
+  - **Backend (`services/workflowEvents.ts`, `routes/events.ts`, `db/*`, `routes/workflows.ts`, `routes/mcp.ts`, `routes/projects.ts`, `services/draftReviewService.ts`, `services/nodeCommentService.ts`, `services/versionService.ts`):** in-process event bus + `GET /api/events/stream` (hello + 25s heartbeat), emit จากทุกจุดเขียน (REST, MCP, draft submit/decide/invalidate, comments, rollback, project delete), คอลัมน์ `workflows.revision` (idempotent `ensureColumn`), `PUT` รับ `expectedRevision`/`force` และตอบ 409 `workflow_conflict` แบบ atomic
+  - **Frontend (`hooks/useWorkflowLiveSync.ts`, `hooks/useWatchAiMode.ts`, `RemoteChangeBanner.tsx`, `WatchAiCanvas.tsx`, `App.tsx`, `ReviewChangesModal.tsx`, `WorkflowNodeCard.tsx`, `api/client.ts`):** live sync + toast ที่มีปุ่ม action + จุดสถานะ, banner Load latest / View diff (diff-only modal) / Overwrite, Run/Export ยกเลิกเมื่อเซฟชน, โหมด Watch AI (overlay read-only + pulse เฉพาะโหนดที่เปลี่ยน + คลิกโหนดเปิด modal โฟกัส), แก้ ReviewChangesModal ไม่ให้รีเซ็ต state ทุกครั้งที่ drafts ถูก refetch
+  - **Verification:** shared tests (`liveSync.test.ts`, `diffOverlay.test.ts`) + backend tests (`apps/backend/src/liveSync.test.ts`: 409/force/concurrent PUT/revision bump rules/migration/SSE stream/emit sites/secret-free events)
+- **Wiki pages updated:** `architecture/api-and-mcp-reference.md`, `architecture/database-and-storage.md`, `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md` (ADR-013), `log.md`.
+
 ## [2026-12-01] feature | Review AI Changes: Separate Drafts, Canvas Visual Diff, Zero-HTTP Reference ID Trace & Approval Fingerprint Invalidation (Issue #3)
 - **Problem:** Non-CLI reviewers needed a clear visual way to review AI-proposed workflow modifications without mutating the active workflow, inspect before/after diffs (join keys, mappings, conditions, HTTP/DB destinations, Code/SQL diffs, UAT → PROD escalations) with zero leaked secrets, trace sample Reference ID payloads with guaranteed 0 outbound HTTP/DB requests, and prevent stale approvals from being reused after post-approval edits.
 - **Change:**
