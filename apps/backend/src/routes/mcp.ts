@@ -65,6 +65,7 @@ import {
 } from '../engine/executor.js';
 import { runSqlQueryPreview } from '../services/sqlQueryRunner.js';
 import { submitWorkflowChangeDraft } from '../services/draftReviewService.js';
+import { emitWorkflowEventById } from '../services/workflowEvents.js';
 import { executionItemLogs } from '../db/schema.js';
 import {
   createWikiPage,
@@ -1016,6 +1017,8 @@ async function executeMcpTool(
         },
       });
 
+      await emitWorkflowEventById(ctx, 'workflow.created', id, 'agent');
+
       return {
         id,
         draftId: initialDraft.id,
@@ -1536,6 +1539,7 @@ async function executeMcpTool(
         })
         .where(eq(workflows.id, workflowId))
         .run();
+      await emitWorkflowEventById(ctx, 'workflow.updated', workflowId, 'agent');
 
       return {
         workflowId,

@@ -7,6 +7,7 @@ import type {
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflowNodeComments, workflows } from '../db/schema.js';
+import { emitWorkflowEvent, nowIso } from './workflowEvents.js';
 
 function rowToNodeComment(row: typeof workflowNodeComments.$inferSelect): WorkflowNodeComment {
   return {
@@ -142,6 +143,13 @@ export async function createWorkflowNodeComment(
     .from(workflowNodeComments)
     .where(eq(workflowNodeComments.id, id))
     .get();
+  emitWorkflowEvent({
+    type: 'comments.changed',
+    workflowId: input.workflowId,
+    nodeId: input.nodeId,
+    at: nowIso(),
+    actorType: row?.authorType === 'agent' ? 'agent' : 'human',
+  });
   return rowToNodeComment(row!);
 }
 
@@ -203,6 +211,15 @@ export async function updateWorkflowNodeComment(
     .from(workflowNodeComments)
     .where(eq(workflowNodeComments.id, commentId))
     .get();
+  if (updated) {
+    emitWorkflowEvent({
+      type: 'comments.changed',
+      workflowId: updated.workflowId,
+      nodeId: updated.nodeId,
+      at: nowIso(),
+      actorType: 'human',
+    });
+  }
   return updated ? rowToNodeComment(updated) : null;
 }
 
@@ -212,7 +229,7 @@ export async function deleteWorkflowNodeComment(
   commentId: string
 ): Promise<boolean> {
   const existing = await ctx.db
-    .select({ id: workflowNodeComments.id })
+    .select({ id: workflowNodeComments.id, nodeId: workflowNodeComments.nodeId })
     .from(workflowNodeComments)
     .where(
       and(
@@ -224,5 +241,12 @@ export async function deleteWorkflowNodeComment(
   if (!existing) return false;
 
   await ctx.db.delete(workflowNodeComments).where(eq(workflowNodeComments.id, commentId)).run();
+  emitWorkflowEvent({
+    type: 'comments.changed',
+    workflowId,
+    nodeId: existing.nodeId,
+    at: nowIso(),
+    actorType: 'human',
+  });
   return true;
 }

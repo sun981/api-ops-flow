@@ -63,6 +63,7 @@ import { getCustomNodeById } from './customNodeService.js';
 import { buildParameterizedSql } from './dbDriverService.js';
 import { runSandboxedSqlQuery } from './sqlQueryRunner.js';
 import { createWorkflowVersion, listWorkflowVersions } from './versionService.js';
+import { emitWorkflowEvent, emitWorkflowEventById, nowIso } from './workflowEvents.js';
 
 function sha256Hex(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -492,8 +493,50 @@ export async function getWorkflowChangeDraftById(
 /**
  * Submits or updates a Workflow Change Draft WITHOUT modifying the active workflow.
  * If an already-approved draft is edited, its prior approval is immediately invalidated (`needs_re_review`).
+ * Emits a thin `draft.updated` live event after the write (invalidation is attributed to `system`).
  */
 export async function submitWorkflowChangeDraft(
+  ctx: DbContext,
+  params: Parameters<typeof submitWorkflowChangeDraftImpl>[1]
+): Promise<WorkflowChangeDraft> {
+  const draft = await submitWorkflowChangeDraftImpl(ctx, params);
+  emitWorkflowEvent({
+    type: 'draft.updated',
+    workflowId: draft.workflowId,
+    at: nowIso(),
+    actorType: draft.status === 'needs_re_review' ? 'system' : params.actorType ?? 'human',
+    draftId: draft.id,
+    draftRevision: draft.draftRevision,
+    status: draft.status,
+  });
+  return draft;
+}
+
+/**
+ * Human decision on a draft. Emits `draft.updated`, plus `workflow.updated` when approval
+ * promoted the draft onto the active workflow.
+ */
+export async function decideWorkflowChangeDraft(
+  ctx: DbContext,
+  params: Parameters<typeof decideWorkflowChangeDraftImpl>[1]
+): Promise<Awaited<ReturnType<typeof decideWorkflowChangeDraftImpl>>> {
+  const res = await decideWorkflowChangeDraftImpl(ctx, params);
+  emitWorkflowEvent({
+    type: 'draft.updated',
+    workflowId: res.draft.workflowId,
+    at: nowIso(),
+    actorType: 'human',
+    draftId: res.draft.id,
+    draftRevision: res.draft.draftRevision,
+    status: res.draft.status,
+  });
+  if (params.decision === 'approved') {
+    await emitWorkflowEventById(ctx, 'workflow.updated', params.workflowId, 'human');
+  }
+  return res;
+}
+
+async function submitWorkflowChangeDraftImpl(
   ctx: DbContext,
   params: {
     workflowId: string;
@@ -682,7 +725,7 @@ export async function submitWorkflowChangeDraft(
  * - `approved`: Applies the draft snapshot to the active workflow, creates an immutable version,
  *   pins `approvedFingerprint`, and NEVER auto-starts execution or bypasses PROD confirmation.
  */
-export async function decideWorkflowChangeDraft(
+async function decideWorkflowChangeDraftImpl(
   ctx: DbContext,
   params: {
     workflowId: string;

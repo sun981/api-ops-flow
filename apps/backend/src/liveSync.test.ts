@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { LIVE_EVENT_FORBIDDEN_KEYS, type WorkflowLiveEvent } from '@api-ops/shared';
 import { buildApp } from './server.js';
 import { emitWorkflowEvent, nowIso, subscribeWorkflowEvents } from './services/workflowEvents.js';
 
@@ -260,5 +261,229 @@ describe('live workflow sync: event bus & stream', () => {
       await srv.app.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('live workflow sync: emit sites', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-emit-'));
+  let backend: Backend;
+  let mcpToken = '';
+
+  beforeAll(async () => {
+    backend = await buildApp({ dataDir: tempDir, serveStatic: false });
+    const settingsRes = await backend.app.inject({ method: 'GET', url: '/api/mcp/settings' });
+    mcpToken = settingsRes.json().token as string;
+  });
+
+  afterAll(async () => {
+    await backend.app.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  async function collect(fn: () => Promise<void>): Promise<WorkflowLiveEvent[]> {
+    const events: WorkflowLiveEvent[] = [];
+    const off = subscribeWorkflowEvents((ev) => events.push(ev));
+    try {
+      await fn();
+    } finally {
+      off();
+    }
+    return events;
+  }
+
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const res = await backend.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: { jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } },
+    });
+    const result = res.json().result as { isError: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(false);
+    return JSON.parse(result.content[0].text) as Record<string, unknown>;
+  };
+
+  const createWorkflow = async () => {
+    const res = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: { name: 'Emit WF', defaultEnv: 'DEV', graph: simpleGraph('Sheet A') },
+    });
+    return res.json().item as { id: string; revision: number };
+  };
+
+  const SECRET = 'Bearer SUPER_SECRET_TOKEN_123';
+
+  function secretGraph() {
+    return {
+      nodes: [
+        ...simpleGraph('Sheet A').nodes,
+        {
+          id: 'http_1',
+          type: 'http_request',
+          position: { x: 400, y: 100 },
+          data: {
+            label: 'POST thing',
+            config: {
+              method: 'POST',
+              url: 'https://example.invalid/api',
+              headers: [{ key: 'Authorization', value: SECRET, enabled: true }],
+              bodyMode: 'raw',
+              rawBody: '{}',
+            },
+          },
+        },
+      ],
+      edges: [{ id: 'e1', source: 'excel_1', target: 'http_1' }],
+    };
+  }
+
+  function expectSecretFree(ev: WorkflowLiveEvent) {
+    for (const key of LIVE_EVENT_FORBIDDEN_KEYS) {
+      expect(Object.keys(ev)).not.toContain(key);
+    }
+    expect(JSON.stringify(ev)).not.toContain('SUPER_SECRET_TOKEN_123');
+  }
+
+  it('MCP draft submit emits secret-free draft.updated', async () => {
+    const wf = await createWorkflow();
+    let draftId = '';
+    const events = await collect(async () => {
+      const out = await callTool('create_or_update_workflow_draft', {
+        id: wf.id,
+        name: 'Emit WF',
+        aiSummary: 'add http',
+        graph: secretGraph(),
+      });
+      draftId = String(out.draftId);
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'draft.updated',
+        workflowId: wf.id,
+        draftId,
+        draftRevision: 1,
+        status: 'pending_review',
+        actorType: 'agent',
+      })
+    );
+    for (const e of events) expectSecretFree(e);
+  });
+
+  it('MCP upload_spreadsheet_to_node emits workflow.updated as agent with bumped revision', async () => {
+    const wf = await createWorkflow();
+    const events = await collect(async () => {
+      await callTool('upload_spreadsheet_to_node', {
+        workflowId: wf.id,
+        fileName: 'b.csv',
+        csvText: 'email\nbob@corp.th\n',
+      });
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'workflow.updated', workflowId: wf.id, actorType: 'agent', revision: 2 })
+    );
+    for (const e of events) expectSecretFree(e);
+  });
+
+  it('draft approval emits draft.updated and workflow.updated', async () => {
+    const wf = await createWorkflow();
+    const out = await callTool('create_or_update_workflow_draft', {
+      id: wf.id,
+      name: 'Emit WF',
+      graph: simpleGraph('Approved Sheet'),
+    });
+    const events = await collect(async () => {
+      const res = await backend.app.inject({
+        method: 'POST',
+        url: `/api/workflows/${wf.id}/drafts/${String(out.draftId)}/decision`,
+        payload: { decision: 'approved', note: 'ok' },
+      });
+      expect(res.statusCode).toBe(200);
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'draft.updated', draftId: out.draftId, status: 'approved', actorType: 'human' })
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'workflow.updated', workflowId: wf.id, revision: 2 })
+    );
+  });
+
+  it('comment create/update/delete emit comments.changed with nodeId', async () => {
+    const wf = await createWorkflow();
+    let commentId = '';
+    const created = await collect(async () => {
+      const res = await backend.app.inject({
+        method: 'POST',
+        url: `/api/workflows/${wf.id}/comments`,
+        payload: { nodeId: 'excel_1', body: 'check this sheet' },
+      });
+      commentId = res.json().item.id as string;
+    });
+    const updated = await collect(async () => {
+      await backend.app.inject({
+        method: 'PATCH',
+        url: `/api/workflows/${wf.id}/comments/${commentId}`,
+        payload: { resolved: true },
+      });
+    });
+    const deleted = await collect(async () => {
+      await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${wf.id}/comments/${commentId}` });
+    });
+    for (const batch of [created, updated, deleted]) {
+      expect(batch).toContainEqual(
+        expect.objectContaining({ type: 'comments.changed', workflowId: wf.id, nodeId: 'excel_1' })
+      );
+      for (const e of batch) {
+        expect(JSON.stringify(e)).not.toContain('check this sheet');
+      }
+    }
+  });
+
+  it('workflow create, PUT, review, and DELETE emit created/updated/updated/deleted', async () => {
+    let id = '';
+    const createdEvents = await collect(async () => {
+      id = (await createWorkflow()).id;
+    });
+    expect(createdEvents).toContainEqual(
+      expect.objectContaining({ type: 'workflow.created', workflowId: id, revision: 1, actorType: 'human' })
+    );
+
+    const putEvents = await collect(async () => {
+      await backend.app.inject({ method: 'PUT', url: `/api/workflows/${id}`, payload: { graph: simpleGraph('B') } });
+    });
+    expect(putEvents).toContainEqual(expect.objectContaining({ type: 'workflow.updated', workflowId: id, revision: 2 }));
+
+    const reviewEvents = await collect(async () => {
+      await backend.app.inject({
+        method: 'POST',
+        url: `/api/workflows/${id}/review`,
+        payload: { status: 'approved' },
+      });
+    });
+    expect(reviewEvents).toContainEqual(
+      expect.objectContaining({ type: 'workflow.updated', workflowId: id, revision: 2, reviewStatus: 'approved' })
+    );
+
+    const deleteEvents = await collect(async () => {
+      await backend.app.inject({ method: 'DELETE', url: `/api/workflows/${id}` });
+    });
+    expect(deleteEvents).toContainEqual(expect.objectContaining({ type: 'workflow.deleted', workflowId: id }));
+  });
+
+  it('project delete emits workflow.updated for unassigned workflows', async () => {
+    const proj = await backend.app.inject({ method: 'POST', url: '/api/projects', payload: { name: 'Temp Project' } });
+    const projectId = proj.json().item.id as string;
+    const wfRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: { name: 'In Project', defaultEnv: 'DEV', projectId, graph: simpleGraph('P') },
+    });
+    const wfId = wfRes.json().item.id as string;
+    const events = await collect(async () => {
+      await backend.app.inject({ method: 'DELETE', url: `/api/projects/${projectId}` });
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'workflow.updated', workflowId: wfId, projectId: null, revision: 1 })
+    );
   });
 });

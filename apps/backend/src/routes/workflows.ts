@@ -35,6 +35,12 @@ import {
   rollbackWorkflowToVersion,
 } from '../services/versionService.js';
 import { isValidCronExpression } from '../services/schedulerService.js';
+import {
+  emitWorkflowEvent,
+  emitWorkflowEventById,
+  emitWorkflowRowEvent,
+  nowIso,
+} from '../services/workflowEvents.js';
 import { startWorkflowExecution } from '../engine/executor.js';
 import {
   buildNodeCommentSummaryMap,
@@ -203,6 +209,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     });
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (created) emitWorkflowRowEvent('workflow.created', created, 'human');
     return reply.code(201).send({ item: rowToWorkflow(created!) });
   });
 
@@ -294,6 +301,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     }
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (updated) emitWorkflowRowEvent('workflow.updated', updated, 'human');
     return { item: rowToWorkflow(updated!) };
   });
 
@@ -350,6 +358,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     });
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (updated) emitWorkflowRowEvent('workflow.updated', updated, 'human');
     return { item: rowToWorkflow(updated!) };
   });
 
@@ -400,6 +409,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     );
     if (!rolled) return reply.code(404).send({ error: 'Workflow or version not found' });
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (updated) emitWorkflowRowEvent('workflow.updated', updated, 'human');
     return {
       item: rowToWorkflow(updated!),
       version: rolled.version,
@@ -492,6 +502,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       .run();
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (updated) emitWorkflowRowEvent('workflow.updated', updated, 'human');
     return {
       settings: {
         scheduleEnabled: Boolean(updated!.scheduleEnabled),
@@ -521,6 +532,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       .where(eq(workflows.id, id))
       .run();
 
+    await emitWorkflowEventById(ctx, 'workflow.updated', id, 'human');
     return { webhookToken: newToken };
   });
 
@@ -841,6 +853,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     }
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+    if (created) emitWorkflowRowEvent('workflow.created', created, 'human');
     return reply.code(201).send({
       item: rowToWorkflow(created!),
       importedCustomNodesCount: importedCustomNodes.length,
@@ -1060,6 +1073,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     });
 
     const created = await ctx.db.select().from(workflows).where(eq(workflows.id, newId)).get();
+    if (created) emitWorkflowRowEvent('workflow.created', created, 'human');
     return reply.code(201).send({ item: rowToWorkflow(created!) });
   });
 
@@ -1068,6 +1082,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const existing = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     if (!existing) return reply.code(404).send({ error: 'Workflow not found' });
     await ctx.db.delete(workflows).where(eq(workflows.id, id)).run();
+    emitWorkflowEvent({ type: 'workflow.deleted', workflowId: id, at: nowIso(), actorType: 'human' });
     return { ok: true };
   });
 }

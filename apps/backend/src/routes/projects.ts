@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { ProjectColorSchema, type Project, type ProjectColor } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { projects, workflows } from '../db/schema.js';
+import { emitWorkflowEventById } from '../services/workflowEvents.js';
 
 const CreateProjectSchema = z.object({
   name: z.string().trim().min(1, 'Project name is required').max(80),
@@ -154,6 +155,9 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: DbContext) {
     }
 
     await ctx.db.delete(projects).where(eq(projects.id, id)).run();
+    for (const wf of affected) {
+      await emitWorkflowEventById(ctx, 'workflow.updated', wf.id, 'human');
+    }
     return { ok: true, unassignedWorkflowCount: affected.length };
   });
 }
