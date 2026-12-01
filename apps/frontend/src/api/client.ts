@@ -52,10 +52,23 @@ import type {
   WorkflowChangeDraft,
   WorkflowExportBundle,
   WorkflowGraph,
+  WorkflowLiveEvent,
   WorkflowNodeComment,
+  WorkflowStreamMessage,
   WorkflowVersion,
   WorkflowVersionDiff,
 } from '@api-ops/shared';
+
+/** Thrown by `api.updateWorkflow` when the server's workflow revision moved on (HTTP 409). */
+export class WorkflowConflictError extends Error {
+  current: { revision: number; updatedAt: string; reviewStatus: ReviewStatus };
+
+  constructor(current: { revision: number; updatedAt: string; reviewStatus: ReviewStatus }) {
+    super('Workflow was changed elsewhere');
+    this.name = 'WorkflowConflictError';
+    this.current = current;
+  }
+}
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const hasBody = init?.body !== undefined && init?.body !== null;
@@ -238,12 +251,29 @@ export const api = {
       defaultEnv?: EnvType;
       isLocked?: boolean;
       graph?: WorkflowGraph;
+      /** Optimistic-concurrency guard: server answers 409 if its revision differs. */
+      expectedRevision?: number;
+      /** Explicit human overwrite of a newer server revision. */
+      force?: boolean;
     }
   ): Promise<Workflow> {
-    const res = await apiFetch<{ item: Workflow }>(`/api/workflows/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    });
+    try {
+      const res = await apiFetch<{ item: Workflow }>(`/api/workflows/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      });
+      return res.item;
+    } catch (err) {
+      const e = err as Error & { status?: number; payload?: Record<string, unknown> };
+      if (e.status === 409 && e.payload?.error === 'workflow_conflict') {
+        throw new WorkflowConflictError(e.payload.current as WorkflowConflictError['current']);
+      }
+      throw err;
+    }
+  },
+
+  async getWorkflow(id: string): Promise<Workflow> {
+    const res = await apiFetch<{ item: Workflow }>(`/api/workflows/${id}`);
     return res.item;
   },
 
@@ -427,6 +457,39 @@ export const api = {
     recent: ActiveExecutionSnapshot[];
   }> {
     return apiFetch('/api/executions/active');
+  },
+
+  /**
+   * Global live-sync stream (workflow / draft / comment changes). `hello` is not forwarded;
+   * it signals (re)connection — `isResync` is true when it follows a dropped connection.
+   */
+  subscribeWorkflowEvents(
+    onEvent: (ev: WorkflowLiveEvent) => void,
+    onStatus: (status: 'connected' | 'reconnecting', isResync: boolean) => void
+  ): () => void {
+    const es = new EventSource('/api/events/stream');
+    let droppedSinceHello = false;
+    es.onmessage = (msg) => {
+      let parsed: WorkflowStreamMessage;
+      try {
+        parsed = JSON.parse(msg.data) as WorkflowStreamMessage;
+      } catch {
+        return;
+      }
+      if (parsed.type === 'hello') {
+        onStatus('connected', droppedSinceHello);
+        droppedSinceHello = false;
+        return;
+      }
+      onEvent(parsed);
+    };
+    es.onerror = () => {
+      droppedSinceHello = true;
+      onStatus('reconnecting', false);
+    };
+    return () => {
+      es.close();
+    };
   },
 
   subscribeActiveTasks(
