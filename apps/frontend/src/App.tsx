@@ -106,6 +106,8 @@ import {
 import { api, WorkflowConflictError } from './api/client';
 import { useWorkflowLiveSync } from './hooks/useWorkflowLiveSync';
 import { RemoteChangeBanner } from './components/RemoteChangeBanner';
+import { pickDraftToWatch, useWatchAiMode } from './hooks/useWatchAiMode';
+import { WatchAiCanvas } from './components/WatchAiCanvas';
 import {
   NODE_META,
   WorkflowNodeCard,
@@ -749,7 +751,11 @@ export default function App() {
     componentStack.length > 0 ? componentStack[componentStack.length - 1].component : null;
 
   // Operators are automatically restricted to Run-Only mode when Auth is active
-  const effectiveLocked = isLocked || (authEnabled && currentUser?.role === 'operator');
+  // Watch AI: id of the pending AI draft overlaid on the canvas (canvas is read-only while set)
+  const [watchAiDraftId, setWatchAiDraftId] = useState<string | null>(null);
+  const [reviewInitialNodeId, setReviewInitialNodeId] = useState<string | null>(null);
+  const effectiveLocked =
+    isLocked || (authEnabled && currentUser?.role === 'operator') || watchAiDraftId !== null;
 
   // React Flow state
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<CanvasNodeData>>([]);
@@ -1153,6 +1159,28 @@ export default function App() {
       setShowReviewChangesModal(true);
     },
   });
+
+  const watchAi = useWatchAiMode({
+    activeWorkflowId,
+    followedDraftId: watchAiDraftId,
+    setFollowedDraftId: setWatchAiDraftId,
+    addEventListener: liveSync.addEventListener,
+    onExit: (reason) => showToast(`Watch AI stopped — ${reason}`, 'info'),
+  });
+
+  const handleStartWatchAi = useCallback(() => {
+    if (dirty) {
+      showToast('Save or discard your canvas edits before watching AI changes', 'warning');
+      return;
+    }
+    const draft = pickDraftToWatch(workflowDrafts);
+    if (!draft) {
+      showToast('No pending AI draft to watch for this workflow', 'info');
+      return;
+    }
+    setSelectedNodeId(null);
+    setWatchAiDraftId(draft.id);
+  }, [dirty, showToast, workflowDrafts]);
 
   // Compute Loop Scopes (Start -> Body -> End -> Done) using shared engine algorithm
   const loopScopes = useMemo(
@@ -2658,6 +2686,10 @@ export default function App() {
         // Save conflict (or deleted workflow): never run a graph the server doesn't have.
         if (!saved && !editingComponent) return;
       }
+      if (!opts?.overrideWorkflowId && watchAiDraftId) {
+        showToast('Stop watching AI changes before running the workflow', 'warning');
+        return;
+      }
       if (!opts?.overrideWorkflowId && remoteChange?.kind === 'deleted') {
         showToast('This workflow was deleted — cannot run it', 'warning');
         return;
@@ -2704,6 +2736,7 @@ export default function App() {
       nodes,
       remoteChange,
       showToast,
+      watchAiDraftId,
       workflowName,
     ]
   );
@@ -5287,6 +5320,24 @@ export default function App() {
                       <MessageSquare className="h-3 w-3 text-sky-400" />
                       Notes
                     </button>
+                    {workflowDrafts.some((d) => d.status === 'pending_review') && (
+                      <button
+                        type="button"
+                        onClick={() => (watchAiDraftId ? setWatchAiDraftId(null) : handleStartWatchAi())}
+                        title="Watch AI: overlay the latest pending AI draft on the canvas (read-only, updates live)"
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                          watchAiDraftId
+                            ? 'border-violet-400/70 bg-violet-500/30 text-violet-100 hover:bg-violet-500/40'
+                            : 'border-violet-500/50 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20'
+                        }`}
+                      >
+                        <Eye className="h-3 w-3 text-violet-300" />
+                        {watchAiDraftId ? 'Watching' : 'Watch AI'}
+                        <span className="rounded-full bg-violet-400 px-1.5 font-mono text-[9.5px] font-bold text-slate-950">
+                          {workflowDrafts.filter((d) => d.status === 'pending_review').length}
+                        </span>
+                      </button>
+                    )}
                     {workflowDrafts.length > 0 && (() => {
                       const pendingCount = workflowDrafts.filter(
                         (d) => d.status === 'pending_review' || d.status === 'needs_re_review'
@@ -5467,6 +5518,29 @@ export default function App() {
                     </span>
                   )}
                 </div>
+              )}
+
+              {watchAi.watching && watchAi.overlay && watchAi.followedDraft && (
+                <WatchAiCanvas
+                  overlay={watchAi.overlay}
+                  draft={watchAi.followedDraft}
+                  pulseIds={watchAi.pulseIds}
+                  fitToken={watchAi.fitToken}
+                  nodeTypes={nodeTypes}
+                  pendingDrafts={workflowDrafts.filter((d) => d.status === 'pending_review')}
+                  onSelectDraft={(id) => setWatchAiDraftId(id)}
+                  onNodeClick={(nodeId) => {
+                    setActiveReviewDraftId(watchAi.followedDraft?.id ?? null);
+                    setReviewInitialNodeId(nodeId);
+                    setShowReviewChangesModal(true);
+                  }}
+                  onReview={() => {
+                    setActiveReviewDraftId(watchAi.followedDraft?.id ?? null);
+                    setReviewInitialNodeId(null);
+                    setShowReviewChangesModal(true);
+                  }}
+                  onStop={() => setWatchAiDraftId(null)}
+                />
               )}
 
               <ReactFlow
@@ -6197,6 +6271,7 @@ export default function App() {
           workflowName={workflowName}
           drafts={workflowDrafts}
           initialDraftId={activeReviewDraftId}
+          initialNodeId={reviewInitialNodeId}
           canApprove={!authEnabled || currentUser?.role === 'admin'}
           onDraftsChanged={async () => {
             await refreshWorkflowDrafts(activeWorkflowId);

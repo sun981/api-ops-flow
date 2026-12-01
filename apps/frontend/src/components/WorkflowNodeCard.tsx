@@ -46,6 +46,7 @@ import type {
   SqlQueryConfig,
   SqlQueryInputPort,
   SwitchConfig,
+  DiffOverlayStatus,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { getLoopTheme } from './LoopBoundaryLayer';
@@ -81,6 +82,10 @@ export interface CanvasNodeData extends Record<string, unknown> {
   isLocked?: boolean;
   onRunToNode?: (nodeId: string) => void;
   onOpenNodeComments?: (nodeId: string) => void;
+  /** Watch AI overlay: how this node differs in the followed AI draft. */
+  diffStatus?: DiffOverlayStatus;
+  /** Watch AI overlay: briefly pulse nodes changed in the latest draft revision. */
+  diffPulse?: boolean;
   onOpenWikiPeek?: (wikiPageId: string) => void;
   onOpenMapper?: (nodeId: string) => void;
   onOpenSqlEditor?: (nodeId: string) => void;
@@ -459,6 +464,15 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
   const hasPinned = nodeData.pinnedOutput !== undefined;
   const issues = nodeData.validationIssues ?? [];
   const hasErrorIssue = issues.some((i) => i.severity === 'error');
+  const diffStatus = nodeData.diffStatus;
+  const diffRing =
+    diffStatus === 'added'
+      ? 'ring-2 ring-emerald-400'
+      : diffStatus === 'modified'
+        ? 'ring-2 ring-amber-400'
+        : diffStatus === 'removed'
+          ? 'opacity-50 ring-2 ring-rose-400'
+          : '';
 
   const isInputOnly =
     nodeData.nodeType === 'excel_input' ||
@@ -564,8 +578,22 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
         (isComposite && (multiTargetPorts || multiSourcePorts)) || fmNamedPorts ? 'w-72' : 'w-64'
       } ${cardBorder} ${statusRing} ${
         isDisabled ? 'border-dashed opacity-55 grayscale-[45%]' : ''
-      }`}
+      } ${diffRing} ${nodeData.diffPulse ? 'animate-pulse' : ''}`}
     >
+      {/* Watch AI diff badge */}
+      {diffStatus && diffStatus !== 'unchanged' && (
+        <span
+          className={`absolute -top-2.5 left-3 z-10 inline-flex items-center rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider shadow ${
+            diffStatus === 'added'
+              ? 'bg-emerald-400 text-slate-950'
+              : diffStatus === 'modified'
+                ? 'bg-amber-400 text-slate-950'
+                : 'bg-rose-500 text-white'
+          }`}
+        >
+          {diffStatus === 'added' ? '+ Added' : diffStatus === 'modified' ? '~ Modified' : '− Removed'}
+        </span>
+      )}
       {/* Top Floating Badges */}
       {isComposite && !nodeData.isHighlighted && !isDisabled && runtime?.status !== 'running' && (
         <span className="absolute -top-2.5 right-3 z-10 inline-flex items-center gap-1 rounded-full border border-emerald-400/50 bg-emerald-950/95 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-300 shadow">
@@ -765,7 +793,7 @@ export function WorkflowNodeCard({ id, data, selected }: NodeProps) {
                   #{nodeData.nodeNumber}
                 </span>
               )}
-              <span className={`truncate text-xs font-semibold ${isDisabled ? 'line-through text-slate-400' : 'text-slate-100'}`}>
+              <span className={`truncate text-xs font-semibold ${isDisabled || diffStatus === 'removed' ? 'line-through text-slate-400' : 'text-slate-100'}`}>
                 {nodeData.label}
               </span>
             </div>

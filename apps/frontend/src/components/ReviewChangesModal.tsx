@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   Controls,
@@ -49,6 +49,8 @@ interface ReviewChangesModalProps {
   workflowName: string;
   drafts: WorkflowChangeDraft[];
   initialDraftId?: string | null;
+  /** Focus this node in the Canvas Diff tab when opening (e.g. clicked on the Watch AI overlay). */
+  initialNodeId?: string | null;
   canApprove: boolean;
   onDraftsChanged: () => Promise<void> | void;
   onWorkflowUpdated: (wf: Workflow) => void;
@@ -284,6 +286,7 @@ export function ReviewChangesModal({
   workflowName,
   drafts,
   initialDraftId,
+  initialNodeId,
   canApprove,
   onDraftsChanged,
   onWorkflowUpdated,
@@ -303,21 +306,27 @@ export function ReviewChangesModal({
   const [deciding, setDeciding] = useState<'approved' | 'changes_requested' | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
 
+  // Reset review state only when the modal opens (or is re-targeted) — NOT on every drafts
+  // refresh: live sync refetches drafts while a human may be mid-review (tab, note, trace).
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   useEffect(() => {
     if (!open) return;
+    const list = draftsRef.current;
     const preferred =
-      (initialDraftId && drafts.find((d) => d.id === initialDraftId)?.id) ||
-      drafts[0]?.id ||
+      (initialDraftId && list.find((d) => d.id === initialDraftId)?.id) ||
+      list[0]?.id ||
       '';
     setSelectedDraftId(preferred);
     setActiveTab('diff');
+    setSelectedNodeId(initialNodeId ?? null);
     setTrace(null);
     setTraceError(null);
     setDecisionError(null);
     setDecisionNote('');
     setSelectedRefId('');
     setPreviewEnv('');
-  }, [open, initialDraftId, drafts]);
+  }, [open, initialDraftId, initialNodeId]);
 
   const activeDraft = useMemo(
     () => drafts.find((d) => d.id === selectedDraftId) ?? drafts[0] ?? null,
