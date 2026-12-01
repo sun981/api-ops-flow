@@ -170,6 +170,24 @@ export const executionItemLogs = sqliteTable('execution_item_logs', {
   createdAt: text('created_at').notNull(),
 });
 
+export const executionItemPatches = sqliteTable('execution_item_patches', {
+  id: text('id').primaryKey(),
+  executionId: text('execution_id')
+    .notNull()
+    .references(() => executions.id, { onDelete: 'cascade' }),
+  itemLogId: text('item_log_id')
+    .notNull()
+    .references(() => executionItemLogs.id, { onDelete: 'cascade' }),
+  itemIndex: integer('item_index').notNull(),
+  previousPayloadJson: text('previous_payload_json'),
+  nextPayloadJson: text('next_payload_json').notNull(),
+  changedPathsJson: text('changed_paths_json').notNull().default('[]'),
+  reason: text('reason').notNull().default(''),
+  patchedBy: text('patched_by').notNull().default('human'),
+  actorType: text('actor_type').notNull().default('human'), // 'mcp' | 'human'
+  createdAt: text('created_at').notNull(),
+});
+
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
   username: text('username').notNull().unique(),

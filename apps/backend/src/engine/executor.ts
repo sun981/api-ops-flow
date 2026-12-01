@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
   analyzeLoopScopes,
   applyFieldMappings,
   applyMultiTableFieldMappings,
+  buildExecutionFailureSummary,
   buildExportTablesFromItems,
   CodeNodeConfigSchema,
   ComponentInputConfigSchema,
@@ -44,7 +45,12 @@ import {
   type DbOperationType,
   type EnvType,
   type ExecutionDetail,
+  type ExecutionDetailViewOptions,
+  type ExecutionFailureSummary,
   type ExecutionItemLog,
+  type ExecutionItemLogPage,
+  type ExecutionItemLogPageQuery,
+  type ExecutionItemPatch,
   type ExecutionMode,
   type ExecutionNodeRun,
   type ExecutionStepLog,
@@ -87,13 +93,25 @@ import {
   readUploadedFile,
 } from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
+import { getPatchedItemLogIds, listPatchesByExecutionId } from '../services/executionPatchService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
+
+export type PauseResumeDecision =
+  | { action: 'resume'; retryFailed: boolean }
+  | { action: 'stop' };
 
 interface ActiveRunHandle {
   emitter: EventEmitter;
   abortController: AbortController;
+  /** SSE replay buffer (event index = SSE id). Emptied EVENTS_RELEASE_AFTER_FINISH_MS after finish. */
   events: ExecutionStreamEvent[];
+  /** True once `events` was dropped after finish; late subscribers get only the terminal summary. */
+  eventsReleased: boolean;
   finished: boolean;
+  paused: boolean;
+  pauseReason: string | null;
+  pauseResolve: ((decision: PauseResumeDecision) => void) | null;
+  pauseTimer: ReturnType<typeof setTimeout> | null;
   snapshot: ActiveExecutionSnapshot;
   itemLoggedCount: number;
   itemSuccessCount: number;
@@ -101,7 +119,18 @@ interface ActiveRunHandle {
   lastBroadcastMs: number;
   throttleTimer: ReturnType<typeof setTimeout> | null;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
+  releaseEventsTimer: ReturnType<typeof setTimeout> | null;
 }
+
+/**
+ * How long a finished run keeps its full SSE replay buffer. The buffer holds every item:logged event
+ * (full request/response bodies) plus full node outputs, i.e. ~5 KB per bulk row. Clients reconnect
+ * with exponential backoff capped at 10s, so 30s covers a reconnect around finish; after that a
+ * subscriber gets only `execution:finished` and loads details from the DB like any past run.
+ */
+const EVENTS_RELEASE_AFTER_FINISH_MS = 30 * 1000;
+/** How long a finished run stays in the Current Tasks "recent" list (snapshot only). */
+const FINISHED_TASK_RETENTION_MS = 5 * 60 * 1000;
 
 function cloneSnapshot(s: ActiveExecutionSnapshot): ActiveExecutionSnapshot {
   return {
@@ -124,7 +153,12 @@ class RunRegistry {
       emitter: new EventEmitter(),
       abortController: new AbortController(),
       events: [],
+      eventsReleased: false,
       finished: false,
+      paused: false,
+      pauseReason: null,
+      pauseResolve: null,
+      pauseTimer: null,
       snapshot: {
         execution: { ...summary },
         currentNodeId: null,
@@ -143,6 +177,7 @@ class RunRegistry {
       lastBroadcastMs: 0,
       throttleTimer: null,
       cleanupTimer: null,
+      releaseEventsTimer: null,
     };
     handle.emitter.setMaxListeners(50);
     this.runs.set(summary.id, handle);
@@ -227,14 +262,16 @@ class RunRegistry {
         break;
       case 'loop:progress':
         if ((event.loopDepth ?? 0) === 0) {
+          handle.itemSuccessCount = event.successCount;
+          handle.itemFailedCount = event.failedCount;
           snap.completedItems = Math.max(snap.completedItems, event.completed);
           snap.totalItems = Math.max(
             snap.totalItems,
             event.total,
             event.successCount + event.failedCount
           );
-          snap.successCount = Math.max(snap.successCount, event.successCount);
-          snap.failedCount = Math.max(snap.failedCount, event.failedCount);
+          snap.successCount = event.successCount;
+          snap.failedCount = event.failedCount;
           snap.execution.totalItems = snap.totalItems;
           snap.execution.successCount = snap.successCount;
           snap.execution.failedCount = snap.failedCount;
@@ -259,8 +296,35 @@ class RunRegistry {
         }
         snap.updatedAt = now;
         break;
+      case 'execution:paused':
+        handle.paused = true;
+        handle.pauseReason = event.reason;
+        snap.execution = { ...event.execution };
+        snap.totalItems = event.execution.totalItems;
+        snap.successCount = event.execution.successCount;
+        snap.failedCount = event.execution.failedCount;
+        snap.currentDataPreview = event.reason;
+        snap.updatedAt = now;
+        immediate = true;
+        break;
+      case 'execution:resumed':
+        handle.paused = false;
+        handle.pauseReason = null;
+        snap.execution = { ...event.execution };
+        snap.currentDataPreview = event.retryFailed
+          ? 'Resumed (retrying failed rows)'
+          : 'Resumed (continuing remaining rows)';
+        snap.updatedAt = now;
+        immediate = true;
+        break;
       case 'execution:finished':
         handle.finished = true;
+        handle.paused = false;
+        handle.pauseReason = null;
+        if (handle.pauseTimer) {
+          clearTimeout(handle.pauseTimer);
+          handle.pauseTimer = null;
+        }
         snap.execution = { ...event.execution };
         snap.totalItems = event.execution.totalItems;
         snap.successCount = event.execution.successCount;
@@ -277,18 +341,32 @@ class RunRegistry {
     this.broadcastUpsert(handle, immediate);
 
     if (event.type === 'execution:finished') {
+      if (handle.releaseEventsTimer) clearTimeout(handle.releaseEventsTimer);
+      handle.releaseEventsTimer = setTimeout(() => {
+        handle.releaseEventsTimer = null;
+        handle.events = [];
+        handle.eventsReleased = true;
+      }, EVENTS_RELEASE_AFTER_FINISH_MS);
+      handle.releaseEventsTimer.unref?.();
+
       if (handle.cleanupTimer) clearTimeout(handle.cleanupTimer);
       handle.cleanupTimer = setTimeout(() => {
         if (handle.throttleTimer) {
           clearTimeout(handle.throttleTimer);
           handle.throttleTimer = null;
         }
+        if (handle.releaseEventsTimer) {
+          clearTimeout(handle.releaseEventsTimer);
+          handle.releaseEventsTimer = null;
+        }
+        handle.events = [];
+        handle.eventsReleased = true;
         this.runs.delete(executionId);
         this.globalEmitter.emit('global', {
           type: 'active:removed',
           executionId,
         } satisfies ActiveTasksStreamEvent);
-      }, 5 * 60 * 1000);
+      }, FINISHED_TASK_RETENTION_MS);
       handle.cleanupTimer.unref?.();
     }
   }
@@ -324,10 +402,55 @@ class RunRegistry {
     };
   }
 
+  waitForPauseDecision(executionId: string, timeoutMs = 30 * 60 * 1000): Promise<PauseResumeDecision> {
+    const handle = this.runs.get(executionId);
+    if (!handle || handle.finished || handle.abortController.signal.aborted) {
+      return Promise.resolve({ action: 'stop' });
+    }
+    return new Promise<PauseResumeDecision>((resolve) => {
+      let settled = false;
+      const finish = (decision: PauseResumeDecision) => {
+        if (settled) return;
+        settled = true;
+        if (handle.pauseTimer) {
+          clearTimeout(handle.pauseTimer);
+          handle.pauseTimer = null;
+        }
+        handle.pauseResolve = null;
+        resolve(decision);
+      };
+      handle.pauseResolve = finish;
+      const safeTimeout = Math.max(100, Math.min(24 * 60 * 60 * 1000, timeoutMs));
+      handle.pauseTimer = setTimeout(() => {
+        handle.abortController.abort();
+        finish({ action: 'stop' });
+      }, safeTimeout);
+      handle.pauseTimer.unref?.();
+    });
+  }
+
+  resume(executionId: string, options?: { retryFailed?: boolean }): boolean {
+    const handle = this.runs.get(executionId);
+    if (!handle || handle.finished || !handle.paused || !handle.pauseResolve) {
+      return false;
+    }
+    const resolve = handle.pauseResolve;
+    handle.paused = false;
+    handle.pauseReason = null;
+    resolve({ action: 'resume', retryFailed: options?.retryFailed !== false });
+    return true;
+  }
+
   stop(executionId: string): boolean {
     const handle = this.runs.get(executionId);
     if (!handle || handle.finished) return false;
     handle.abortController.abort();
+    if (handle.pauseResolve) {
+      const resolve = handle.pauseResolve;
+      handle.paused = false;
+      handle.pauseReason = null;
+      resolve({ action: 'stop' });
+    }
     return true;
   }
 }
@@ -347,6 +470,9 @@ export interface StartExecutionParams {
   triggeredBy?: string | null;
   triggerType?: TriggerType;
   webhookPayload?: unknown;
+  pauseOnError?: boolean;
+  pauseAfterFailures?: number;
+  pauseTimeoutMs?: number;
 }
 
 function setNestedPathValue(target: Record<string, unknown>, pathStr: string, value: unknown): void {
@@ -409,6 +535,7 @@ interface ItemInputEntry {
   itemIndex: number;
   item: unknown;
   originalRow: Record<string, unknown> | null;
+  priorSteps?: ExecutionStepLog[];
 }
 
 function safeJsonStringify(val: unknown): string {
@@ -754,6 +881,7 @@ export async function startWorkflowExecution(
   }
 
   // Validate parentExecutionId for retry_failed and resume_incomplete
+  let parentExecutionMode: ExecutionMode | null = null;
   if (params.mode === 'retry_failed' || params.mode === 'resume_incomplete') {
     const parentId = params.parentExecutionId?.trim();
     if (!parentId) {
@@ -772,6 +900,7 @@ export async function startWorkflowExecution(
         `Parent execution "${parentId}" belongs to workflow "${parentExec.workflowId}", not "${params.workflowId}"`
       );
     }
+    parentExecutionMode = parentExec.mode as ExecutionMode;
   }
 
   let graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
@@ -872,7 +1001,13 @@ export async function startWorkflowExecution(
     summary,
     handle.abortController,
     params.webhookPayload,
-    Boolean(params.confirmProd)
+    Boolean(params.confirmProd),
+    {
+      pauseOnError: Boolean(params.pauseOnError),
+      pauseAfterFailures: params.pauseAfterFailures,
+      pauseTimeoutMs: params.pauseTimeoutMs,
+      parentExecutionMode,
+    }
   );
 
   return summary;
@@ -2245,16 +2380,28 @@ interface CollectionCarry {
   sourceNodeId: string;
 }
 
+interface ExecuteGraphOptions {
+  pauseOnError?: boolean;
+  pauseAfterFailures?: number;
+  pauseTimeoutMs?: number;
+  parentExecutionMode?: ExecutionMode | null;
+}
+
 async function executeGraphAsync(
   ctx: DbContext,
   graph: WorkflowGraph,
   summary: ExecutionSummary,
   abortController: AbortController,
   webhookPayload?: unknown,
-  confirmProd = false
+  confirmProd = false,
+  execOptions: ExecuteGraphOptions = {}
 ): Promise<void> {
   const signal = abortController.signal;
   const executionId = summary.id;
+  const pauseOnErrorEnabled = Boolean(execOptions.pauseOnError) && summary.mode !== 'dry_run';
+  const pauseAfterFailuresThreshold = Math.max(1, Math.floor(execOptions.pauseAfterFailures ?? 1));
+  const pauseTimeoutMs = execOptions.pauseTimeoutMs ?? 30 * 60 * 1000;
+  const parentExecutionMode = execOptions.parentExecutionMode ?? null;
   const nodeOutputs: Record<string, unknown> = {};
   const topDollarNode: Record<string, unknown> = {};
   const topFlowOutputs = new Map<string, unknown>();
@@ -2467,20 +2614,33 @@ async function executeGraphAsync(
       let entries: ItemInputEntry[] = [];
 
       if (depth === 0 && summary.mode === 'retry_failed' && summary.parentExecutionId) {
-        const prevFailed = await ctx.db
+        const prevLogs = await ctx.db
           .select()
           .from(executionItemLogs)
           .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
           .all();
-        // Strictly match THIS loopNodeId — never fall back to logs of other loops or top-level nodes!
-        const failedOnly = prevFailed
-          .filter((r) => r.status === 'failed' && r.loopNodeId === loopNode.id)
+        // Strictly match THIS loopNodeId and take the latest attempt per itemIndex
+        // (so items retried & succeeded during an in-place paused run are not re-failed).
+        const latestByIndex = new Map<number, (typeof prevLogs)[number]>();
+        for (const r of prevLogs) {
+          if (r.loopNodeId !== loopNode.id) continue;
+          const prev = latestByIndex.get(r.itemIndex);
+          if (!prev || r.createdAt >= prev.createdAt) {
+            latestByIndex.set(r.itemIndex, r);
+          }
+        }
+        const failedOnly = Array.from(latestByIndex.values())
+          .filter((r) => r.status === 'failed')
           .sort((a, b) => a.itemIndex - b.itemIndex);
 
         entries = failedOnly.map((row) => ({
           itemIndex: row.itemIndex,
           item: row.mappedPayloadJson ? JSON.parse(row.mappedPayloadJson) : {},
           originalRow: row.originalRowJson ? JSON.parse(row.originalRowJson) : null,
+          priorSteps:
+            parentExecutionMode !== 'dry_run' && row.stepsJson
+              ? (JSON.parse(row.stepsJson) as ExecutionStepLog[])
+              : undefined,
         }));
       } else {
         let rawItems: unknown[] = [];
@@ -2511,17 +2671,54 @@ async function executeGraphAsync(
 
         // Checkpoint Resume: walk full ancestor execution chain and strictly match THIS loopNodeId
         if (depth === 0 && summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
-          const prevLogs = await ctx.db
-            .select()
-            .from(executionItemLogs)
-            .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
-            .all();
+          const [prevLogs, patchedLogIds] = await Promise.all([
+            ctx.db
+              .select()
+              .from(executionItemLogs)
+              .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
+              .all(),
+            getPatchedItemLogIds(ctx, ancestorExecutionIds),
+          ]);
           const successRows = prevLogs.filter(
             (r) => r.status === 'success' && r.loopNodeId === loopNode.id
           );
           const doneIndices = new Set(successRows.map((r) => r.itemIndex));
+
+          // For incomplete rows, capture latest prior log (newest ancestor first) to preserve
+          // step-level replay and explicit patches made via patch_execution_item(s).
+          const ancRank = new Map(ancestorExecutionIds.map((id, i) => [id, i]));
+          const latestPriorByIndex = new Map<number, (typeof prevLogs)[number]>();
+          for (const r of prevLogs) {
+            if (r.loopNodeId !== loopNode.id || doneIndices.has(r.itemIndex)) continue;
+            const prev = latestPriorByIndex.get(r.itemIndex);
+            if (!prev) {
+              latestPriorByIndex.set(r.itemIndex, r);
+            } else {
+              const rRank = ancRank.get(r.executionId) ?? 9999;
+              const pRank = ancRank.get(prev.executionId) ?? 9999;
+              if (rRank < pRank || (rRank === pRank && r.createdAt >= prev.createdAt)) {
+                latestPriorByIndex.set(r.itemIndex, r);
+              }
+            }
+          }
+
           const beforeCount = entries.length;
-          entries = entries.filter((e) => !doneIndices.has(e.itemIndex));
+          entries = entries
+            .filter((e) => !doneIndices.has(e.itemIndex))
+            .map((e) => {
+              const prior = latestPriorByIndex.get(e.itemIndex);
+              if (!prior) return e;
+              const priorSteps =
+                parentExecutionMode !== 'dry_run' && prior.stepsJson
+                  ? (JSON.parse(prior.stepsJson) as ExecutionStepLog[])
+                  : undefined;
+              const usePatchedPayload = patchedLogIds.has(prior.id) && prior.mappedPayloadJson;
+              return {
+                ...e,
+                ...(usePatchedPayload ? { item: JSON.parse(prior.mappedPayloadJson!) } : {}),
+                ...(priorSteps ? { priorSteps } : {}),
+              };
+            });
           const skippedNow = beforeCount - entries.length;
           if (skippedNow > 0) {
             summary.skippedCount += skippedNow;
@@ -2574,8 +2771,33 @@ async function executeGraphAsync(
       let consecutiveErrors = 0;
       let autoStoppedReason: string | null = null;
 
-      const processOneItem = async (entry: ItemInputEntry) => {
-        if (signal.aborted || autoStoppedReason) return;
+      const loopPauseActive = depth === 0 && pauseOnErrorEnabled;
+
+      const processOneItem = async (
+        entry: ItemInputEntry,
+        isInPlaceRetry = false
+      ): Promise<ExecutionItemLog | null> => {
+        if (signal.aborted || autoStoppedReason) return null;
+
+        // Build map of leading succeeded side-effect steps (HTTP/DB) strictly before the first failed
+        // step in priorSteps so retrying a multi-step row (e.g. POST succeeded -> PUT failed)
+        // replays POST's saved output instead of firing a duplicate POST!
+        const replayablePriorStepsByNodeId = new Map<string, ExecutionStepLog>();
+        if (
+          depth === 0 &&
+          (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete' || isInPlaceRetry) &&
+          entry.priorSteps &&
+          entry.priorSteps.length > 0
+        ) {
+          for (const st of entry.priorSteps) {
+            if (!st.ok) break;
+            if (st.httpStatus === 0) continue; // Never replay dry-run stub steps
+            if (st.componentPath) continue; // Only replay direct loop-body nodes by nodeId
+            if (st.nodeType === 'http_request' || st.nodeType === 'db_operation') {
+              replayablePriorStepsByNodeId.set(st.nodeId, st);
+            }
+          }
+        }
 
         const iterPath = `${parentPathPrefix}${depth === 0 ? 'Row' : 'Sub'} ${entry.itemIndex + 1}/${entries.length}`;
         const iterDollarNode: Record<string, unknown> = {
@@ -2813,6 +3035,56 @@ async function executeGraphAsync(
               error: childRes.autoStoppedReason,
             });
           } else if (bNode.type === 'http_request') {
+            const priorHttpStep = replayablePriorStepsByNodeId.get(bNode.id);
+            if (priorHttpStep) {
+              const replayedHeaders = priorHttpStep.responseHeaders ?? {};
+              const replayedHttpOut = {
+                ok: true,
+                status: priorHttpStep.httpStatus,
+                body: priorHttpStep.responseBody,
+                headers: replayedHeaders,
+                durationMs: 0,
+                url: priorHttpStep.requestUrl ?? '',
+                method: priorHttpStep.httpMethod ?? 'GET',
+                error: null,
+                _replayedFromStep: true,
+              };
+              recordIterOutput(bNode, replayedHttpOut, replayedHttpOut);
+              lastHttp = {
+                ok: true,
+                status: priorHttpStep.httpStatus,
+                body: priorHttpStep.responseBody,
+                headers: replayedHeaders,
+                durationMs: 0,
+                method: priorHttpStep.httpMethod ?? 'GET',
+                url: priorHttpStep.requestUrl ?? '',
+                maskedHeaders: priorHttpStep.maskedHeaders ?? {},
+                requestBody: priorHttpStep.requestBody,
+                errorMessage: null,
+              };
+              stepLogs.push({
+                ...priorHttpStep,
+                durationMs: 0,
+                replayed: true,
+              });
+              bumpNestedStat(bNode.id, false, replayedHttpOut);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'success',
+                durationMs: 0,
+                dataPreview: `Replayed ${priorHttpStep.httpMethod ?? 'HTTP'} ${priorHttpStep.httpStatus ?? 200} (skipped duplicate)`,
+              });
+              continue;
+            }
             const res = await executeHttpRequestNode(
               ctx,
               bNode,
@@ -2844,6 +3116,7 @@ async function executeGraphAsync(
               requestBody: res.requestBody ?? null,
               httpStatus: res.status,
               responseBody: res.body ?? null,
+              responseHeaders: res.headers,
               errorMessage: res.errorMessage,
               durationMs: res.durationMs,
             });
@@ -3113,6 +3386,20 @@ async function executeGraphAsync(
               const errMsg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
               const errOut = { error: errMsg, items: [], rows: [], rowCount: 0 };
               recordIterOutput(bNode, errOut, errOut);
+              stepLogs.push({
+                nodeId: bNode.id,
+                nodeLabel: bNode.data.label,
+                nodeType: bNode.type,
+                ok: false,
+                httpMethod: null,
+                requestUrl: null,
+                maskedHeaders: null,
+                requestBody: null,
+                httpStatus: null,
+                responseBody: null,
+                errorMessage: errMsg,
+                durationMs: Date.now() - stepStartedMs,
+              });
               bumpNestedStat(bNode.id, true, errOut);
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
@@ -3186,6 +3473,20 @@ async function executeGraphAsync(
               }
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+              stepLogs.push({
+                nodeId: bNode.id,
+                nodeLabel: bNode.data.label,
+                nodeType: bNode.type,
+                ok: false,
+                httpMethod: null,
+                requestUrl: null,
+                maskedHeaders: null,
+                requestBody: null,
+                httpStatus: null,
+                responseBody: null,
+                errorMessage: itemError,
+                durationMs: Date.now() - stepStartedMs,
+              });
               bumpNestedStat(bNode.id, true, { error: itemError });
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
@@ -3205,6 +3506,53 @@ async function executeGraphAsync(
               break;
             }
           } else if (bNode.type === 'db_operation') {
+            const priorDbStep = replayablePriorStepsByNodeId.get(bNode.id);
+            if (priorDbStep) {
+              const rows = Array.isArray(priorDbStep.responseBody)
+                ? (priorDbStep.responseBody as Record<string, unknown>[])
+                : [];
+              const reqObj =
+                priorDbStep.requestBody && typeof priorDbStep.requestBody === 'object'
+                  ? (priorDbStep.requestBody as { params?: unknown[] })
+                  : null;
+              const replayedDbOut = {
+                ok: true,
+                dialect: priorDbStep.dbDialect ?? 'sqlite',
+                operation: priorDbStep.dbOperation ?? 'select',
+                table: priorDbStep.dbTable ?? '',
+                sql: priorDbStep.sql ?? '',
+                params: Array.isArray(reqObj?.params) ? reqObj.params : [],
+                rows,
+                rowCount: rows.length,
+                affectedRows: priorDbStep.affectedRows ?? 0,
+                durationMs: 0,
+                error: null,
+                _replayedFromStep: true,
+              };
+              recordIterOutput(bNode, replayedDbOut, replayedDbOut);
+              stepLogs.push({
+                ...priorDbStep,
+                durationMs: 0,
+                replayed: true,
+              });
+              bumpNestedStat(bNode.id, false, replayedDbOut);
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'success',
+                durationMs: 0,
+                dataPreview: `Replayed DB ${(priorDbStep.dbOperation ?? 'SQL').toUpperCase()} ${priorDbStep.dbTable ?? ''} (skipped duplicate)`,
+              });
+              continue;
+            }
             const dbOut = await executeDbOperationNode(
               ctx,
               bNode,
@@ -3417,6 +3765,20 @@ async function executeGraphAsync(
               }
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
+              stepLogs.push({
+                nodeId: bNode.id,
+                nodeLabel: bNode.data.label,
+                nodeType: bNode.type,
+                ok: false,
+                httpMethod: null,
+                requestUrl: null,
+                maskedHeaders: null,
+                requestBody: null,
+                httpStatus: null,
+                responseBody: null,
+                errorMessage: itemError,
+                durationMs: Date.now() - stepStartedMs,
+              });
               bumpNestedStat(bNode.id, true, { error: itemError });
               runRegistry.emit(executionId, {
                 type: 'loop:node_step',
@@ -3591,17 +3953,42 @@ async function executeGraphAsync(
 
         await insertItemLog(ctx, itemLog);
         allItemLogs.push(itemLog);
-        collectedResults.push({
-          ...itemLog,
-          extra: mergedExtra,
-        });
+        if (isInPlaceRetry) {
+          const prevCollectedIdx = collectedResults.findIndex(
+            (r) =>
+              r &&
+              typeof r === 'object' &&
+              (r as { itemIndex?: number }).itemIndex === entry.itemIndex
+          );
+          if (prevCollectedIdx >= 0) {
+            collectedResults[prevCollectedIdx] = { ...itemLog, extra: mergedExtra };
+          } else {
+            collectedResults.push({ ...itemLog, extra: mergedExtra });
+          }
+        } else {
+          collectedResults.push({
+            ...itemLog,
+            extra: mergedExtra,
+          });
+        }
 
-        if (itemStatus === 'failed') {
+        if (isInPlaceRetry) {
+          if (itemStatus === 'success') {
+            localSuccessCount += 1;
+            localFailedCount = Math.max(0, localFailedCount - 1);
+            if (depth === 0) {
+              summary.successCount += 1;
+              summary.failedCount = Math.max(0, summary.failedCount - 1);
+            }
+            consecutiveErrors = 0;
+          }
+        } else if (itemStatus === 'failed') {
           completed += 1;
           localFailedCount += 1;
           if (depth === 0) summary.failedCount += 1;
           consecutiveErrors += 1;
           if (
+            !loopPauseActive &&
             cfg.stopOnConsecutiveErrors > 0 &&
             consecutiveErrors >= cfg.stopOnConsecutiveErrors
           ) {
@@ -3624,13 +4011,105 @@ async function executeGraphAsync(
           successCount: depth === 0 ? summary.successCount : localSuccessCount,
           failedCount: depth === 0 ? summary.failedCount : localFailedCount,
         });
+
+        return itemLog;
+      };
+
+      let pendingPausedFailedLogs: ExecutionItemLog[] = [];
+
+      const runPauseCycle = async (): Promise<'resume' | 'stop'> => {
+        while (pendingPausedFailedLogs.length > 0 && !signal.aborted) {
+          const failedSnap = [...pendingPausedFailedLogs];
+          const reason =
+            failedSnap.length === 1
+              ? `Paused on error at row #${failedSnap[0].itemIndex + 1}: ${failedSnap[0].errorMessage ?? 'Item failed'}`
+              : `Paused after ${failedSnap.length} failed item(s) (latest row #${failedSnap[failedSnap.length - 1].itemIndex + 1})`;
+          summary.status = 'paused';
+          summary.error = reason;
+          await ctx.db
+            .update(executions)
+            .set({
+              status: 'paused',
+              error: reason,
+              totalItems: summary.totalItems,
+              successCount: summary.successCount,
+              failedCount: summary.failedCount,
+              skippedCount: summary.skippedCount,
+            })
+            .where(eq(executions.id, executionId))
+            .run();
+          runRegistry.emit(executionId, {
+            type: 'execution:paused',
+            execution: { ...summary },
+            reason,
+          });
+
+          const decision = await runRegistry.waitForPauseDecision(executionId, pauseTimeoutMs);
+          if (decision.action === 'stop' || signal.aborted) {
+            summary.status = 'stopped';
+            summary.error = null;
+            return 'stop';
+          }
+
+          summary.status = 'running';
+          summary.error = null;
+          await ctx.db
+            .update(executions)
+            .set({ status: 'running', error: null })
+            .where(eq(executions.id, executionId))
+            .run();
+          runRegistry.emit(executionId, {
+            type: 'execution:resumed',
+            execution: { ...summary },
+            retryFailed: decision.retryFailed,
+          });
+
+          pendingPausedFailedLogs = [];
+          consecutiveErrors = 0;
+
+          if (decision.retryFailed) {
+            for (const failedLog of failedSnap) {
+              if (signal.aborted) return 'stop';
+              const latestDbRow = await ctx.db
+                .select()
+                .from(executionItemLogs)
+                .where(eq(executionItemLogs.id, failedLog.id))
+                .get();
+              const patchedItem = latestDbRow?.mappedPayloadJson
+                ? JSON.parse(latestDbRow.mappedPayloadJson)
+                : failedLog.mappedPayload;
+              const patchedOrigRow = latestDbRow?.originalRowJson
+                ? JSON.parse(latestDbRow.originalRowJson)
+                : failedLog.originalRow;
+              const retryEntry: ItemInputEntry = {
+                itemIndex: failedLog.itemIndex,
+                item: patchedItem,
+                originalRow: patchedOrigRow,
+                priorSteps: failedLog.steps,
+              };
+              const retriedLog = await processOneItem(retryEntry, true);
+              if (!retriedLog || signal.aborted) return 'stop';
+              if (retriedLog.status === 'failed') {
+                pendingPausedFailedLogs.push(retriedLog);
+              }
+            }
+          }
+        }
+        return signal.aborted ? 'stop' : 'resume';
       };
 
       const concurrency = Math.max(1, Math.min(20, cfg.concurrency ?? 1));
       if (concurrency === 1) {
         for (let i = 0; i < entries.length; i++) {
           if (signal.aborted || autoStoppedReason) break;
-          await processOneItem(entries[i]);
+          const itemLog = await processOneItem(entries[i], false);
+          if (loopPauseActive && itemLog?.status === 'failed') {
+            pendingPausedFailedLogs.push(itemLog);
+            if (pendingPausedFailedLogs.length >= pauseAfterFailuresThreshold) {
+              const res = await runPauseCycle();
+              if (res === 'stop') break;
+            }
+          }
           if (i < entries.length - 1 && cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
             await sleep(cfg.delayMs, signal);
           }
@@ -3638,19 +4117,70 @@ async function executeGraphAsync(
       } else {
         let cursor = 0;
         let fatalWorkerError: unknown = null;
+        let activeWorkers = 0;
+        let pauseGate: Promise<'resume' | 'stop'> | null = null;
+        let resolvePauseGate: ((res: 'resume' | 'stop') => void) | null = null;
+        let pauseCycleInProgress = false;
+
         const workers = Array.from(
           { length: Math.min(concurrency, entries.length) },
           async () => {
-            while (cursor < entries.length && !signal.aborted && !autoStoppedReason) {
+            while (!signal.aborted && !autoStoppedReason) {
+              if (pauseGate) {
+                const gateRes = await pauseGate;
+                if (gateRes === 'stop' || signal.aborted) break;
+                continue;
+              }
+              if (cursor >= entries.length) break;
               const idx = cursor++;
+              activeWorkers += 1;
+              let itemLog: ExecutionItemLog | null = null;
               try {
-                await processOneItem(entries[idx]);
+                itemLog = await processOneItem(entries[idx], false);
               } catch (workerErr) {
                 if (!fatalWorkerError) fatalWorkerError = workerErr;
                 abortController.abort();
+                if (resolvePauseGate) {
+                  const wake = resolvePauseGate;
+                  pauseGate = null;
+                  resolvePauseGate = null;
+                  wake('stop');
+                }
                 throw workerErr;
+              } finally {
+                activeWorkers -= 1;
               }
-              if (cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
+
+              if (loopPauseActive && itemLog?.status === 'failed') {
+                pendingPausedFailedLogs.push(itemLog);
+                if (pendingPausedFailedLogs.length >= pauseAfterFailuresThreshold && !pauseGate) {
+                  pauseGate = new Promise<'resume' | 'stop'>((resolve) => {
+                    resolvePauseGate = resolve;
+                  });
+                }
+              }
+
+              if (pauseGate && activeWorkers === 0 && !pauseCycleInProgress) {
+                pauseCycleInProgress = true;
+                try {
+                  const res = await runPauseCycle();
+                  const wake = resolvePauseGate;
+                  pauseGate = null;
+                  resolvePauseGate = null;
+                  wake?.(res);
+                  if (res === 'stop') break;
+                } finally {
+                  pauseCycleInProgress = false;
+                }
+              }
+
+              if (
+                cfg.delayMs > 0 &&
+                !signal.aborted &&
+                !autoStoppedReason &&
+                !pauseGate &&
+                cursor < entries.length
+              ) {
                 await sleep(cfg.delayMs, signal);
               }
             }
@@ -5132,10 +5662,113 @@ async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Promise<vo
     .run();
 }
 
+function rowToExecutionItemLog(
+  r: typeof executionItemLogs.$inferSelect,
+  patches: ExecutionItemPatch[] | undefined
+): ExecutionItemLog {
+  return {
+    id: r.id,
+    executionId: r.executionId,
+    loopNodeId: r.loopNodeId,
+    itemIndex: r.itemIndex,
+    status: r.status as ExecutionItemLog['status'],
+    originalRow: r.originalRowJson ? JSON.parse(r.originalRowJson) : null,
+    mappedPayload: r.mappedPayloadJson ? JSON.parse(r.mappedPayloadJson) : null,
+    ...(patches && patches.length > 0
+      ? {
+          originalMappedPayload: patches[0].previousPayload,
+          patches,
+        }
+      : {}),
+    httpMethod: r.httpMethod,
+    requestUrl: r.requestUrl,
+    maskedHeaders: r.maskedHeadersJson ? JSON.parse(r.maskedHeadersJson) : null,
+    requestBody: r.requestBodyJson ? JSON.parse(r.requestBodyJson) : null,
+    httpStatus: r.httpStatus,
+    responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
+    errorMessage: r.errorMessage,
+    durationMs: r.durationMs,
+    steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
+    createdAt: r.createdAt,
+  };
+}
+
+export const ITEM_LOG_PAGE_DEFAULT_LIMIT = 200;
+export const ITEM_LOG_PAGE_MAX_LIMIT = 1000;
+
+/**
+ * One page of an execution's item logs (same ordering as `getExecutionDetail`: itemIndex, then createdAt),
+ * optionally filtered by status, plus per-status counts over ALL item logs of the execution.
+ * Lets the Drawer / Audit Logs show bulk runs without loading every row (20k rows ≈ 60 MB of JSON).
+ * Returns null when the execution does not exist.
+ */
+export async function listExecutionItemLogs(
+  ctx: DbContext,
+  executionId: string,
+  query: ExecutionItemLogPageQuery = {}
+): Promise<ExecutionItemLogPage | null> {
+  const execRow = await ctx.db
+    .select({ id: executions.id })
+    .from(executions)
+    .where(eq(executions.id, executionId))
+    .get();
+  if (!execRow) return null;
+
+  const offset = Math.max(0, Math.floor(query.offset ?? 0));
+  const limit = Math.min(
+    ITEM_LOG_PAGE_MAX_LIMIT,
+    Math.max(1, Math.floor(query.limit ?? ITEM_LOG_PAGE_DEFAULT_LIMIT))
+  );
+  const where = query.status
+    ? and(eq(executionItemLogs.executionId, executionId), eq(executionItemLogs.status, query.status))
+    : eq(executionItemLogs.executionId, executionId);
+
+  const [countRows, pageRows] = await Promise.all([
+    ctx.db
+      .select({ status: executionItemLogs.status, n: drizzleSql<number>`count(*)` })
+      .from(executionItemLogs)
+      .where(eq(executionItemLogs.executionId, executionId))
+      .groupBy(executionItemLogs.status)
+      .all(),
+    ctx.db
+      .select()
+      .from(executionItemLogs)
+      .where(where)
+      .orderBy(asc(executionItemLogs.itemIndex), asc(executionItemLogs.createdAt))
+      .limit(limit)
+      .offset(offset)
+      .all(),
+  ]);
+
+  const statusCounts: Partial<Record<ItemStatus, number>> = {};
+  let totalAll = 0;
+  for (const c of countRows) {
+    const n = Number(c.n) || 0;
+    statusCounts[c.status as ItemStatus] = n;
+    totalAll += n;
+  }
+  const total = query.status ? (statusCounts[query.status] ?? 0) : totalAll;
+
+  const patchesByItemId =
+    pageRows.length > 0 ? await listPatchesByExecutionId(ctx, executionId) : new Map();
+
+  return {
+    items: pageRows.map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id))),
+    total,
+    totalAll,
+    offset,
+    limit,
+    statusCounts,
+  };
+}
+
 export async function getExecutionDetail(
   ctx: DbContext,
-  executionId: string
+  executionId: string,
+  view: ExecutionDetailViewOptions = {}
 ): Promise<ExecutionDetail | null> {
+  const includeItems = view.items !== 'none';
+  const includeOutputs = view.outputs !== 'none';
   const execRow = await ctx.db
     .select()
     .from(executions)
@@ -5143,17 +5776,42 @@ export async function getExecutionDetail(
     .get();
   if (!execRow) return null;
 
-  const nodeRows = await ctx.db
-    .select()
-    .from(executionNodeRuns)
-    .where(eq(executionNodeRuns.executionId, executionId))
-    .all();
-
-  const itemRows = await ctx.db
-    .select()
-    .from(executionItemLogs)
-    .where(eq(executionItemLogs.executionId, executionId))
-    .all();
+  const [nodeRows, itemRows, patchesByItemId] = await Promise.all([
+    includeOutputs
+      ? ctx.db
+          .select()
+          .from(executionNodeRuns)
+          .where(eq(executionNodeRuns.executionId, executionId))
+          .all()
+      : ctx.db
+          .select({
+            id: executionNodeRuns.id,
+            executionId: executionNodeRuns.executionId,
+            nodeId: executionNodeRuns.nodeId,
+            nodeType: executionNodeRuns.nodeType,
+            nodeLabel: executionNodeRuns.nodeLabel,
+            status: executionNodeRuns.status,
+            itemCount: executionNodeRuns.itemCount,
+            outputPreviewJson: executionNodeRuns.outputPreviewJson,
+            outputJson: drizzleSql<string | null>`NULL`,
+            error: executionNodeRuns.error,
+            startedAt: executionNodeRuns.startedAt,
+            finishedAt: executionNodeRuns.finishedAt,
+          })
+          .from(executionNodeRuns)
+          .where(eq(executionNodeRuns.executionId, executionId))
+          .all(),
+    includeItems
+      ? ctx.db
+          .select()
+          .from(executionItemLogs)
+          .where(eq(executionItemLogs.executionId, executionId))
+          .all()
+      : Promise.resolve([] as Array<typeof executionItemLogs.$inferSelect>),
+    includeItems
+      ? listPatchesByExecutionId(ctx, executionId)
+      : Promise.resolve(new Map() as Awaited<ReturnType<typeof listPatchesByExecutionId>>),
+  ]);
 
   const nodeRuns: ExecutionNodeRun[] = nodeRows.map((n) => ({
     id: n.id,
@@ -5171,26 +5829,8 @@ export async function getExecutionDetail(
   }));
 
   const itemLogs: ExecutionItemLog[] = itemRows
-    .sort((a, b) => a.itemIndex - b.itemIndex)
-    .map((r) => ({
-      id: r.id,
-      executionId: r.executionId,
-      loopNodeId: r.loopNodeId,
-      itemIndex: r.itemIndex,
-      status: r.status as ExecutionItemLog['status'],
-      originalRow: r.originalRowJson ? JSON.parse(r.originalRowJson) : null,
-      mappedPayload: r.mappedPayloadJson ? JSON.parse(r.mappedPayloadJson) : null,
-      httpMethod: r.httpMethod,
-      requestUrl: r.requestUrl,
-      maskedHeaders: r.maskedHeadersJson ? JSON.parse(r.maskedHeadersJson) : null,
-      requestBody: r.requestBodyJson ? JSON.parse(r.requestBodyJson) : null,
-      httpStatus: r.httpStatus,
-      responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
-      errorMessage: r.errorMessage,
-      durationMs: r.durationMs,
-      steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
-      createdAt: r.createdAt,
-    }));
+    .sort((a, b) => a.itemIndex - b.itemIndex || a.createdAt.localeCompare(b.createdAt))
+    .map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id)));
 
   return {
     id: execRow.id,
@@ -5213,5 +5853,193 @@ export async function getExecutionDetail(
     finishedAt: execRow.finishedAt,
     nodeRuns,
     itemLogs,
+    ...(includeItems ? {} : { itemLogsOmitted: true }),
+    ...(includeOutputs ? {} : { nodeOutputsOmitted: true }),
+  };
+}
+
+export async function getExecutionFailureSummary(
+  ctx: DbContext,
+  executionId: string,
+  options: {
+    forbidProd?: boolean;
+    sampleSize?: number;
+    maxItemIdsPerGroup?: number;
+  } = {}
+): Promise<ExecutionFailureSummary> {
+  const detail = await getExecutionDetail(ctx, executionId);
+  if (!detail) {
+    throw new Error(`Execution "${executionId}" not found`);
+  }
+  if (options.forbidProd && detail.env === 'PROD') {
+    throw new Error('MCP security guardrail: Cannot inspect PROD execution failures via MCP.');
+  }
+  return buildExecutionFailureSummary(detail, {
+    sampleSize: options.sampleSize,
+    maxItemIdsPerGroup: options.maxItemIdsPerGroup,
+  });
+}
+
+export async function resumePausedExecution(
+  ctx: DbContext,
+  executionId: string,
+  options: {
+    retryFailed?: boolean;
+    forbidProd?: boolean;
+  } = {}
+): Promise<{ ok: true; executionId: string; retryFailed: boolean }> {
+  const execRow = await ctx.db
+    .select()
+    .from(executions)
+    .where(eq(executions.id, executionId))
+    .get();
+  if (!execRow) {
+    throw new Error(`Execution "${executionId}" not found`);
+  }
+  if (options.forbidProd && execRow.env === 'PROD') {
+    throw new Error('MCP security guardrail: Cannot resume PROD executions via MCP.');
+  }
+  const retryFailed = options.retryFailed !== false;
+  const resumed = runRegistry.resume(executionId, { retryFailed });
+  if (!resumed) {
+    if (execRow.status === 'paused') {
+      throw new Error(
+        `Execution "${executionId}" is marked paused in DB but is no longer live in memory (e.g. after server restart). Use mode="resume_incomplete" with parentExecutionId="${executionId}" to continue.`
+      );
+    }
+    throw new Error(
+      `Execution "${executionId}" is not paused (current status: "${execRow.status}").`
+    );
+  }
+  return { ok: true, executionId, retryFailed };
+}
+
+export interface WaitForExecutionResult {
+  executionId: string;
+  status: ExecutionDetail['status'];
+  done: boolean;
+  paused: boolean;
+  timedOut: boolean;
+  triggeredCondition: 'completed' | 'paused' | 'fail_threshold' | 'timeout';
+  liveSnapshot: ActiveExecutionSnapshot | null;
+  failureSummary: ExecutionFailureSummary;
+}
+
+export async function waitForExecutionProgress(
+  ctx: DbContext,
+  executionId: string,
+  options: {
+    timeoutMs?: number;
+    stopOnFailCount?: number;
+    stopExecutionOnThreshold?: boolean;
+    forbidProd?: boolean;
+    sampleSize?: number;
+    maxItemIdsPerGroup?: number;
+  } = {}
+): Promise<WaitForExecutionResult> {
+  const execRow = await ctx.db
+    .select()
+    .from(executions)
+    .where(eq(executions.id, executionId))
+    .get();
+  if (!execRow) {
+    throw new Error(`Execution "${executionId}" not found`);
+  }
+  if (options.forbidProd && execRow.env === 'PROD') {
+    throw new Error('MCP security guardrail: Cannot wait on PROD executions via MCP.');
+  }
+
+  const timeoutMs = Math.max(100, Math.min(120_000, Math.floor(options.timeoutMs ?? 30_000)));
+  const stopOnFailCount =
+    typeof options.stopOnFailCount === 'number' && options.stopOnFailCount > 0
+      ? Math.floor(options.stopOnFailCount)
+      : null;
+
+  const handle = runRegistry.get(executionId);
+
+  let triggeredCondition: WaitForExecutionResult['triggeredCondition'] = 'completed';
+
+  if (!handle || handle.finished) {
+    triggeredCondition = execRow.status === 'paused' ? 'paused' : 'completed';
+  } else if (handle.paused) {
+    triggeredCondition = 'paused';
+  } else if (stopOnFailCount !== null && handle.snapshot.failedCount >= stopOnFailCount) {
+    triggeredCondition = 'fail_threshold';
+    if (options.stopExecutionOnThreshold) {
+      runRegistry.stop(executionId);
+    }
+  } else {
+    triggeredCondition = await new Promise<WaitForExecutionResult['triggeredCondition']>(
+      (resolve) => {
+        let settled = false;
+        const finish = (cond: WaitForExecutionResult['triggeredCondition']) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          handle.emitter.off('event', onEvent);
+          resolve(cond);
+        };
+
+        const onEvent = (ev: ExecutionStreamEvent) => {
+          if (ev.type === 'execution:finished') {
+            finish('completed');
+            return;
+          }
+          if (ev.type === 'execution:paused') {
+            finish('paused');
+            return;
+          }
+          if (
+            stopOnFailCount !== null &&
+            ((ev.type === 'item:logged' && ev.item.status === 'failed') ||
+              ev.type === 'loop:progress') &&
+            handle.snapshot.failedCount >= stopOnFailCount
+          ) {
+            if (options.stopExecutionOnThreshold) {
+              runRegistry.stop(executionId);
+            }
+            finish('fail_threshold');
+          }
+        };
+
+        const timer = setTimeout(() => finish('timeout'), timeoutMs);
+        timer.unref?.();
+        handle.emitter.on('event', onEvent);
+
+        // Re-check immediately after attaching listener to close any race window
+        if (handle.finished) {
+          finish('completed');
+        } else if (handle.paused) {
+          finish('paused');
+        } else if (stopOnFailCount !== null && handle.snapshot.failedCount >= stopOnFailCount) {
+          if (options.stopExecutionOnThreshold) {
+            runRegistry.stop(executionId);
+          }
+          finish('fail_threshold');
+        }
+      }
+    );
+  }
+
+  const detail = await getExecutionDetail(ctx, executionId);
+  if (!detail) {
+    throw new Error(`Execution "${executionId}" not found`);
+  }
+  const failureSummary = buildExecutionFailureSummary(detail, {
+    sampleSize: options.sampleSize,
+    maxItemIdsPerGroup: options.maxItemIdsPerGroup,
+  });
+  const done =
+    detail.status === 'completed' || detail.status === 'failed' || detail.status === 'stopped';
+
+  return {
+    executionId,
+    status: detail.status,
+    done,
+    paused: detail.status === 'paused',
+    timedOut: triggeredCondition === 'timeout',
+    triggeredCondition,
+    liveSnapshot: runRegistry.getSnapshot(executionId) ?? null,
+    failureSummary,
   };
 }

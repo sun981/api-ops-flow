@@ -68,7 +68,8 @@ source_files:
 ## 4. MCP Server Guardrails (`apps/backend/src/routes/mcp.ts`)
 
 - **Authentication:** ทุก `POST /mcp` ต้องตรวจ `mcp_enabled === true` และ `Authorization: Bearer <token>` เทียบกับ token ที่ถอดรหัสจาก `app_settings` (ไม่ผ่านคืน `401` / `403`)
-- **Strict `PROD` Block:** Tool `fetch_schema_sample`, `run_workflow_dev`, และ `patch_execution_item` อนุญาตเฉพาะ `DEV` / `UAT` เท่านั้น — ถ้าส่ง `env: 'PROD'` จะคืน `isError: true` ทันที
+- **Strict `PROD` Block:** Tool `inspect_db_schema`, `fetch_schema_sample`, `run_workflow_dev` (รวมถึง `parentExecutionId` ที่เป็น `PROD`), `get_execution_detail`, `get_failure_summary`, `wait_for_execution`, `patch_execution_item`, `patch_execution_items`, `resume_execution`, และ `list_active_executions` อนุญาตเฉพาะ `DEV` / `UAT` เท่านั้น — หากอ้างอิง `PROD` จะคืน `isError: true` (หรือกรองออก) ทันที
+- **Permanent Payload Patch Audit Trail:** การแก้ payload ผ่าน MCP (`patch_execution_item` / `patch_execution_items`) บังคับระบุ `reason`, ห้ามแก้แถวที่ `status === 'success'` แล้ว, และบันทึกค่าเดิม (`previous_payload_json`), ค่าใหม่ (`next_payload_json`), `changed_paths_json`, `reason`, `patched_by = 'mcp'`, และเวลาลงตาราง `execution_item_patches` แบบถาวรไม่ให้ audit log เดิมหาย
 - **Mandatory Pending Review:** ทุก Custom Node หรือ Workflow ที่สร้าง/แก้ไขผ่าน MCP (`create_custom_node_draft`, `update_custom_node_draft`, `create_or_update_workflow_draft`) ถูกบังคับตั้งค่า `reviewStatus = 'pending_review'` และ `createdBy = 'mcp-agent'` เสมอ
 
 ### Related Pages

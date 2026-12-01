@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   FolderOpen,
   History,
   Layers,
+  Loader2,
   RefreshCw,
   RotateCcw,
   User,
@@ -19,9 +20,24 @@ import type {
   ExecutionDetail,
   ExecutionItemLog,
   ExecutionSummary,
+  ItemStatus,
   Project,
   WikiHttpMethod,
 } from '@api-ops/shared';
+
+/** Rows per page of item logs (server max is 1000). */
+const AUDIT_ITEM_PAGE_SIZE = 500;
+const AUDIT_ITEM_RELOAD_CHUNK = 1000;
+
+interface AuditItemsMeta {
+  executionId: string;
+  total: number;
+  totalAll: number;
+  statusCounts: Partial<Record<ItemStatus, number>>;
+  statusFilter: 'all' | 'failed';
+  loading: boolean;
+  error: string | null;
+}
 import { api } from '../api/client';
 import { getProjectColorStyle } from '../components/ProjectManagerModal';
 import { SyntaxEditor } from '../components/SyntaxEditor';
@@ -45,7 +61,11 @@ export function AuditLogsPage({
 }: AuditLogsPageProps) {
   const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Slim detail (no item logs / output blobs); item logs are paged into `items`.
   const [detail, setDetail] = useState<ExecutionDetail | null>(null);
+  const [items, setItems] = useState<ExecutionItemLog[]>([]);
+  const [itemsMeta, setItemsMeta] = useState<AuditItemsMeta | null>(null);
+  const itemsSeqRef = useRef(0);
   const [envFilter, setEnvFilter] = useState('');
   const [projectFilter, setProjectFilter] = useState(
     initialProjectFilter === '__all__' ? '' : initialProjectFilter
@@ -55,6 +75,7 @@ export function AuditLogsPage({
   const [inspectStepIdx, setInspectStepIdx] = useState(0);
   const [editingItem, setEditingItem] = useState<ExecutionItemLog | null>(null);
   const [editJson, setEditJson] = useState('');
+  const [editReason, setEditReason] = useState('');
 
   const projectById = new Map(projects.map((p) => [p.id, p]));
 
@@ -81,21 +102,105 @@ export function AuditLogsPage({
     void loadList();
   }, [loadList]);
 
+  /**
+   * Load item logs for `executionId`: `count` rows starting at `offset` (fetched in server-sized chunks).
+   * offset 0 replaces the list; offset > 0 appends. Stale responses (selection/filter changed) are dropped.
+   */
+  const loadItems = useCallback(
+    async (executionId: string, statusFilter: 'all' | 'failed', offset: number, count: number) => {
+      const seq = ++itemsSeqRef.current;
+      setItemsMeta((prev) =>
+        prev && prev.executionId === executionId
+          ? { ...prev, statusFilter, loading: true, error: null }
+          : {
+              executionId,
+              total: 0,
+              totalAll: 0,
+              statusCounts: {},
+              statusFilter,
+              loading: true,
+              error: null,
+            }
+      );
+      try {
+        const fetched: ExecutionItemLog[] = [];
+        let page: Awaited<ReturnType<typeof api.listExecutionItems>> | null = null;
+        while (fetched.length < count) {
+          page = await api.listExecutionItems(executionId, {
+            offset: offset + fetched.length,
+            limit: Math.min(AUDIT_ITEM_RELOAD_CHUNK, count - fetched.length),
+            ...(statusFilter === 'failed' ? { status: 'failed' as const } : {}),
+          });
+          if (seq !== itemsSeqRef.current) return;
+          fetched.push(...page.items);
+          if (page.items.length === 0 || offset + fetched.length >= page.total) break;
+        }
+        if (!page) return;
+        const last = page;
+        setItems((prev) => {
+          if (offset === 0) return fetched;
+          const seen = new Set(prev.map((i) => i.id));
+          return [...prev, ...fetched.filter((i) => !seen.has(i.id))];
+        });
+        setItemsMeta({
+          executionId,
+          total: last.total,
+          totalAll: last.totalAll,
+          statusCounts: last.statusCounts,
+          statusFilter,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (seq !== itemsSeqRef.current) return;
+        setItemsMeta((prev) =>
+          prev
+            ? { ...prev, loading: false, error: err instanceof Error ? err.message : 'Failed to load item logs' }
+            : prev
+        );
+      }
+    },
+    []
+  );
+
   useEffect(() => {
+    itemsSeqRef.current += 1;
+    setItems([]);
+    setItemsMeta(null);
     if (!selectedId) {
       setDetail(null);
       return;
     }
-    void api.getExecutionDetail(selectedId).then(setDetail);
-  }, [selectedId]);
+    let cancelled = false;
+    void api
+      .getExecutionDetail(selectedId, { items: 'none', outputs: 'none' })
+      .then((d) => {
+        if (!cancelled) setDetail(d);
+      });
+    void loadItems(selectedId, 'all', 0, AUDIT_ITEM_PAGE_SIZE);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, loadItems]);
 
   const handleSaveFix = async () => {
     if (!editingItem || !detail) return;
     const parsed = JSON.parse(editJson);
-    await api.patchExecutionItem(detail.id, editingItem.id, { mappedPayload: parsed });
-    const refreshed = await api.getExecutionDetail(detail.id);
+    await api.patchExecutionItem(detail.id, editingItem.id, {
+      mappedPayload: parsed,
+      ...(editReason.trim() ? { reason: editReason.trim() } : {}),
+    });
+    const refreshed = await api.getExecutionDetail(detail.id, { items: 'none', outputs: 'none' });
     setDetail(refreshed);
+    // Reload the rows already on screen so the patched row shows its new payload + patch history.
+    await loadItems(
+      detail.id,
+      itemsMeta?.statusFilter ?? 'all',
+      0,
+      Math.max(items.length, AUDIT_ITEM_PAGE_SIZE)
+    );
     setEditingItem(null);
+    setEditReason('');
   };
 
   const activeStep =
@@ -366,8 +471,10 @@ export function AuditLogsPage({
                   const exportFiles: Array<{ label: string; fileName: string }> = [];
                   const seen = new Set<string>();
                   for (const nr of detail.nodeRuns ?? []) {
-                    if (nr.nodeType === 'export_excel' && nr.output && typeof nr.output === 'object') {
-                      const out = nr.output as { fileName?: unknown; _dryRun?: unknown };
+                    // Detail is loaded with outputs=none; export nodes' scalar fields survive in outputPreview.
+                    const exportOut = nr.output ?? nr.outputPreview;
+                    if (nr.nodeType === 'export_excel' && exportOut && typeof exportOut === 'object') {
+                      const out = exportOut as { fileName?: unknown; _dryRun?: unknown };
                       if (!out._dryRun && typeof out.fileName === 'string' && out.fileName && !seen.has(out.fileName)) {
                         seen.add(out.fileName);
                         exportFiles.push({ label: nr.nodeLabel || out.fileName, fileName: out.fileName });
@@ -405,7 +512,7 @@ export function AuditLogsPage({
                     </div>
                   ));
                 })()}
-                {detail.itemLogs.length > 0 && (
+                {(itemsMeta?.totalAll ?? 0) > 0 && (
                   <>
                     <a
                       href={api.getExportDownloadUrl(detail.id, 'xlsx')}
@@ -426,11 +533,65 @@ export function AuditLogsPage({
               </div>
             </div>
 
+            {itemsMeta && (
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-800 px-4 py-2 text-xs text-slate-400">
+                <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+                  {(['all', 'failed'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      disabled={itemsMeta.loading}
+                      onClick={() => void loadItems(itemsMeta.executionId, f, 0, AUDIT_ITEM_PAGE_SIZE)}
+                      className={`rounded-md px-2.5 py-0.5 font-medium transition disabled:opacity-60 ${
+                        itemsMeta.statusFilter === f
+                          ? f === 'failed'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-700 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {f === 'all'
+                        ? `All (${itemsMeta.totalAll.toLocaleString()})`
+                        : `Failed (${(itemsMeta.statusCounts.failed ?? 0).toLocaleString()})`}
+                    </button>
+                  ))}
+                </div>
+                <span>
+                  แสดง {items.length.toLocaleString()} จาก {itemsMeta.total.toLocaleString()} แถว
+                </span>
+                {itemsMeta.loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />}
+                {itemsMeta.error && <span className="text-rose-300">{itemsMeta.error}</span>}
+                {itemsMeta.total > items.length && (
+                  <button
+                    type="button"
+                    disabled={itemsMeta.loading}
+                    onClick={() =>
+                      void loadItems(
+                        itemsMeta.executionId,
+                        itemsMeta.statusFilter,
+                        items.length,
+                        AUDIT_ITEM_PAGE_SIZE
+                      )
+                    }
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-60"
+                  >
+                    โหลดเพิ่ม ({(itemsMeta.total - items.length).toLocaleString()} แถวที่เหลือ)
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="min-h-0 flex-1 overflow-auto p-4">
-              {detail.itemLogs.length > 100 ? (
+              {items.length === 0 && itemsMeta && !itemsMeta.loading ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  {itemsMeta.statusFilter === 'failed'
+                    ? 'ไม่มีแถวที่ failed ใน execution นี้'
+                    : 'ไม่มี item logs ใน execution นี้'}
+                </div>
+              ) : items.length > 100 ? (
                 <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
                   <VirtualTable
-                    items={detail.itemLogs}
+                    items={items}
                     rowHeight={38}
                     maxHeight={600}
                     colSpan={7}
@@ -442,7 +603,7 @@ export function AuditLogsPage({
               ) : (
                 <table className="w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900 text-left text-xs">
                   {tableHeader}
-                  <tbody>{detail.itemLogs.map((item) => renderItemRow(item))}</tbody>
+                  <tbody>{items.map((item) => renderItemRow(item))}</tbody>
                 </table>
               )}
             </div>
@@ -556,6 +717,11 @@ export function AuditLogsPage({
                     <span className="font-mono text-[10px] opacity-75">
                       {st.httpMethod} {st.httpStatus ?? 'ERR'} ({st.durationMs}ms)
                     </span>
+                    {st.replayed && (
+                      <span className="rounded bg-cyan-500/20 px-1 py-0.2 text-[9px] font-bold uppercase text-cyan-300">
+                        Replayed
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -592,6 +758,63 @@ export function AuditLogsPage({
                   )}
                 </pre>
               </div>
+              {inspectItem.patches && inspectItem.patches.length > 0 && (
+                <div className="col-span-2 mt-1 rounded-xl border border-amber-500/30 bg-amber-950/15 p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-amber-200">
+                      Payload Patch Audit History ({inspectItem.patches.length})
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Original pre-patch payload preserved permanently
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {inspectItem.patches.map((p) => (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-[11px]"
+                      >
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.2 text-[9px] font-bold uppercase ${
+                                p.actorType === 'mcp'
+                                  ? 'bg-fuchsia-500/20 text-fuchsia-200'
+                                  : 'bg-sky-500/20 text-sky-200'
+                              }`}
+                            >
+                              {p.patchedBy}
+                            </span>
+                            <span className="font-medium text-amber-100">{p.reason}</span>
+                            {p.changedPaths.length > 0 && (
+                              <span className="font-mono text-[10px] text-cyan-300">
+                                [{p.changedPaths.join(', ')}]
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-500">
+                            {new Date(p.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <div className="mb-0.5 text-[10px] text-rose-300">Before</div>
+                            <pre className="max-h-28 overflow-auto rounded bg-slate-900 p-1.5 font-mono text-[10px] text-slate-300">
+                              {JSON.stringify(p.previousPayload, null, 2)}
+                            </pre>
+                          </div>
+                          <div>
+                            <div className="mb-0.5 text-[10px] text-emerald-300">After</div>
+                            <pre className="max-h-28 overflow-auto rounded bg-slate-900 p-1.5 font-mono text-[10px] text-emerald-200">
+                              {JSON.stringify(p.nextPayload, null, 2)}
+                            </pre>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -607,7 +830,19 @@ export function AuditLogsPage({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-4">
+            <div className="space-y-2 p-4">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  Patch Reason (recorded in permanent audit log)
+                </label>
+                <input
+                  type="text"
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                  placeholder="e.g. Fix invalid email format before retry"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
               <SyntaxEditor
                 value={editJson}
                 onChange={setEditJson}
