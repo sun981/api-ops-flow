@@ -254,6 +254,8 @@ describe('live workflow sync: event bus & stream', () => {
         }
       };
       await readUntil('"type":"hello"');
+      // Single multiplexed stream per tab: active-task events ride the same connection
+      await readUntil('"type":"active:snapshot"');
       emitWorkflowEvent({ type: 'workflow.deleted', workflowId: 'wf_x', at: nowIso(), actorType: 'human' });
       await readUntil('"workflowId":"wf_x"');
     } finally {

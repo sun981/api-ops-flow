@@ -1037,6 +1037,8 @@ export default function App() {
     }
     try {
       const res = await api.listWorkflowComments(workflowId);
+      // Stale-response guard: user may have switched workflow while this was in flight.
+      if (activeWorkflowIdRef.current !== workflowId) return;
       setWorkflowComments(res.items);
       setCommentSummaryByNode(res.summaryByNode);
     } catch {
@@ -1051,6 +1053,8 @@ export default function App() {
     }
     try {
       const items = await api.listWorkflowDrafts(workflowId);
+      // Stale-response guard: user may have switched workflow while this was in flight.
+      if (activeWorkflowIdRef.current !== workflowId) return;
       setWorkflowDrafts(items);
     } catch {
       // Ignore transient load error
@@ -1134,6 +1138,7 @@ export default function App() {
 
   // Live sync over SSE: workflows / drafts / comments changed by MCP agents, other tabs or users
   const liveSync = useWorkflowLiveSync({
+    enabled: authLoaded && (!authEnabled || Boolean(currentUser)),
     activeWorkflowId,
     knownRevisionRef,
     dirty,
@@ -2690,6 +2695,11 @@ export default function App() {
         showToast('Stop watching AI changes before running the workflow', 'warning');
         return;
       }
+      // Banner up (raised while busy/clean, so no save happened): the local graph is stale.
+      if (!opts?.overrideWorkflowId && remoteChange?.kind === 'updated') {
+        showToast('Workflow changed elsewhere — use Load latest or Overwrite before running', 'warning');
+        return;
+      }
       if (!opts?.overrideWorkflowId && remoteChange?.kind === 'deleted') {
         showToast('This workflow was deleted — cannot run it', 'warning');
         return;
@@ -3914,12 +3924,33 @@ export default function App() {
     const next = !isLocked;
     setIsLocked(next);
     if (activeWorkflowId) {
-      const lockedWf = await api.updateWorkflow(activeWorkflowId, { isLocked: next });
-      if (lockedWf.id === activeWorkflowIdRef.current) knownRevisionRef.current = lockedWf.revision;
-      setWorkflows((prev) =>
-        prev.map((w) => (w.id === activeWorkflowId ? { ...w, isLocked: next } : w))
-      );
-      showToast(next ? 'Canvas locked (Run-Only Mode)' : 'Canvas unlocked (Builder Mode)');
+      try {
+        // Guarded like Save: an unguarded toggle would advance knownRevision past a remote
+        // change and let the next Save silently overwrite it.
+        const lockedWf = await liveSync.withOwnWrite(async () => {
+          const wf = await api.updateWorkflow(activeWorkflowId, {
+            isLocked: next,
+            expectedRevision: knownRevisionRef.current ?? undefined,
+          });
+          if (wf.id === activeWorkflowIdRef.current) knownRevisionRef.current = wf.revision;
+          return wf;
+        });
+        setWorkflows((prev) => prev.map((w) => (w.id === lockedWf.id ? lockedWf : w)));
+        showToast(next ? 'Canvas locked (Run-Only Mode)' : 'Canvas unlocked (Builder Mode)');
+      } catch (err) {
+        setIsLocked(!next);
+        if (err instanceof WorkflowConflictError) {
+          const conflictRevision = err.current.revision;
+          setRemoteChange((prev) =>
+            prev?.kind === 'updated'
+              ? { ...prev, revision: conflictRevision }
+              : { kind: 'updated', revision: conflictRevision, actorType: 'human' }
+          );
+          showToast('Lock not changed — workflow changed elsewhere', 'warning');
+          return;
+        }
+        showToast(`Failed to change lock: ${(err as Error).message}`, 'error');
+      }
     }
   };
 
@@ -6244,6 +6275,7 @@ export default function App() {
           onRolledBack={(restoredWf) => {
             setWorkflows((prev) => prev.map((w) => (w.id === restoredWf.id ? restoredWf : w)));
             loadWorkflowIntoCanvas(restoredWf);
+            setRemoteChange(null);
             showToast('Workflow rolled back cleanly');
           }}
         />
@@ -6280,6 +6312,7 @@ export default function App() {
           onWorkflowUpdated={(updatedWf) => {
             setWorkflows((prev) => prev.map((w) => (w.id === updatedWf.id ? updatedWf : w)));
             loadWorkflowIntoCanvas(updatedWf);
+            setRemoteChange(null);
           }}
           onNotify={showToast}
           onClose={() => setShowReviewChangesModal(false)}

@@ -13,6 +13,8 @@ export type RemoteChange =
 export type LiveConnection = 'connected' | 'reconnecting';
 
 export interface WorkflowLiveSyncOptions {
+  /** False until auth is resolved / a user is signed in (stream is session-protected). */
+  enabled: boolean;
   activeWorkflowId: string | null;
   /** Revision currently held by the canvas; owned by App (set on load and on save). */
   knownRevisionRef: MutableRefObject<number | null>;
@@ -48,6 +50,8 @@ export function useWorkflowLiveSync(opts: WorkflowLiveSyncOptions) {
 
   const listenersRef = useRef(new Set<(ev: WorkflowLiveEvent) => void>());
   const queueRef = useRef<WorkflowLiveEvent[]>([]);
+  /** Own non-Save writes in flight (lock toggle, …): their echoes are queued like Save's. */
+  const ownWritesRef = useRef(0);
   const listTimerRef = useRef<number | null>(null);
   const failureNotifiedRef = useRef(false);
 
@@ -151,8 +155,9 @@ export function useWorkflowLiveSync(opts: WorkflowLiveSyncOptions) {
 
   const handleEvent = useCallback(
     (ev: WorkflowLiveEvent) => {
-      // Our own save's echo can arrive before the PUT response: hold events until it resolves.
-      if (optsRef.current.saving) {
+      // Our own write's echo can arrive before its HTTP response: hold events until it resolves
+      // (and knownRevision has been advanced).
+      if (optsRef.current.saving || ownWritesRef.current > 0) {
         queueRef.current.push(ev);
         return;
       }
@@ -184,6 +189,10 @@ export function useWorkflowLiveSync(opts: WorkflowLiveSyncOptions) {
   }, [handleEvent, runSafely, scheduleListRefresh]);
 
   useEffect(() => {
+    if (!opts.enabled) {
+      setConnection('reconnecting');
+      return;
+    }
     const unsubscribe = api.subscribeWorkflowEvents(handleEvent, (status, isResync) => {
       setConnection(status);
       if (status === 'connected' && isResync) resync();
@@ -192,15 +201,36 @@ export function useWorkflowLiveSync(opts: WorkflowLiveSyncOptions) {
       unsubscribe();
       if (listTimerRef.current !== null) window.clearTimeout(listTimerRef.current);
     };
-  }, [handleEvent, resync]);
+  }, [opts.enabled, handleEvent, resync]);
 
-  // Drain events held while a save was in flight (knownRevision is updated by then).
-  useEffect(() => {
-    if (opts.saving || queueRef.current.length === 0) return;
+  const drainQueue = useCallback(() => {
+    if (optsRef.current.saving || ownWritesRef.current > 0 || queueRef.current.length === 0) return;
     const pending = queueRef.current;
     queueRef.current = [];
     for (const ev of pending) applyEvent(ev);
-  }, [opts.saving, applyEvent]);
+  }, [applyEvent]);
+
+  // Drain events held while a save was in flight (knownRevision is updated by then).
+  useEffect(() => {
+    if (!opts.saving) drainQueue();
+  }, [opts.saving, drainQueue]);
+
+  /**
+   * Wraps an own write other than Save (e.g. lock toggle). The caller must advance
+   * knownRevisionRef inside `fn` from the response; echoes are applied afterwards.
+   */
+  const withOwnWrite = useCallback(
+    async <T,>(fn: () => Promise<T>): Promise<T> => {
+      ownWritesRef.current += 1;
+      try {
+        return await fn();
+      } finally {
+        ownWritesRef.current -= 1;
+        drainQueue();
+      }
+    },
+    [drainQueue]
+  );
 
   // A different workflow means a different conflict context.
   useEffect(() => {
@@ -214,5 +244,5 @@ export function useWorkflowLiveSync(opts: WorkflowLiveSyncOptions) {
     };
   }, []);
 
-  return { connection, remoteChange, setRemoteChange, addEventListener };
+  return { connection, remoteChange, setRemoteChange, addEventListener, withOwnWrite };
 }

@@ -70,6 +70,92 @@ export class WorkflowConflictError extends Error {
   }
 }
 
+type LiveStreamMessage = WorkflowStreamMessage | ActiveTasksStreamEvent;
+
+interface LiveStreamSubscriber {
+  onMessage: (msg: LiveStreamMessage) => void;
+  /** Stream (re)connected. `isResync`: after a drop. `joinedOpenStream`: subscribed to an already-open stream. */
+  onHello?: (isResync: boolean, joinedOpenStream: boolean) => void;
+  onDrop?: () => void;
+}
+
+/**
+ * ONE ref-counted EventSource per tab for `/api/events/stream` (workflow live-sync AND
+ * active-task events). HTTP/1.1 allows ~6 connections per host across all tabs, so each tab
+ * must not hold several permanent streams. Reconnects with backoff when the browser gives up
+ * (e.g. 401 before login or after session expiry — EventSource never retries non-200s itself).
+ */
+const liveStream = (() => {
+  const subs = new Set<LiveStreamSubscriber>();
+  let es: EventSource | null = null;
+  let connected = false;
+  let droppedSinceHello = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = 1000;
+
+  const connect = () => {
+    retryTimer = null;
+    if (es || subs.size === 0) return;
+    const source = new EventSource('/api/events/stream');
+    es = source;
+    source.onmessage = (raw) => {
+      let msg: LiveStreamMessage;
+      try {
+        msg = JSON.parse(raw.data) as LiveStreamMessage;
+      } catch {
+        return;
+      }
+      if (msg.type === 'hello') {
+        const isResync = droppedSinceHello;
+        connected = true;
+        droppedSinceHello = false;
+        retryDelayMs = 1000;
+        for (const s of [...subs]) s.onHello?.(isResync, false);
+        return;
+      }
+      for (const s of [...subs]) s.onMessage(msg);
+    };
+    source.onerror = () => {
+      connected = false;
+      droppedSinceHello = true;
+      for (const s of [...subs]) s.onDrop?.();
+      if (source.readyState === EventSource.CLOSED) {
+        source.close();
+        if (es === source) es = null;
+        if (subs.size > 0 && !retryTimer) {
+          retryTimer = setTimeout(connect, retryDelayMs);
+          retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+        }
+      }
+    };
+  };
+
+  return {
+    subscribe(sub: LiveStreamSubscriber): () => void {
+      subs.add(sub);
+      if (es && connected) {
+        queueMicrotask(() => {
+          if (subs.has(sub)) sub.onHello?.(false, true);
+        });
+      } else if (!es && !retryTimer) {
+        connect();
+      }
+      return () => {
+        subs.delete(sub);
+        if (subs.size === 0) {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = null;
+          es?.close();
+          es = null;
+          connected = false;
+          droppedSinceHello = false;
+          retryDelayMs = 1000;
+        }
+      };
+    },
+  };
+})();
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const hasBody = init?.body !== undefined && init?.body !== null;
   const res = await fetch(url, {
@@ -467,53 +553,44 @@ export const api = {
     onEvent: (ev: WorkflowLiveEvent) => void,
     onStatus: (status: 'connected' | 'reconnecting', isResync: boolean) => void
   ): () => void {
-    const es = new EventSource('/api/events/stream');
-    let droppedSinceHello = false;
-    es.onmessage = (msg) => {
-      let parsed: WorkflowStreamMessage;
-      try {
-        parsed = JSON.parse(msg.data) as WorkflowStreamMessage;
-      } catch {
-        return;
-      }
-      if (parsed.type === 'hello') {
-        onStatus('connected', droppedSinceHello);
-        droppedSinceHello = false;
-        return;
-      }
-      onEvent(parsed);
-    };
-    es.onerror = () => {
-      droppedSinceHello = true;
-      onStatus('reconnecting', false);
-    };
-    return () => {
-      es.close();
-    };
+    return liveStream.subscribe({
+      onMessage: (msg) => {
+        if (msg.type === 'hello' || msg.type.startsWith('active:')) return;
+        onEvent(msg as WorkflowLiveEvent);
+      },
+      onHello: (isResync) => onStatus('connected', isResync),
+      onDrop: () => onStatus('reconnecting', false),
+    });
   },
 
+  /** Active-task events share the single multiplexed live stream (see `liveStream`). */
   subscribeActiveTasks(
     onEvent: (ev: ActiveTasksStreamEvent) => void,
     onConnectionChange?: (connected: boolean) => void
   ): () => void {
-    const es = new EventSource('/api/executions/active/stream');
-    es.onopen = () => {
-      onConnectionChange?.(true);
-    };
-    es.onmessage = (msg) => {
-      onConnectionChange?.(true);
-      try {
-        const parsed = JSON.parse(msg.data) as ActiveTasksStreamEvent;
-        onEvent(parsed);
-      } catch {
-        // ignore parse error
-      }
-    };
-    es.onerror = () => {
-      onConnectionChange?.(false);
-    };
+    let closed = false;
+    const unsubscribe = liveStream.subscribe({
+      onMessage: (msg) => {
+        if (msg.type.startsWith('active:')) onEvent(msg as ActiveTasksStreamEvent);
+      },
+      onHello: (_isResync, joinedOpenStream) => {
+        onConnectionChange?.(true);
+        // Joined an already-open stream: its `active:snapshot` was sent before we subscribed.
+        if (joinedOpenStream) {
+          void apiFetch<{ active: ActiveExecutionSnapshot[]; recent: ActiveExecutionSnapshot[] }>(
+            '/api/executions/active'
+          )
+            .then((snap) => {
+              if (!closed) onEvent({ type: 'active:snapshot', active: snap.active, recent: snap.recent });
+            })
+            .catch(() => undefined);
+        }
+      },
+      onDrop: () => onConnectionChange?.(false),
+    });
     return () => {
-      es.close();
+      closed = true;
+      unsubscribe();
       onConnectionChange?.(false);
     };
   },
