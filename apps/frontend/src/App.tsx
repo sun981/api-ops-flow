@@ -102,6 +102,7 @@ import {
   type WorkflowNodeComment,
 } from '@api-ops/shared';
 import { api } from './api/client';
+import { useWorkflowLiveSync } from './hooks/useWorkflowLiveSync';
 import {
   NODE_META,
   WorkflowNodeCard,
@@ -681,7 +682,12 @@ export default function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState<{ id: number; message: string; tone: ToastTone } | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    message: string;
+    tone: ToastTone;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('api_ops_sidebar_collapsed') === 'true';
@@ -817,6 +823,8 @@ export default function App() {
   edgesRef.current = edges;
   const activeWorkflowIdRef = useRef(activeWorkflowId);
   activeWorkflowIdRef.current = activeWorkflowId;
+  // Live sync: server revision the canvas currently holds (set on load and successful save)
+  const knownRevisionRef = useRef<number | null>(null);
   const workflowsRef = useRef(workflows);
   workflowsRef.current = workflows;
   const isRunningRef = useRef(isRunning);
@@ -847,14 +855,17 @@ export default function App() {
   } | null>(null);
   const jumpHighlightTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((msg: string, tone?: ToastTone) => {
-    const id = Date.now() + Math.random();
-    const resolvedTone = tone ?? inferToastTone(msg);
-    setToast({ id, message: msg, tone: resolvedTone });
-    setTimeout(() => {
-      setToast((curr) => (curr?.id === id ? null : curr));
-    }, resolvedTone === 'error' ? 4800 : 3200);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, tone?: ToastTone, action?: { label: string; onClick: () => void }) => {
+      const id = Date.now() + Math.random();
+      const resolvedTone = tone ?? inferToastTone(msg);
+      setToast({ id, message: msg, tone: resolvedTone, action });
+      setTimeout(() => {
+        setToast((curr) => (curr?.id === id ? null : curr));
+      }, resolvedTone === 'error' || action ? 4800 : 3200);
+    },
+    []
+  );
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
@@ -1050,6 +1061,7 @@ export default function App() {
       setIsRunning(false);
       setActiveWorkflowId(wf.id);
       activeWorkflowIdRef.current = wf.id;
+      knownRevisionRef.current = wf.revision ?? null;
       setWorkflowName(wf.name);
       setIsLocked(wf.isLocked);
       setActiveEnv(wf.defaultEnv);
@@ -1110,6 +1122,34 @@ export default function App() {
     },
     [authEnabled, currentUser?.role, setEdges, setNodes]
   );
+
+  // Live sync over SSE: workflows / drafts / comments changed by MCP agents, other tabs or users
+  const liveSync = useWorkflowLiveSync({
+    activeWorkflowId,
+    knownRevisionRef,
+    dirty,
+    busy: isRunning || componentStack.length > 0,
+    saving,
+    reloadActiveWorkflow: async () => {
+      const id = activeWorkflowIdRef.current;
+      if (!id) return;
+      const wf = await api.getWorkflow(id);
+      if (activeWorkflowIdRef.current !== id) return;
+      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? wf : w)));
+      loadWorkflowIntoCanvas(wf);
+    },
+    refreshWorkflowList: async () => {
+      const wfs = await api.listWorkflows();
+      setWorkflows(wfs);
+    },
+    refreshDrafts: (id) => refreshWorkflowDrafts(id),
+    refreshComments: (id) => refreshWorkflowComments(id),
+    notify: showToast,
+    onReviewDraft: (draftId) => {
+      setActiveReviewDraftId(draftId);
+      setShowReviewChangesModal(true);
+    },
+  });
 
   // Compute Loop Scopes (Start -> Body -> End -> Done) using shared engine algorithm
   const loopScopes = useMemo(
@@ -2104,6 +2144,7 @@ export default function App() {
           isLocked,
           graph,
         });
+        if (updated.id === activeWorkflowIdRef.current) knownRevisionRef.current = updated.revision;
         setWorkflows((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
         setDirty(false);
         if (!silent) showToast('Workflow saved');
@@ -3722,7 +3763,8 @@ export default function App() {
     const next = !isLocked;
     setIsLocked(next);
     if (activeWorkflowId) {
-      await api.updateWorkflow(activeWorkflowId, { isLocked: next });
+      const lockedWf = await api.updateWorkflow(activeWorkflowId, { isLocked: next });
+      if (lockedWf.id === activeWorkflowIdRef.current) knownRevisionRef.current = lockedWf.revision;
       setWorkflows((prev) =>
         prev.map((w) => (w.id === activeWorkflowId ? { ...w, isLocked: next } : w))
       );
@@ -3946,6 +3988,14 @@ export default function App() {
                 Save
                 {dirty && <span className="h-2 w-2 rounded-full bg-amber-400" />}
               </button>
+
+              <span
+                title={liveSync.connection === 'connected' ? 'Live sync connected' : 'Live sync reconnecting'}
+                aria-label={liveSync.connection === 'connected' ? 'Live sync connected' : 'Live sync reconnecting'}
+                className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                  liveSync.connection === 'connected' ? 'bg-emerald-400' : 'bg-slate-500'
+                }`}
+              />
 
               <button
                 type="button"
@@ -4202,6 +4252,18 @@ export default function App() {
           {toast.tone === 'warning' && <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />}
           {toast.tone === 'info' && <Sparkles className="h-4 w-4 shrink-0 text-indigo-400" />}
           <span className="min-w-0 flex-1">{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.action?.onClick();
+                setToast(null);
+              }}
+              className="shrink-0 rounded-md border border-current/40 px-2 py-0.5 text-[11px] font-bold hover:bg-white/10"
+            >
+              {toast.action.label}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setToast(null)}
