@@ -44,6 +44,8 @@ export const workflows = sqliteTable('workflows', {
   approvedBy: text('approved_by'),
   approvedAt: text('approved_at'),
   createdBy: text('created_by'),
+  // Optimistic-concurrency token: bumps only on canvas-content writes (name/description/graph/env/lock)
+  revision: integer('revision').notNull().default(1),
   scheduleEnabled: integer('schedule_enabled', { mode: 'boolean' }).notNull().default(false),
   scheduleCron: text('schedule_cron').notNull().default(''),
   webhookEnabled: integer('webhook_enabled', { mode: 'boolean' }).notNull().default(false),

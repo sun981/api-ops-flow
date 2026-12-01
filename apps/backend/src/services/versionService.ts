@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import type {
   WorkflowGraph,
@@ -189,6 +189,7 @@ export async function rollbackWorkflowToVersion(
     .set({
       name: target.name,
       graphJson: JSON.stringify(target.graph),
+      revision: sql`${workflows.revision} + 1`,
       updatedAt: now,
     })
     .where(eq(workflows.id, workflowId))

@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
@@ -1531,6 +1531,7 @@ async function executeMcpTool(
           graphJson: JSON.stringify(graph),
           reviewStatus: 'pending_review',
           reviewNote: `Spreadsheet "${parsed.fileName}" uploaded by AI Agent via MCP — awaiting human review`,
+          revision: sql`${workflows.revision} + 1`,
           updatedAt: now,
         })
         .where(eq(workflows.id, workflowId))

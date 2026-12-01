@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
@@ -73,6 +73,10 @@ const UpdateWorkflowSchema = z.object({
   reviewNote: z.string().optional(),
   changeSummary: z.string().optional(),
   graph: WorkflowGraphSchema.optional(),
+  /** Optimistic-concurrency guard: reject with 409 when the stored revision differs. */
+  expectedRevision: z.number().int().positive().optional(),
+  /** Explicit human overwrite of a newer server revision. */
+  force: z.boolean().optional(),
 });
 
 const AutomationSettingsSchema = z.object({
@@ -106,6 +110,7 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
     approvedBy: row.approvedBy ?? null,
     approvedAt: row.approvedAt ?? null,
     createdBy: row.createdBy,
+    revision: row.revision ?? 1,
     scheduleEnabled: Boolean(row.scheduleEnabled),
     scheduleCron: row.scheduleCron || '',
     webhookEnabled: Boolean(row.webhookEnabled),
@@ -224,22 +229,58 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
     const nextName = parsed.data.name ?? existing.name;
     const nextGraphJson = parsed.data.graph ? JSON.stringify(parsed.data.graph) : existing.graphJson;
     const graphOrNameChanged = nextGraphJson !== existing.graphJson || nextName !== existing.name;
+    const nextDescription = parsed.data.description ?? existing.description;
+    const nextDefaultEnv = parsed.data.defaultEnv ?? existing.defaultEnv;
+    const nextIsLocked = parsed.data.isLocked !== undefined ? parsed.data.isLocked : existing.isLocked;
+    // Canvas-content change → bump the optimistic-concurrency revision
+    const contentChanged =
+      graphOrNameChanged ||
+      nextDescription !== existing.description ||
+      nextDefaultEnv !== existing.defaultEnv ||
+      Boolean(nextIsLocked) !== Boolean(existing.isLocked);
 
-    await ctx.db
+    const expectedRevision = parsed.data.expectedRevision;
+    const guarded = expectedRevision !== undefined && parsed.data.force !== true;
+    const sendConflict = async () => {
+      const current = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
+      return reply.code(409).send({
+        error: 'workflow_conflict',
+        current: {
+          revision: current?.revision ?? existing.revision,
+          updatedAt: current?.updatedAt ?? existing.updatedAt,
+          reviewStatus: current?.reviewStatus ?? existing.reviewStatus,
+        },
+      });
+    };
+    if (guarded && expectedRevision !== existing.revision) {
+      return sendConflict();
+    }
+
+    // Atomic compare-and-set: when guarded, only update if the stored revision still matches,
+    // so two concurrent saves with the same expectedRevision cannot both succeed.
+    const updatedRows = await ctx.db
       .update(workflows)
       .set({
         name: nextName,
-        description: parsed.data.description ?? existing.description,
+        description: nextDescription,
         projectId: nextProjectId,
-        defaultEnv: parsed.data.defaultEnv ?? existing.defaultEnv,
-        isLocked: parsed.data.isLocked !== undefined ? parsed.data.isLocked : existing.isLocked,
+        defaultEnv: nextDefaultEnv,
+        isLocked: nextIsLocked,
         reviewStatus: parsed.data.reviewStatus ?? existing.reviewStatus,
         reviewNote: parsed.data.reviewNote !== undefined ? parsed.data.reviewNote : existing.reviewNote,
         graphJson: nextGraphJson,
+        revision: contentChanged ? sql`${workflows.revision} + 1` : workflows.revision,
         updatedAt: now,
       })
-      .where(eq(workflows.id, id))
-      .run();
+      .where(
+        guarded
+          ? and(eq(workflows.id, id), eq(workflows.revision, expectedRevision))
+          : eq(workflows.id, id)
+      )
+      .returning({ id: workflows.id });
+    if (updatedRows.length === 0) {
+      return sendConflict();
+    }
 
     if (graphOrNameChanged) {
       const nextGraph = JSON.parse(nextGraphJson) as WorkflowGraph;

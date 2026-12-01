@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
   analyzeLoopScopes,
@@ -764,6 +764,7 @@ export async function decideWorkflowChangeDraft(
       approvedFingerprint: fp.combined,
       approvedBy: params.actor,
       approvedAt: now,
+      revision: sql`${workflows.revision} + 1`,
       updatedAt: now,
     })
     .where(eq(workflows.id, params.workflowId))

@@ -119,6 +119,7 @@ function initTables(sqlite: DatabaseSync): void {
       review_status TEXT NOT NULL DEFAULT 'approved',
       review_note TEXT NOT NULL DEFAULT '',
       created_by TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
       schedule_enabled INTEGER NOT NULL DEFAULT 0,
       schedule_cron TEXT NOT NULL DEFAULT '',
       webhook_enabled INTEGER NOT NULL DEFAULT 0,
@@ -395,6 +396,7 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'workflows', 'webhook_token_encrypted', 'TEXT');
   ensureColumn(sqlite, 'workflows', 'notify_webhook_url', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(sqlite, 'workflows', 'notify_on', "TEXT NOT NULL DEFAULT 'never'");
+  ensureColumn(sqlite, 'workflows', 'revision', 'INTEGER NOT NULL DEFAULT 1');
 
   ensureColumn(sqlite, 'executions', 'triggered_by', 'TEXT');
   ensureColumn(sqlite, 'executions', 'trigger_type', "TEXT NOT NULL DEFAULT 'manual'");
