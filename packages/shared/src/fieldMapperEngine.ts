@@ -1,4 +1,4 @@
-import { setByPath } from './expression.js';
+import { parseBooleanValue, setByPath } from './expression.js';
 import type {
   ArrayChildFilter,
   ArrayFieldMappingRule,
@@ -178,13 +178,8 @@ function applyTransforms(rawValue: unknown, transforms?: FieldTransformConfig): 
       const num = Number(str);
       return Number.isNaN(num) ? val : num;
     }
-    case 'boolean': {
-      if (typeof val === 'boolean') return val;
-      const str = String(val).trim().toLowerCase();
-      if (['true', '1', 'yes', 'y', 'active', 'ใช่'].includes(str)) return true;
-      if (['false', '0', 'no', 'n', 'inactive', 'ไม่ใช่'].includes(str)) return false;
-      return Boolean(val);
-    }
+    case 'boolean':
+      return parseBooleanValue(val);
     case 'array': {
       if (Array.isArray(val)) return val;
       const str = String(val).trim();
@@ -336,6 +331,14 @@ export function applyFieldMappingToRow(
 
     if (field.required && isMissingValue(value)) {
       validationErrors.push(`Row ${rowIndex + 1}: Missing required field "${field.path}"`);
+    } else if (
+      rule?.transforms?.castType === 'number' &&
+      !isMissingValue(value) &&
+      (typeof value !== 'number' || !Number.isFinite(value))
+    ) {
+      validationErrors.push(
+        `Row ${rowIndex + 1}: Field "${field.path}" expects a number but got "${String(value)}"`
+      );
     }
 
     if (value !== undefined) {
@@ -727,6 +730,14 @@ export function applyMultiTableFieldMappings(
             if (itemField.required && isMissingValue(val)) {
               base.validationErrors.push(
                 `Row ${pIdx + 1} (${rule.targetPath}[${itemIdx}]): Missing required field "${itemField.path}"`
+              );
+            } else if (
+              itemRule?.transforms?.castType === 'number' &&
+              !isMissingValue(val) &&
+              (typeof val !== 'number' || !Number.isFinite(val))
+            ) {
+              base.validationErrors.push(
+                `Row ${pIdx + 1} (${rule.targetPath}[${itemIdx}]): Field "${itemField.path}" expects a number but got "${String(val)}"`
               );
             }
             if (val !== undefined) {

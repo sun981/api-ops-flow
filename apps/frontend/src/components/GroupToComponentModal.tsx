@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Edge, Node } from '@xyflow/react';
 import { Blocks, Loader2, Plus, Trash2, X } from 'lucide-react';
-import type {
-  ComponentPort,
-  CustomNodeDefinition,
-  CustomNodeParam,
-  WorkflowEdge,
-  WorkflowGraph,
-  WorkflowNode,
+import {
+  UNSUPPORTED_COMPOSITE_NODE_TYPES,
+  type ComponentPort,
+  type CustomNodeDefinition,
+  type CustomNodeParam,
+  type WorkflowEdge,
+  type WorkflowGraph,
+  type WorkflowNode,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import type { CanvasNodeData } from './WorkflowNodeCard';
@@ -50,6 +51,10 @@ export function GroupToComponentModal({
   const [error, setError] = useState<string | null>(null);
 
   const selectedIds = useMemo(() => new Set(selectedNodes.map((n) => n.id)), [selectedNodes]);
+  const unsupportedNodes = useMemo(
+    () => selectedNodes.filter((n) => UNSUPPORTED_COMPOSITE_NODE_TYPES.has(n.data.nodeType)),
+    [selectedNodes]
+  );
 
   // Analyze boundary edges entering & leaving the selected cluster
   const boundary = useMemo(() => {
@@ -134,6 +139,14 @@ export function GroupToComponentModal({
 
   const handleCreate = async () => {
     if (!name.trim() || selectedNodes.length === 0) return;
+    if (unsupportedNodes.length > 0) {
+      setError(
+        `Cannot group unsupported node type(s) into a Composite Component: ${unsupportedNodes
+          .map((n) => `"${n.data.label}" (${n.data.nodeType})`)
+          .join(', ')}`
+      );
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -625,6 +638,15 @@ export function GroupToComponentModal({
             )}
           </div>
 
+          {unsupportedNodes.length > 0 && (
+            <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-3 text-[11px] text-rose-200">
+              ไม่สามารถจัดกลุ่มโหนดเหล่านี้เข้า Composite Component ได้:{' '}
+              <strong>
+                {unsupportedNodes.map((n) => `${n.data.label} (${n.data.nodeType})`).join(', ')}
+              </strong>
+            </div>
+          )}
+
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-400">
             Included nodes:{' '}
             <strong className="text-slate-200">
@@ -646,7 +668,7 @@ export function GroupToComponentModal({
           </button>
           <button
             type="button"
-            disabled={saving || !name.trim()}
+            disabled={saving || !name.trim() || unsupportedNodes.length > 0}
             onClick={() => void handleCreate()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
           >

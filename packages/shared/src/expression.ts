@@ -79,7 +79,19 @@ export function getByPath(obj: unknown, path: string): unknown {
       current = current[seg];
     } else {
       if (FORBIDDEN_KEYS.has(seg)) return undefined;
+      if (typeof current === 'string') {
+        if (seg === 'length') {
+          current = current.length;
+          continue;
+        }
+        return undefined;
+      }
       if (typeof current !== 'object') return undefined;
+      if (Array.isArray(current) && seg === 'length') {
+        current = current.length;
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(current, seg)) return undefined;
       current = (current as Record<string, unknown>)[seg];
     }
   }
@@ -108,8 +120,51 @@ export function setByPath(target: Record<string, unknown>, path: string, value: 
   current[last] = value;
 }
 
-const SINGLE_EXPR_REGEX = /^\{\{\s*([^}]+?)\s*\}\}$/;
-const TEMPLATE_REGEX = /\{\{\s*([^}]+?)\s*\}\}/g;
+/**
+ * Scans forward from `startIdx` (pointing at `{{`) to find the matching closing `}}`,
+ * safely ignoring `}` characters inside single- or double-quoted strings (e.g. `default("}")`).
+ * Returns the exclusive end index (right after `}}`), or -1 if unclosed.
+ */
+export function findTemplateExprEnd(template: string, startIdx: number): number {
+  if (template[startIdx] !== '{' || template[startIdx + 1] !== '{') return -1;
+  let i = startIdx + 2;
+  let quote: '"' | "'" | null = null;
+  while (i < template.length) {
+    const ch = template[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < template.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && template[i + 1] === '}') {
+      return i + 2;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * If `str` (trimmed) is a single complete `{{ expr }}` with no surrounding text,
+ * returns the trimmed inner expression; otherwise returns `null`.
+ */
+export function matchSingleTemplateExpr(str: string): string | null {
+  const trimmed = str.trim();
+  if (!trimmed.startsWith('{{')) return null;
+  const end = findTemplateExprEnd(trimmed, 0);
+  if (end !== trimmed.length) return null;
+  const inner = trimmed.slice(2, end - 2).trim();
+  return inner.length > 0 ? inner : null;
+}
 
 export type TemplateSegment =
   | { type: 'text'; value: string; start: number; end: number }
@@ -117,32 +172,41 @@ export type TemplateSegment =
 
 /**
  * Splits a template string into ordered plain-text and `{{expr}}` token segments
- * for inline Pill/Chip rendering in UI inputs.
+ * for inline Pill/Chip rendering in UI inputs. Respects quoted `}` inside pipe arguments.
  */
 export function splitTemplateSegments(template: string): TemplateSegment[] {
   if (!template) return [];
   const segments: TemplateSegment[] = [];
-  const re = new RegExp(TEMPLATE_REGEX.source, 'g');
   let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(template)) !== null) {
-    if (m.index > cursor) {
-      segments.push({
-        type: 'text',
-        value: template.slice(cursor, m.index),
-        start: cursor,
-        end: m.index,
-      });
+  let i = 0;
+  while (i < template.length) {
+    if (template[i] === '{' && template[i + 1] === '{') {
+      const end = findTemplateExprEnd(template, i);
+      if (end !== -1) {
+        const inner = template.slice(i + 2, end - 2).trim();
+        if (inner.length > 0) {
+          if (i > cursor) {
+            segments.push({
+              type: 'text',
+              value: template.slice(cursor, i),
+              start: cursor,
+              end: i,
+            });
+          }
+          segments.push({
+            type: 'expr',
+            raw: inner,
+            expression: template.slice(i, end),
+            start: i,
+            end,
+          });
+          cursor = end;
+          i = end;
+          continue;
+        }
+      }
     }
-    const raw = (m[1] ?? '').trim();
-    segments.push({
-      type: 'expr',
-      raw,
-      expression: m[0],
-      start: m.index,
-      end: m.index + m[0].length,
-    });
-    cursor = m.index + m[0].length;
+    i += 1;
   }
   if (cursor < template.length) {
     segments.push({
@@ -156,14 +220,9 @@ export function splitTemplateSegments(template: string): TemplateSegment[] {
 }
 
 export function extractTemplateExpressions(template: string): string[] {
-  const matches: string[] = [];
-  const re = new RegExp(TEMPLATE_REGEX.source, 'g');
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(template)) !== null) {
-    const expr = m[1]?.trim();
-    if (expr) matches.push(expr);
-  }
-  return matches;
+  return splitTemplateSegments(template)
+    .filter((seg): seg is Extract<TemplateSegment, { type: 'expr' }> => seg.type === 'expr')
+    .map((seg) => seg.raw);
 }
 
 /**
@@ -244,15 +303,110 @@ function parsePipeArgs(rawArgs: string): string[] {
   return args;
 }
 
-function formatDatePattern(date: Date, pattern: string): string {
+const TRUTHY_BOOL_STRINGS = new Set([
+  'true',
+  '1',
+  'yes',
+  'y',
+  't',
+  'on',
+  'active',
+  'enabled',
+  'ใช่',
+]);
+
+/**
+ * Shared strict boolean parser used by both `| bool` pipe filter and Field Mapper boolean cast.
+ * Never treats unrecognized non-empty strings like `"off"`, `"f"`, `"-"` as `true`.
+ */
+export function parseBooleanValue(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    return TRUTHY_BOOL_STRINGS.has(s);
+  }
+  return Boolean(value);
+}
+
+/**
+ * Formats a Date deterministically in UTC by default so browser preview (e.g. UTC+7)
+ * and backend Docker containers (UTC) always produce the exact same result.
+ * Optional `timeZone` supports `'UTC'`, fixed offsets (`'+07:00'`, `'-05:00'`, `'UTC+7'`),
+ * or IANA names (`'Asia/Bangkok'`, `'America/New_York'`).
+ */
+function formatDatePattern(date: Date, pattern: string, timeZone = 'UTC'): string {
   const pad = (n: number) => String(n).padStart(2, '0');
-  return pattern
-    .replace(/YYYY/g, String(date.getFullYear()))
-    .replace(/MM/g, pad(date.getMonth() + 1))
-    .replace(/DD/g, pad(date.getDate()))
-    .replace(/HH/g, pad(date.getHours()))
-    .replace(/mm/g, pad(date.getMinutes()))
-    .replace(/ss/g, pad(date.getSeconds()));
+  const tz = (timeZone || 'UTC').trim();
+
+  const applyParts = (
+    year: string,
+    month: string,
+    day: string,
+    hour: string,
+    minute: string,
+    second: string
+  ) =>
+    pattern
+      .replace(/YYYY/g, year)
+      .replace(/MM/g, month)
+      .replace(/DD/g, day)
+      .replace(/HH/g, hour)
+      .replace(/mm/g, minute)
+      .replace(/ss/g, second);
+
+  const formatUtcDate = (d: Date) =>
+    applyParts(
+      String(d.getUTCFullYear()),
+      pad(d.getUTCMonth() + 1),
+      pad(d.getUTCDate()),
+      pad(d.getUTCHours()),
+      pad(d.getUTCMinutes()),
+      pad(d.getUTCSeconds())
+    );
+
+  if (!tz || tz.toUpperCase() === 'UTC' || tz.toUpperCase() === 'Z') {
+    return formatUtcDate(date);
+  }
+
+  // Fixed offset like "+07:00", "-05:30", "+7", "UTC+7", "GMT-4"
+  const offsetMatch = /^(?:(?:UTC|GMT))?([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(tz);
+  if (offsetMatch) {
+    const sign = offsetMatch[1] === '-' ? -1 : 1;
+    const hours = Number(offsetMatch[2]);
+    const mins = offsetMatch[3] ? Number(offsetMatch[3]) : 0;
+    if (hours <= 14 && mins < 60) {
+      const shifted = new Date(date.getTime() + sign * (hours * 60 + mins) * 60_000);
+      return formatUtcDate(shifted);
+    }
+  }
+
+  // IANA timezone name via Intl.DateTimeFormat
+  try {
+    const dtf = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const parts = dtf.formatToParts(date);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00';
+    return applyParts(
+      get('year'),
+      get('month'),
+      get('day'),
+      get('hour') === '24' ? '00' : get('hour'),
+      get('minute'),
+      get('second')
+    );
+  } catch {
+    return formatUtcDate(date);
+  }
 }
 
 function applySinglePipe(value: unknown, pipeSpec: string): unknown {
@@ -290,13 +444,8 @@ function applySinglePipe(value: unknown, pipeSpec: string): unknown {
       return Number.isNaN(n) ? value : n;
     }
     case 'boolean':
-    case 'bool': {
-      if (typeof value === 'boolean') return value;
-      const s = String(value ?? '').trim().toLowerCase();
-      if (['true', '1', 'yes', 'y', 'ใช่'].includes(s)) return true;
-      if (['false', '0', 'no', 'n', 'ไม่ใช่', ''].includes(s)) return false;
-      return Boolean(value);
-    }
+    case 'bool':
+      return parseBooleanValue(value);
     case 'json':
       return JSON.stringify(value);
     case 'split': {
@@ -334,13 +483,14 @@ function applySinglePipe(value: unknown, pipeSpec: string): unknown {
     }
     case 'date': {
       const pattern = args[0] || 'YYYY-MM-DD';
+      const tz = args[1] || 'UTC';
       const d =
         value instanceof Date
           ? value
           : value === undefined || value === null || value === ''
             ? new Date()
             : new Date(String(value));
-      return Number.isNaN(d.getTime()) ? value : formatDatePattern(d, pattern);
+      return Number.isNaN(d.getTime()) ? value : formatDatePattern(d, pattern, tz);
     }
     default:
       return value;
@@ -363,26 +513,114 @@ export function resolveRawExpression(rawExpr: string, context: Record<string, un
 
 export function resolveExpressionValue(expression: string, context: Record<string, unknown>): unknown {
   const trimmed = expression.trim();
-  const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
-  const expr = singleMatch ? singleMatch[1].trim() : trimmed;
+  const singleExpr = matchSingleTemplateExpr(trimmed);
+  const expr = singleExpr ?? trimmed;
   return resolveRawExpression(expr, context);
 }
 
 export function resolveTemplateString(template: string, context: Record<string, unknown>): string {
-  return template.replace(TEMPLATE_REGEX, (_full, expr: string) => {
-    const val = resolveRawExpression(expr.trim(), context);
-    if (val === undefined || val === null) return '';
-    if (typeof val === 'object') return JSON.stringify(val);
-    return String(val);
-  });
+  const segments = splitTemplateSegments(template);
+  if (segments.length === 0) return template;
+  let out = '';
+  for (const seg of segments) {
+    if (seg.type === 'text') {
+      out += seg.value;
+    } else {
+      const val = resolveRawExpression(seg.raw, context);
+      if (val === undefined || val === null) {
+        out += '';
+      } else if (typeof val === 'object') {
+        out += JSON.stringify(val);
+      } else {
+        out += String(val);
+      }
+    }
+  }
+  return out;
 }
 
 export function resolveTemplatePreservingType(template: string, context: Record<string, unknown>): unknown {
-  const singleMatch = template.trim().match(SINGLE_EXPR_REGEX);
-  if (singleMatch) {
-    return resolveRawExpression(singleMatch[1].trim(), context);
+  const singleExpr = matchSingleTemplateExpr(template);
+  if (singleExpr !== null) {
+    return resolveRawExpression(singleExpr, context);
   }
   return resolveTemplateString(template, context);
+}
+
+/**
+ * Resolves a JSON template string containing mixed quoted (`"{{a}}"`) and unquoted (`{{b}}`)
+ * placeholders without double-quoting string values or corrupting escapes.
+ */
+function resolveMixedJsonTemplate(trimmed: string, context: Record<string, unknown>): unknown {
+  let out = '';
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+
+    // JSON string literal ("..." with \" / \\ escapes)
+    if (ch === '"') {
+      let j = i + 1;
+      let closed = false;
+      while (j < trimmed.length) {
+        if (trimmed[j] === '\\' && j + 1 < trimmed.length) {
+          j += 2;
+          continue;
+        }
+        if (trimmed[j] === '"') {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+
+      if (closed) {
+        const rawLiteral = trimmed.slice(i, j + 1);
+        // Peek ahead past whitespace: if followed by ':', this string is a JSON object key
+        let k = j + 1;
+        while (k < trimmed.length && /\s/.test(trimmed[k])) k += 1;
+        const isObjectKey = trimmed[k] === ':';
+
+        let decoded: string;
+        try {
+          decoded = JSON.parse(rawLiteral) as string;
+        } catch {
+          decoded = rawLiteral.slice(1, -1);
+        }
+
+        if (isObjectKey) {
+          const resolvedKey = decoded.includes('{{')
+            ? resolveTemplateString(decoded, context)
+            : decoded;
+          out += JSON.stringify(resolvedKey);
+        } else if (decoded.includes('{{')) {
+          const resolvedVal = resolveTemplatePreservingType(decoded, context);
+          out += resolvedVal === undefined ? 'null' : JSON.stringify(resolvedVal);
+        } else {
+          out += rawLiteral;
+        }
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // Unquoted {{expr}} outside JSON strings
+    if (ch === '{' && trimmed[i + 1] === '{') {
+      const end = findTemplateExprEnd(trimmed, i);
+      if (end !== -1) {
+        const expr = trimmed.slice(i + 2, end - 2).trim();
+        const val = resolveRawExpression(expr, context);
+        out += val === undefined ? 'null' : JSON.stringify(val);
+        i = end;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return JSON.parse(out) as unknown;
 }
 
 export function resolveJsonTemplate(rawJson: string, context: Record<string, unknown>): unknown {
@@ -390,9 +628,9 @@ export function resolveJsonTemplate(rawJson: string, context: Record<string, unk
   if (!trimmed) return undefined;
 
   // If entire body is a single expression like {{input}} or {{loop.item}}
-  const singleMatch = trimmed.match(SINGLE_EXPR_REGEX);
-  if (singleMatch) {
-    return resolveRawExpression(singleMatch[1].trim(), context);
+  const singleExpr = matchSingleTemplateExpr(trimmed);
+  if (singleExpr !== null) {
+    return resolveRawExpression(singleExpr, context);
   }
 
   // First try parsing as JSON directly and walking string values (cleanest & preserves types)
@@ -400,13 +638,8 @@ export function resolveJsonTemplate(rawJson: string, context: Record<string, unk
     const parsed = JSON.parse(trimmed) as unknown;
     return walkAndResolve(parsed, context);
   } catch {
-    // Fallback: replace placeholders inside raw JSON string (e.g. unquoted {{loop.item.age}})
-    const replaced = trimmed.replace(TEMPLATE_REGEX, (_full, expr: string) => {
-      const val = resolveRawExpression(expr.trim(), context);
-      if (val === undefined) return 'null';
-      return JSON.stringify(val);
-    });
-    return JSON.parse(replaced) as unknown;
+    // Fallback: JSON-string-aware scanner supporting mixed `"{{a}}"` and unquoted `{{b}}`
+    return resolveMixedJsonTemplate(trimmed, context);
   }
 }
 

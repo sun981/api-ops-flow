@@ -113,13 +113,23 @@ export function ExecutionDrawer({
   const renderItemRow = (item: ExecutionItemLog) => (
     <tr
       key={item.id}
-      className={`border-b border-slate-800/70 hover:bg-slate-900/70 ${item.status === 'failed' ? 'bg-rose-950/15' : ''}`}
+      className={`border-b border-slate-800/70 hover:bg-slate-900/70 ${
+        item.status === 'failed'
+          ? 'bg-rose-950/15'
+          : item.status === 'stopped'
+            ? 'bg-amber-950/15'
+            : ''
+      }`}
     >
       <td className="px-3 py-1.5 font-mono text-slate-400">{item.itemIndex + 1}</td>
       <td className="px-3 py-1.5">
         {item.status === 'success' ? (
           <span className="inline-flex items-center gap-1 text-emerald-400">
             <CheckCircle2 className="h-3.5 w-3.5" /> OK
+          </span>
+        ) : item.status === 'stopped' ? (
+          <span className="inline-flex items-center gap-1 text-amber-400">
+            <XCircle className="h-3.5 w-3.5" /> Stopped
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 text-rose-400">

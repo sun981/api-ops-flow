@@ -1413,7 +1413,7 @@ export type ExecutionMode =
   | 'dry_run'
   | 'resume_incomplete';
 export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'stopped';
-export type ItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+export type ItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped' | 'stopped';
 export type TriggerType = 'manual' | 'schedule' | 'webhook' | 'mcp';
 
 export interface ExecutionSummary {
@@ -1516,6 +1516,7 @@ export type ExecutionStreamEvent =
   | {
       type: 'loop:progress';
       loopNodeId: string;
+      loopDepth?: number;
       completed: number;
       total: number;
       successCount: number;
@@ -1538,7 +1539,7 @@ export type ExecutionStreamEvent =
       dataPreview?: string;
       error?: string | null;
     }
-  | { type: 'item:logged'; item: ExecutionItemLog }
+  | { type: 'item:logged'; item: ExecutionItemLog; loopDepth?: number }
   | { type: 'execution:finished'; execution: ExecutionSummary };
 
 export interface ActiveExecutionSnapshot {

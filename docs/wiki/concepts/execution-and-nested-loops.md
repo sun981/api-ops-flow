@@ -1,7 +1,7 @@
 ---
 title: Execution Engine & Nested Loops
 type: concept
-updated: 2026-11-28
+updated: 2026-12-01
 source_files:
   - apps/backend/src/engine/executor.ts
   - apps/backend/src/services/dbDriverService.ts
@@ -23,9 +23,9 @@ Execution Engine อยู่ที่ `apps/backend/src/engine/executor.ts` ท
 | `full` | ปุ่ม **Run (ENV)** | รันทั้งกราฟตาม Topological order พร้อมวน Loop ทุกแถวและสร้างไฟล์ Export ถ้ามีโหนด `export_excel` |
 | `run_to_node` | ปุ่ม **Run here** บนการ์ดโหนดหรือ Inspector / MCP `run_workflow_dev` | คำนวณ `getUpstreamAncestors(graph, targetNodeId)` แล้วรันเฉพาะโหนดต้นน้ำจนถึง `targetNodeId` — **ถ้า `targetNodeId` อยู่ใน Loop จะรันเฉพาะ Row 1 และหยุดที่ `targetNodeId` โดยไม่ยิงโหนดถัดไป** |
 | `test_first_row` | ปุ่ม **Test Row 1** | รันทั้งกราฟแต่ตัด Loop ชั้นนอกสุดเหลือ `entries.slice(0, 1)` เพื่อยืนยัน `200/201` ก่อนยิงชุดใหญ่ |
-| `retry_failed` | ปุ่ม **Retry Failed** ใน Execution Drawer / Audit Logs / MCP | ดึงเฉพาะรายการที่ `status = 'failed'` จาก `parentExecutionId` (รวมถึง Payload ที่ถูกแก้ผ่าน `PATCH /api/executions/:id/items/:itemId`) มารันซ้ำ |
+| `retry_failed` | ปุ่ม **Retry Failed** ใน Execution Drawer / Audit Logs / MCP | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ดึงเฉพาะ `status = 'failed'` ที่ `loopNodeId` ตรงกับลูปนั้นจริง (ไม่ fallback ข้ามลูป/top-level) และข้าม top-level HTTP/DB/Composite ที่ไม่ได้ fail โดย replay output เดิม |
 | `dry_run` | ปุ่ม **Dry-Run** บน Toolbar / MCP | รันทุกโหนดและ resolve URL/Headers/Body ทั้งหมด **โดยไม่ยิง HTTP จริง** (`httpStatus = 0`, ผ่านได้บน `PROD` โดยไม่ต้อง `confirmProd`) เพื่อตรวจความถูกต้องก่อนยิงจริง |
-| `resume_incomplete` | ปุ่ม **Resume Remaining** ใน Execution Drawer / Audit Logs | ตรวจสอบ `itemIndex` ที่ `status = 'success'` แล้วใน `parentExecutionId` แล้วข้ามแถวที่สำเร็จไปแล้ว (`skippedCount += N`) รันเฉพาะแถวที่เหลือ |
+| `resume_incomplete` | ปุ่ม **Resume Remaining** ใน Execution Drawer / Audit Logs | บังคับระบุ `parentExecutionId` ที่อยู่ workflow เดียวกัน; ไล่ ancestor chain ทั้งหมด (`parent → grandparent → ...`) ข้าม `itemIndex` ที่ `status = 'success'` สำหรับ `loopNodeId` นั้น (`skippedCount += N`) และ replay top-level HTTP/DB/Composite ที่สำเร็จแล้ว |
 
 ---
 
@@ -61,11 +61,13 @@ flowchart TD
 ```
 
 ### Key Runtime Behaviors
-- **Transitive Branch Pruning (`if_condition` / `switch`):** เมื่อ `If` หรือ `Switch` เลือกขาที่ตรงเงื่อนไข จะปิด edge ขาอื่นๆ ทั้งหมดและข้ามทุกโหนดปลายน้ำที่ทุก incoming edge ถูกปิด/ข้ามไปแล้ว พร้อม pass-through `{{input}}`
+- **Transitive Branch Pruning & Collection Flow Passthrough (`if_condition` / `switch` / `wait`):** เมื่อ `If` หรือ `Switch` เลือกขาที่ตรงเงื่อนไข จะปิด edge ขาอื่นๆ ทั้งหมดและข้ามทุกโหนดปลายน้ำที่ทุก incoming edge ถูกปิด/ข้ามไปแล้ว พร้อมส่งต่อทั้ง `{{input}}` (`topFlowOutputs`/`iterFlowOutputs`) และ collection array (`topCollectionOutputs`/`iterCollectionOutputs`) ให้โหนด `Loop` ที่ต่อจาก `If`/`Switch`/`Wait` (ทั้ง top-level และ nested) ได้จำนวนแถวครบถ้วน
+- **Per-Item Error Isolation & Concurrency Worker Safety:** ทุกโหนดใน loop body ถูกหุ้ม `try/catch` ต่อแถว (ไม่หยุดทั้งลูปโดยไม่มี item log) และโหนดที่ไม่รองรับใน loop body (`export_excel`, `excel_input`, `component_input`, `component_output`) หรือใน composite (`loop`, `export_excel`, `excel_input`) จะ fail พร้อม error ชัดเจน; ในโหมด `concurrency > 1` ใช้ `Promise.allSettled` + `abortController.abort()` เมื่อเกิด fatal worker error เพื่อกัน zombie workers
+- **Depth-0 Execution Counters & Clean Stop Semantics:** `summary.totalItems`/`successCount`/`failedCount` นับเฉพาะระดับ `depth === 0` (ไม่บวกซ้ำจาก nested loop); เมื่อกด Stop กลางแถว (เช่น ระหว่าง `Wait` หรือกลาง HTTP/DB/Composite) แถวนั้นถูกบันทึกด้วย `status = 'stopped'` (ไม่นับเป็น `success` หรือ `failed`) เพื่อให้ `resume_incomplete` รันแถวนั้นใหม่ได้โดยไม่หายหรือยิงซ้ำ
 - **Mute (`data.disabled`) & Pin Sample Data (`data.pinnedOutput`):** โหนดที่ถูก Mute จะข้ามการทำงานและส่ง `input` ผ่านไปโหนดถัดไปโดยไม่ตัดเส้น; โหนดที่มี `pinnedOutput` จะใช้ข้อมูลที่ Pin ไว้แทนการยิงจริงบน `DEV`/`UAT` (และถูกเพิกเฉยอัตโนมัติบน `PROD` เพื่อความปลอดภัย)
 - **Smart HTTP Retry (`executeHttpRequestNode`):** Retry เฉพาะความผิดพลาดชั่วคราว (`status === null`, `429`, หรือ `5xx`) พร้อม exponential backoff + jitter และเคารพ header `Retry-After` (ไม่ retry `400`/`401`/`403`/`404`/`422`)
 - **Multi-Step Audit Timeline (`steps_json`):** ภายใน Loop หรือ Composite Component ที่ยิงหลาย HTTP/DB ต่อเนื่อง (`A → B → C`) เอนจินจะบันทึกทุก step ลงใน `itemLog.steps[]` (พร้อม `maskedHeaders`, `requestBody`, `responseBody`, `sql`, `dbDialect`, `dbOperation`, `dbTable`, `affectedRows`, `componentPath`, `durationMs` แยกแต่ละ step) เพื่อดูเป็น Step Timeline ใน `ExecutionDrawer` และ `AuditLogsPage`
-- **Database Operation (`executeDbOperationNode`):** รัน Parameterized SQL ผ่าน `dbDriverService.ts` รองรับ 4 dialects (`postgres`/`mysql`/`sqlite`/`mssql`) ทั้ง top-level, ใน Loop และใน Composite Component; ในโหมด `dry_run` จะคืน SQL และ bound params ที่สร้างไว้จริงโดยไม่เชื่อมหรือแก้ไขฐานข้อมูล
+- **Database Operation (`executeDbOperationNode` & Raw SQL Binding):** รัน Parameterized SQL ผ่าน `dbDriverService.ts` รองรับ 4 dialects (`postgres`/`mysql`/`sqlite`/`mssql`) โดยแปลงทั้ง `:paramName` และ `{{...}}` (ทั้งแบบมีและไม่มี `'...'` ครอบ) เป็น bound parameter เสมอ (`$1`/`?`/`@p0`) ป้องกัน syntax error จาก `'` และ SQL injection; ในโหมด `dry_run` จะคืน SQL และ bound params ที่สร้างไว้จริงโดยไม่เชื่อมหรือแก้ไขฐานข้อมูล
 - **ComfyUI-Style Composite Components (`executeCompositeComponentNode`):** รัน `subGraph` ของ `custom_node` (`kind === 'composite'`) แบบ recursive (จำกัดความลึกสูงสุด `MAX_COMPONENT_DEPTH = 6` + cycle guard), แยกข้อมูลขาเข้าตาม `targetHandle` (`ports.*`) และ `params.*`, เปิดเฉพาะ Output Port (`activePorts`) ที่รันไปถึง `component_output` พร้อมปิด edge ขาออกอื่นอัตโนมัติ (multi-port branch pruning) และส่งต่อ flow output เฉพาะของแต่ละขา (`nodeId::portId`)
 - **Deep PROD Safety Guard (`inspectProdRiskDeep` & `assertCustomNodesApprovedRecursive`):** สแกนลึกเข้าไปใน `subGraph` ของ Composite Component ทุกชั้น เพื่อบังคับทั้ง Human Approval (`HTTP 400`) และ PROD Confirmation (`HTTP 409`) สำหรับทุก mutating HTTP (`POST`/`PUT`/`PATCH`/`DELETE`) และ mutating DB (`INSERT`/`UPDATE`/`DELETE`/mutating `RAW SQL`)
 - **Per-Node Output Persistence inside Loops:** `nestedNodeStats` เก็บ `{ count, failed, lastOutput }` แยกอิสระต่อทุก `bNode.id` เมื่อจบลูประดับ `depth === 0` จะบันทึกและส่ง `node:completed` ด้วย `lastOutput` จริงของแต่ละโหนด
@@ -75,7 +77,7 @@ flowchart TD
 
 ## 4. Real-Time SSE Event Contract (`GET /api/executions/:id/stream`)
 
-`RunRegistry` เก็บ event buffer ไว้ในหน่วยความจำ 5 นาทีหลังจบงาน เพื่อให้ client ที่เพิ่งต่อ SSE ย้อนดู event ได้ครบ:
+`RunRegistry` เก็บ event buffer ไว้ในหน่วยความจำ 5 นาทีหลังจบงาน ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
 
 | Event `type` | Emitted When | Key Payload |
 | :--- | :--- | :--- |

@@ -113,45 +113,191 @@ function buildOrderByClause(orderByRaw: string, dialect: DbDialect): string {
 }
 
 /**
- * Rewrites named `:paramName` placeholders in raw SQL safely (skipping single-quoted strings
- * and PostgreSQL `::type` casts) into dialect-specific bound placeholders (`$1`, `?`, `@p0`).
+ * Finds the end index (exclusive, right after `}}`) of a `{{...}}` expression
+ * starting at `startIdx`, safely ignoring `}` inside single/double-quoted strings.
  */
-export function rewriteNamedRawSql(
+function findSqlTemplateEnd(raw: string, startIdx: number): number {
+  let i = startIdx + 2;
+  let quote: '"' | "'" | null = null;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < raw.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && raw[i + 1] === '}') {
+      return i + 2;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function unescapeSqlLiteralPreservingTemplates(inner: string): { text: string; hasTemplate: boolean } {
+  let out = '';
+  let hasTemplate = false;
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] === '{' && inner[i + 1] === '{') {
+      const end = findSqlTemplateEnd(inner, i);
+      if (end !== -1) {
+        hasTemplate = true;
+        out += inner.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    if (inner[i] === "'" && inner[i + 1] === "'") {
+      out += "'";
+      i += 2;
+      continue;
+    }
+    out += inner[i];
+    i += 1;
+  }
+  return { text: out, hasTemplate };
+}
+
+function normalizeBoundTemplateValue(val: unknown): unknown {
+  if (val === undefined) return null;
+  if (val !== null && typeof val === 'object') {
+    return JSON.stringify(val);
+  }
+  return val;
+}
+
+/**
+ * Rewrites BOTH inline `{{expr}}` templates (unquoted or inside single-quoted string literals)
+ * AND named `:paramName` placeholders in raw SQL into dialect-specific bound parameters
+ * (`$1`, `?`, `@p0`), while skipping SQL comments, double-quoted identifiers, plain string
+ * literals, and PostgreSQL `::type` casts.
+ *
+ * Inline `{{...}}` values are NEVER concatenated into the SQL text, eliminating syntax errors
+ * on quotes (e.g. `O'Brien`) and preventing SQL injection / PROD confirmation bypass.
+ */
+export function rewriteRawSqlWithBindings(
   rawSql: string,
   paramMap: Map<string, unknown>,
+  runtimeContext: Record<string, unknown>,
   dialect: DbDialect
 ): { sql: string; params: unknown[] } {
   const outParams: unknown[] = [];
   let result = '';
   let i = 0;
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
 
   while (i < rawSql.length) {
     const ch = rawSql[i];
     const next = rawSql[i + 1];
 
-    if (ch === "'" && !inDoubleQuote) {
-      result += ch;
-      if (inSingleQuote && next === "'") {
-        result += next;
-        i += 2;
+    // SQL line comment: -- ... \n
+    if (ch === '-' && next === '-') {
+      const nl = rawSql.indexOf('\n', i + 2);
+      const end = nl === -1 ? rawSql.length : nl + 1;
+      result += rawSql.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // SQL block comment: /* ... */
+    if (ch === '/' && next === '*') {
+      const close = rawSql.indexOf('*/', i + 2);
+      const end = close === -1 ? rawSql.length : close + 2;
+      result += rawSql.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Double-quoted SQL identifier: "..." (with "" escape)
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < rawSql.length) {
+        if (rawSql[j] === '"') {
+          if (rawSql[j + 1] === '"') {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      result += rawSql.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Single-quoted SQL string literal: '...' (with '' escape)
+    // If it contains {{...}}, bind the ENTIRE resolved string as a parameter!
+    if (ch === "'") {
+      let j = i + 1;
+      let closed = false;
+      while (j < rawSql.length) {
+        if (rawSql[j] === '{' && rawSql[j + 1] === '{') {
+          const tplEnd = findSqlTemplateEnd(rawSql, j);
+          if (tplEnd !== -1) {
+            j = tplEnd;
+            continue;
+          }
+        }
+        if (rawSql[j] === "'") {
+          if (rawSql[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+
+      if (closed) {
+        const inner = rawSql.slice(i + 1, j);
+        const { text: unescaped, hasTemplate } = unescapeSqlLiteralPreservingTemplates(inner);
+        if (hasTemplate) {
+          const resolved = resolveTemplateString(unescaped, runtimeContext);
+          const ph = makePlaceholder(outParams.length, dialect);
+          outParams.push(resolved);
+          result += ph;
+        } else {
+          result += rawSql.slice(i, j + 1);
+        }
+        i = j + 1;
         continue;
       }
-      inSingleQuote = !inSingleQuote;
-      i += 1;
-      continue;
-    }
-
-    if (ch === '"' && !inSingleQuote) {
-      inDoubleQuote = !inDoubleQuote;
+      // Unterminated quote: emit literally
       result += ch;
       i += 1;
       continue;
     }
 
-    if (!inSingleQuote && !inDoubleQuote && ch === ':') {
-      // Skip PostgreSQL `::type` cast
+    // Unquoted {{expr}} -> bind directly as dialect parameter placeholder
+    if (ch === '{' && next === '{') {
+      const end = findSqlTemplateEnd(rawSql, i);
+      if (end !== -1) {
+        const fullExpr = rawSql.slice(i, end);
+        const resolved = normalizeBoundTemplateValue(
+          resolveTemplatePreservingType(fullExpr, runtimeContext)
+        );
+        const ph = makePlaceholder(outParams.length, dialect);
+        outParams.push(resolved);
+        result += ph;
+        i = end;
+        continue;
+      }
+    }
+
+    // Named :paramName placeholder (skipping PostgreSQL ::type casts)
+    if (ch === ':') {
       if (next === ':') {
         result += '::';
         i += 2;
@@ -177,6 +323,18 @@ export function rewriteNamedRawSql(
   return { sql: result, params: outParams };
 }
 
+/**
+ * Rewrites named `:paramName` placeholders in raw SQL safely (skipping single-quoted strings
+ * and PostgreSQL `::type` casts) into dialect-specific bound placeholders (`$1`, `?`, `@p0`).
+ */
+export function rewriteNamedRawSql(
+  rawSql: string,
+  paramMap: Map<string, unknown>,
+  dialect: DbDialect
+): { sql: string; params: unknown[] } {
+  return rewriteRawSqlWithBindings(rawSql, paramMap, {}, dialect);
+}
+
 export function buildParameterizedSql(
   cfg: DbOperationConfig,
   dialect: DbDialect,
@@ -185,8 +343,8 @@ export function buildParameterizedSql(
   const op = cfg.operation ?? 'select';
 
   if (op === 'raw_sql') {
-    const resolvedSqlTemplate = resolveTemplateString(cfg.rawSql ?? '', runtimeContext).trim();
-    if (!resolvedSqlTemplate) {
+    const rawSqlTemplate = (cfg.rawSql ?? '').trim();
+    if (!rawSqlTemplate) {
       throw new Error('Raw SQL query cannot be empty');
     }
     const paramMap = new Map<string, unknown>();
@@ -195,7 +353,7 @@ export function buildParameterizedSql(
       if (!key) continue;
       paramMap.set(key, coerceDbValue(p.value, p.valueType ?? 'auto', runtimeContext));
     }
-    const rewritten = rewriteNamedRawSql(resolvedSqlTemplate, paramMap, dialect);
+    const rewritten = rewriteRawSqlWithBindings(rawSqlTemplate, paramMap, runtimeContext, dialect);
     const returnsRows =
       /^\s*(SELECT|WITH|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i.test(rewritten.sql) ||
       /\bRETURNING\b/i.test(rewritten.sql) ||

@@ -242,15 +242,60 @@ function tryFormatJsonBody(rawBody: string): { formatted: string; isJson: boolea
   }
 }
 
+const CMD_ESCAPABLE_CHARS = new Set([
+  '"',
+  '\\',
+  '[',
+  ']',
+  '@',
+  '{',
+  '}',
+  '&',
+  '|',
+  '<',
+  '>',
+  '%',
+  '!',
+  '(',
+  ')',
+  ';',
+  ',',
+  '=',
+]);
+
 function unescapeCmdCurl(raw: string): string {
-  // Chrome "Copy as cURL (cmd)" uses ^\r?\n for continuation and ^" for quotes
-  return raw
-    .replace(/\^\r?\n/g, ' ')
-    .replace(/\^"/g, '"')
-    .replace(/\^\^/g, '^')
-    .replace(/\^([&|<>%])/g, '$1')
-    .replace(/\^\{/g, '{')
-    .replace(/\^\}/g, '}');
+  // Single-pass Windows cmd unescaper for Chrome "Copy as cURL (cmd)":
+  // handles `^\r?\n` continuation, `^^` literal caret, and `^"` / `^\` / `^[` / `^]` / `^@` / `^{` / `^}` etc.
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === '^') {
+      const next = raw[i + 1];
+      if (next === '\r' && raw[i + 2] === '\n') {
+        out += ' ';
+        i += 3;
+        continue;
+      }
+      if (next === '\n') {
+        out += ' ';
+        i += 2;
+        continue;
+      }
+      if (next === '^') {
+        out += '^';
+        i += 2;
+        continue;
+      }
+      if (next !== undefined && CMD_ESCAPABLE_CHARS.has(next)) {
+        out += next;
+        i += 2;
+        continue;
+      }
+    }
+    out += raw[i];
+    i += 1;
+  }
+  return out;
 }
 
 function tokenizeShellCommand(input: string): string[] {

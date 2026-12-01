@@ -598,26 +598,112 @@ export const api = {
   subscribeExecutionStream(
     executionId: string,
     onEvent: (ev: ExecutionStreamEvent) => void,
-    onDone?: () => void
+    onDone?: () => void,
+    onConnectionStateChange?: (state: 'connected' | 'reconnecting' | 'disconnected') => void
   ): () => void {
-    const es = new EventSource(`/api/executions/${executionId}/stream`);
-    es.onmessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data) as ExecutionStreamEvent;
-        onEvent(parsed);
-        if (parsed.type === 'execution:finished') {
-          es.close();
-          onDone?.();
-        }
-      } catch {
-        // ignore parse error
+    let closed = false;
+    let finished = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastEventIndex = -1;
+    let attempt = 0;
+
+    const cleanup = () => {
+      closed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        es.close();
+        es = null;
       }
     };
-    es.onerror = () => {
-      es.close();
-      onDone?.();
+
+    const scheduleReconnect = () => {
+      if (closed || finished) return;
+      attempt += 1;
+      onConnectionStateChange?.(attempt >= 3 ? 'disconnected' : 'reconnecting');
+      const delayMs = Math.min(10_000, 1_000 * Math.pow(2, Math.min(attempt - 1, 4)));
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!closed && !finished) connect();
+      }, delayMs);
     };
-    return () => es.close();
+
+    const connect = () => {
+      if (closed || finished) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+      const qs = lastEventIndex >= 0 ? `?after=${lastEventIndex}` : '';
+      const source = new EventSource(`/api/executions/${executionId}/stream${qs}`);
+      es = source;
+
+      source.onopen = () => {
+        if (closed || finished || es !== source) return;
+        attempt = 0;
+        onConnectionStateChange?.('connected');
+      };
+
+      source.onmessage = (msg) => {
+        if (closed || finished || es !== source) return;
+        attempt = 0;
+        if (msg.lastEventId) {
+          const parsedId = Number(msg.lastEventId);
+          if (Number.isInteger(parsedId) && parsedId > lastEventIndex) {
+            lastEventIndex = parsedId;
+          }
+        }
+        try {
+          const parsed = JSON.parse(msg.data) as ExecutionStreamEvent;
+          onEvent(parsed);
+          if (parsed.type === 'execution:finished') {
+            finished = true;
+            cleanup();
+            onDone?.();
+          }
+        } catch {
+          // ignore parse error
+        }
+      };
+
+      source.onerror = () => {
+        if (closed || finished || es !== source) return;
+        source.close();
+        es = null;
+        onConnectionStateChange?.(attempt >= 2 ? 'disconnected' : 'reconnecting');
+
+        // Probe actual backend status before ever claiming the execution finished!
+        void fetch(`/api/executions/${executionId}`, { credentials: 'same-origin' })
+          .then(async (res) => {
+            if (closed || finished) return;
+            if (res.status === 401 || res.status === 403) {
+              onConnectionStateChange?.('disconnected');
+              return;
+            }
+            if (res.ok) {
+              const data = (await res.json()) as { item?: ExecutionDetail };
+              if (data.item && data.item.status !== 'running') {
+                finished = true;
+                cleanup();
+                onEvent({ type: 'execution:finished', execution: data.item });
+                onDone?.();
+                return;
+              }
+            }
+            scheduleReconnect();
+          })
+          .catch(() => {
+            scheduleReconnect();
+          });
+      };
+    };
+
+    connect();
+    return cleanup;
   },
 
   getExportDownloadUrl(executionId: string, format?: 'xlsx' | 'csv', file?: string): string {

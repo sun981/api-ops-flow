@@ -3,6 +3,7 @@ import { AlertTriangle, Code2, Sparkles, X } from 'lucide-react';
 import {
   describeExpressionReferences,
   formatSamplePreview,
+  matchSingleTemplateExpr,
   resolveExpressionValue,
   resolveTemplateString,
   splitTemplateSegments,
@@ -32,8 +33,6 @@ interface ExpressionInputProps {
   /** Optional prefix prepended to the resolved preview strip (e.g. Connection Base URL for relative paths). */
   previewPrefix?: string;
 }
-
-const SINGLE_EXPR_RE = /^\{\{\s*[^}]+\s*\}\}$/;
 
 function getPillTheme(refInfo: ExpressionRefInfo | undefined): string {
   if (!refInfo) return 'border-indigo-500/40 bg-indigo-500/20 text-indigo-200';
@@ -146,7 +145,7 @@ export function ExpressionInput({
       };
     }
     const trimmed = value.trim();
-    if (SINGLE_EXPR_RE.test(trimmed) && !previewPrefix) {
+    if (matchSingleTemplateExpr(trimmed) !== null && !previewPrefix) {
       const val = resolveExpressionValue(trimmed, analysis.previewContext);
       return {
         hasValue: val !== undefined,

@@ -358,7 +358,17 @@ export function parseDelimitedText(
     for (let idx = 0; idx < columns.length; idx++) {
       const val = formatCellValue(rec[idx], trimUnquoted, trimQuoted);
       if (val !== '') hasValue = true;
-      rowObj[columns[idx]] = val;
+      const colName = columns[idx];
+      if (colName === '__proto__') {
+        Object.defineProperty(rowObj, colName, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        rowObj[colName] = val;
+      }
     }
     if (hasValue) {
       rows.push(rowObj);

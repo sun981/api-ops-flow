@@ -236,17 +236,48 @@ export function resolveNodeNumbers(
   }
 
   const result: Record<string, number> = {};
-  orderedIds.forEach((id, idx) => {
-    result[id] = idx + 1;
-  });
+  const usedNumbers = new Set<number>();
+
+  // Preserve valid, unique persisted nodeNumbers so dragging/auto-layout/inserting nodes
+  // never silently breaks existing `{{#N...}}` references!
+  for (const id of orderedIds) {
+    const persisted = nodeById.get(id)?.nodeNumber;
+    if (
+      typeof persisted === 'number' &&
+      Number.isInteger(persisted) &&
+      persisted > 0 &&
+      !usedNumbers.has(persisted)
+    ) {
+      result[id] = persisted;
+      usedNumbers.add(persisted);
+    }
+  }
+
+  // Assign deterministic flow-order numbers to any nodes without a valid unique nodeNumber
+  let nextNum = usedNumbers.size > 0 ? Math.max(...usedNumbers) + 1 : 1;
+  for (const id of orderedIds) {
+    if (result[id] === undefined) {
+      while (usedNumbers.has(nextNum)) nextNum += 1;
+      result[id] = nextNum;
+      usedNumbers.add(nextNum);
+      nextNum += 1;
+    }
+  }
+
   return result;
 }
 
 /**
- * Returns the next sequential node number (count + 1).
+ * Returns the next unused sequential node number (strictly greater than any existing nodeNumber).
  */
 export function getNextNodeNumber(nodes: readonly { nodeNumber?: number }[]): number {
-  return nodes.length + 1;
+  let maxNum = 0;
+  for (const n of nodes) {
+    if (typeof n.nodeNumber === 'number' && Number.isInteger(n.nodeNumber) && n.nodeNumber > maxNum) {
+      maxNum = n.nodeNumber;
+    }
+  }
+  return Math.max(maxNum, nodes.length) + 1;
 }
 
 /**
@@ -304,7 +335,7 @@ export function deriveFlowOutput(
         (Array.isArray(obj.items) ? obj.items[0] : undefined) ??
         nodeOutput;
     }
-    if (nodeType === 'field_mapper' || nodeType === 'sql_query') {
+    if (nodeType === 'field_mapper' || nodeType === 'sql_query' || nodeType === 'set_fields') {
       if (opts?.insideLoop) {
         return obj.item ?? (Array.isArray(obj.items) ? obj.items[0] : undefined) ?? nodeOutput;
       }
@@ -1499,11 +1530,29 @@ export function describeExpressionReferences(
 
     if (rootKey === '$node' && segments.length >= 2) {
       const targetName = String(segments[1]);
-      const matchedId =
-        idByNodeNumber.get(targetName) ??
-        (analysis.nodeLabelById[targetName] !== undefined
-          ? targetName
-          : Object.entries(analysis.nodeLabelById).find(([, lbl]) => lbl === targetName)?.[0]);
+      // Match `#N`, exact nodeId, or nearest upstream/enclosing node with matching label BEFORE scanning unrelated nodes
+      let matchedId: string | undefined = idByNodeNumber.get(targetName);
+      if (!matchedId && analysis.nodeLabelById[targetName] !== undefined) {
+        matchedId = targetName;
+      }
+      if (!matchedId) {
+        // Prefer innermost enclosing loop or nearest upstream ancestor matching this label
+        const enclosingMatch = analysis.enclosingLoops.find(
+          (l) => analysis.nodeLabelById[l.loopNodeId] === targetName
+        );
+        if (enclosingMatch) {
+          matchedId = enclosingMatch.loopNodeId;
+        }
+      }
+      if (!matchedId) {
+        // analysis.upstreamNodeIds is ordered nearest-first (BFS distance ascending)
+        matchedId = analysis.upstreamNodeIds.find(
+          (uid) => analysis.nodeLabelById[uid] === targetName
+        );
+      }
+      if (!matchedId) {
+        matchedId = Object.entries(analysis.nodeLabelById).find(([, lbl]) => lbl === targetName)?.[0];
+      }
       const fieldPath =
         (segments.length > 2 ? segments.slice(2).join('.') : '(output)') + pipeSuffix;
       return {

@@ -1,7 +1,7 @@
 ---
 title: Expressions, Chaining & Upstream Context
 type: concept
-updated: 2026-11-25
+updated: 2026-12-01
 source_files:
   - packages/shared/src/expression.ts
   - packages/shared/src/upstreamContext.ts
@@ -26,14 +26,14 @@ All expressions use double braces `{{...}}` and are parsed by `parsePathSegments
 | :--- | :--- | :--- |
 | **Previous Node (flowing input)** | `{{input}}`, `{{input.body.data.id}}`, `{{$input.email}}` | Output จากโหนดก่อนหน้าโดยตรง (และทะลุผ่าน `If Condition` อัตโนมัติ) |
 | **Any Upstream Node by ID** *(canonical)* | `{{http_a.body.token}}`, `{{excel_1.rows[0].email}}` | Output ของโหนดต้นน้ำตัวใดก็ได้ในสาย (`A`, `B`, ...) ไม่พังเมื่อเปลี่ยนชื่อ Label |
-| **Any Upstream Node by `#N` Step Number** | `{{#1.email}}`, `{{#2.body.data.id}}` | อ้างอิงตามลำดับการรันจริง `#1..#N` (`resolveNodeNumbers(nodes, edges)` เรียงตาม topological + loop `item` ก่อน `done` และอัปเดตเลขอัตโนมัติเมื่อลบ/แทรกโหนด) |
-| **Any Upstream Node by Label** *(n8n-style)* | `{{$("Login API").body.token}}`, `{{$node["Login API"].body.token}}` | Output ของโหนดต้นน้ำตาม Node Label (จับคู่ผ่าน `context.$node`) |
+| **Any Upstream Node by `#N` Step Number** | `{{#1.email}}`, `{{#2.body.data.id}}` | อ้างอิงตามเลขประจำโหนด `#1..#N` (`resolveNodeNumbers(nodes, edges)` คงค่า `nodeNumber` ที่บันทึกไว้ไม่ให้เปลี่ยนเมื่อจัด layout หรือแทรกโหนด และคำนวณเลขใหม่เฉพาะโหนดที่ยังไม่มีเลข) |
+| **Any Upstream Node by Label** *(n8n-style)* | `{{$("Login API").body.token}}`, `{{$node["Login API"].body.token}}` | Output ของโหนดต้นน้ำตาม Node Label (หากมีชื่อซ้ำ Backend/Preview/Validator ตกลงกันเลือกโหนดต้นน้ำที่ใกล้ที่สุดเสมอ และขึ้นคำเตือน `duplicate_label`) |
 | **Current Loop** *(inside loop only)* | `{{loop.item}}`, `{{loop.item.email}}`, `{{loop.originalRow.ชื่อ}}`, `{{loop.index}}`, `{{loop.rowNumber}}`, `{{loop.total}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นในสุด (**Immutable** — ไม่ถูกโหนด Code/HTTP ทับ) |
 | **Nested Outer Loop** | `{{parentLoop.item.id}}`, `{{loop_outer.item.id}}` | ข้อมูลรอบปัจจุบันของ Loop ชั้นนอก (รองรับซ้อนสูงสุด 4 ชั้น) |
 | **Bracket Keys (spaces / Thai / dots)** | `{{excel_1.rows[0]["อีเมล (บริษัท)"]}}`, `{{input["user.code"]}}` | คีย์ที่มีเว้นวรรค จุด หรือสัญลักษณ์พิเศษ |
-| **Built-in Timestamp & Pipe Filters** | `{{input.email \| trim \| lower}}`, `{{input.dept \| default("OPS")}}`, `{{now \| date("YYYY-MM-DD")}}` | แปลงค่าแบบ inline ด้วย Pipe Filters 15 ตัว (`trim`, `lower`, `upper`, `default`, `number`, `string`, `boolean`, `json`, `split`, `join`, `length`, `first`, `last`, `replace`, `slice`, `date`) และตัวแปรเวลาปัจจุบัน `{{now}}` / `{{$now}}` |
+| **Built-in Timestamp & Pipe Filters** | `{{input.email \| trim \| lower}}`, `{{input.dept \| default("OPS")}}`, `{{now \| date("YYYY-MM-DD", "+07:00")}}` | แปลงค่าแบบ inline ด้วย Pipe Filters 15 ตัว (รองรับ `}` ใน argument ที่อยู่ใน quotes; `bool` ใช้ allow-list เข้มงวด; `date` ใช้ `UTC` เป็นค่าเริ่มต้นพร้อมรับ timezone พารามิเตอร์ตัวที่ 2 เช่น `"+07:00"` / `"Asia/Bangkok"`) และ `{{now}}` / `{{$now}}` |
 
-> **Prototype Pollution Guard:** `FORBIDDEN_KEYS` (`__proto__`, `constructor`, `prototype`) ถูกบล็อกในทุกขั้นของ `getByPath`, `setByPath`, `walkAndResolve` และ `flattenObjectPaths`
+> **Prototype Pollution & Own-Property Guard:** `FORBIDDEN_KEYS` (`__proto__`, `constructor`, `prototype`) และ `Object.prototype.hasOwnProperty` ถูกบังคับใน `getByPath` (ไม่คืน `toString`/`valueOf` จาก prototype แต่รองรับ `.length` บน string และ array) รวมถึงใน `setByPath`, `walkAndResolve` และ `flattenObjectPaths`
 
 ---
 
@@ -41,10 +41,10 @@ All expressions use double braces `{{...}}` and are parsed by `parsePathSegments
 
 | Function (`expression.ts`) | Used For | Behavior |
 | :--- | :--- | :--- |
-| `resolveTemplateString(tpl, ctx)` | HTTP URL path, Query Params, Extra Headers | แทนค่าทุก `{{...}}` เป็น string (object → `JSON.stringify`, `null`/`undefined` → `""`) |
+| `resolveTemplateString(tpl, ctx)` | HTTP URL path, Query Params, Extra Headers | แทนค่าทุก `{{...}}` เป็น string (object → `JSON.stringify`, `null`/`undefined` → `""`) ด้วย quote-aware scanner |
 | `resolveTemplatePreservingType(tpl, ctx)` | `If Condition` left/right, `Merge` extraFields, `Custom Node` params | ถ้าทั้งสตริงเป็น `{{expr}}` เดี่ยว จะคง type เดิม (`number`, `boolean`, `object`, `array`); ถ้ามีข้อความปนจะคืน `string` |
 | `resolveExpressionValue(expr, ctx)` | `HTTP Request` (`bodyMode: 'mapped'`), `Loop` `sourceExpression` | คืนค่าต้นฉบับตรงๆ จาก `getByPath` |
-| `resolveJsonTemplate(rawJson, ctx)` | `HTTP Request` (`bodyMode: 'json'`) | ถ้าทั้ง body เป็น `{{expr}}` เดี่ยวคืนค่านั้นเลย; มิฉะนั้น `JSON.parse` แล้วเดิน `walkAndResolve` คง type ของทุก field (และมี fallback regex สำหรับ unquoted `{{num}}`) |
+| `resolveJsonTemplate(rawJson, ctx)` | `HTTP Request` (`bodyMode: 'json'`) | ถ้าทั้ง body เป็น `{{expr}}` เดี่ยวคืนค่านั้นเลย; มิฉะนั้น `JSON.parse` แล้วเดิน `walkAndResolve` และมี JSON-string-aware scanner รองรับการผสม `"{{a}}"` กับ `{{b}}` โดยไม่ซ้อนเครื่องหมายคำพูด |
 
 ---
 
@@ -54,8 +54,9 @@ All expressions use double braces `{{...}}` and are parsed by `parsePathSegments
 
 | Upstream Node Type | Stored at `ctx[nodeId]` | Flowing `{{input}}` to Next Node |
 | :--- | :--- | :--- |
-| `excel_input` | `{ fileName, sheetName, columns, rows, items }` | `rows[0]` (หรือ Loop จะดึง `rows` ทั้ง array) |
+| `excel_input` | `{ fileName, sheetName, columns, rows, items }` | `rows[0]` (หรือ Loop จะดึง `rows` ทั้ง array แม้คั่นด้วย `If`/`Switch`/`Wait`) |
 | `manual_form` | `{ ...record, item: record, items: [record], rows: [record] }` | `record` (เข้าถึง `{{input.email}}` ได้ทันที) |
+| `set_fields` | clean record (single) หรือ `{ ...first, item, items, rows }` (array) | `item` (clean record ไม่มี key `item`/`items`/`rows` ปน) |
 | `field_mapper` | `{ ...firstMapped, item: firstMapped, items, rows, originalRows, validationErrors }` | `mappedItem` (ต่อเข้า HTTP ได้ทันทีด้วย `{{input}}`) |
 | `http_request` | `{ ok, status, body, headers, durationMs, url, method, error }` | object เดียวกับ `ctx[nodeId]` (`{{input.body.data.id}}`, `{{input.status}}`) |
 | `code` / `custom_node` | `{ ...resObj, item, result, items?, rows?, logs }` | ใน Loop = `codeRes.result`; นอก Loop = `item ?? items[0] ?? result` |

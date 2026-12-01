@@ -1072,7 +1072,12 @@ export async function runDraftTracePreview(
 
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   const numMap = resolveNodeNumbers(
-    graph.nodes.map((n) => ({ id: n.id, type: n.type, position: n.position })),
+    graph.nodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      position: n.position,
+      nodeNumber: n.data.nodeNumber,
+    })),
     graph.edges
   );
   const loopScopes = analyzeLoopScopes(

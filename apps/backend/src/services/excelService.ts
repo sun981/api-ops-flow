@@ -140,7 +140,16 @@ export async function parseSpreadsheetBuffer(
     columns.forEach((colName, idx) => {
       const val = normalizeCellValue(row.getCell(rawHeaderEntries[idx].colIndex).value);
       if (val !== '' && val !== null && val !== undefined) hasValue = true;
-      obj[colName] = val;
+      if (colName === '__proto__') {
+        Object.defineProperty(obj, colName, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        obj[colName] = val;
+      }
     });
     if (hasValue) rows.push(obj);
   });
@@ -152,6 +161,24 @@ export async function parseSpreadsheetBuffer(
     columns,
     rows,
   };
+}
+
+const FORMULA_INJECTION_RE = /^[=+\-@\t\r]/;
+
+/**
+ * Prevents CSV / Excel formula injection by prefixing string values that begin with
+ * `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading single quote `'`.
+ */
+export function neutralizeSpreadsheetFormula(val: string): string {
+  if (!val) return val;
+  return FORMULA_INJECTION_RE.test(val) ? `'${val}` : val;
+}
+
+function sanitizeExportCell(val: unknown): string | number | boolean {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  return neutralizeSpreadsheetFormula(str);
 }
 
 export async function generateExportReport(
@@ -194,7 +221,7 @@ export async function generateExportReport(
     const out: Record<string, unknown> = {};
     if (includeOriginal) {
       for (const col of originalCols) {
-        out[col] = item.originalRow?.[col] ?? '';
+        out[col] = sanitizeExportCell(item.originalRow?.[col]);
       }
     }
     if (includeMeta) {
@@ -202,7 +229,7 @@ export async function generateExportReport(
       out['_status'] = item.status;
       out['_http_status'] = item.httpStatus ?? '';
       out['_duration_ms'] = item.durationMs;
-      out['_error_message'] = item.errorMessage ?? '';
+      out['_error_message'] = sanitizeExportCell(item.errorMessage ?? '');
     }
     for (const field of extractFields) {
       const col = field.columnName || field.path;
@@ -215,21 +242,26 @@ export async function generateExportReport(
         },
         field.path
       );
-      out[col] = typeof val === 'object' && val !== null ? JSON.stringify(val) : (val ?? '');
+      out[col] = sanitizeExportCell(val);
     }
     return out;
   });
 
   if (format === 'csv') {
     const escapeCsv = (val: unknown) => {
-      const s = val === null || val === undefined ? '' : String(val);
-      if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
-        return `"${s.replace(/"/g, '""')}"`;
+      const raw =
+        val === null || val === undefined
+          ? ''
+          : typeof val === 'string'
+            ? val
+            : String(val);
+      if (raw.includes(',') || raw.includes('"') || raw.includes('\n') || raw.includes('\r')) {
+        return `"${raw.replace(/"/g, '""')}"`;
       }
-      return s;
+      return raw;
     };
     const lines = [
-      allColumns.map(escapeCsv).join(','),
+      allColumns.map((col) => escapeCsv(neutralizeSpreadsheetFormula(col))).join(','),
       ...rowsToWrite.map((r) => allColumns.map((c) => escapeCsv(r[c])).join(',')),
     ];
     fs.writeFileSync(filePath, '\uFEFF' + lines.join('\r\n'), 'utf8');
@@ -239,7 +271,7 @@ export async function generateExportReport(
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Execution Report');
   sheet.columns = allColumns.map((col) => ({
-    header: col,
+    header: neutralizeSpreadsheetFormula(col),
     key: col,
     width: Math.min(40, Math.max(14, col.length + 4)),
   }));
@@ -258,6 +290,8 @@ export async function generateExportReport(
         statusCell.font = { bold: true, color: { argb: 'FF15803D' } };
       } else if (statusVal === 'failed') {
         statusCell.font = { bold: true, color: { argb: 'FFB91C1C' } };
+      } else if (statusVal === 'stopped') {
+        statusCell.font = { bold: true, color: { argb: 'FFD97706' } };
       }
     }
   }
@@ -270,7 +304,8 @@ const EXCEL_MAX_CELL_CHARS = 32767;
 const LEADING_ZERO_OR_LONG_DIGITS = /^(?:0\d+|\d{12,})$/;
 
 function escapeCsvCell(val: unknown): string {
-  const s = val === null || val === undefined ? '' : String(val);
+  const safeVal = typeof val === 'string' ? neutralizeSpreadsheetFormula(val) : val;
+  const s = safeVal === null || safeVal === undefined ? '' : String(safeVal);
   if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -490,7 +525,7 @@ export async function generateDataExport(
 
     if (sheetPlan.columns.length > 0) {
       ws.columns = sheetPlan.columns.map((col) => ({
-        header: col,
+        header: neutralizeSpreadsheetFormula(col),
         key: col,
         width: Math.min(44, Math.max(14, col.length + 4)),
       }));
@@ -515,6 +550,7 @@ export async function generateDataExport(
         sheetPlan.columns.forEach((col, colIdx) => {
           let val = rowObj[col] ?? '';
           if (typeof val === 'string') {
+            val = neutralizeSpreadsheetFormula(val);
             if (val.length > EXCEL_MAX_CELL_CHARS) {
               val = val.slice(0, EXCEL_MAX_CELL_CHARS - 14) + '...[truncated]';
               truncatedCount++;

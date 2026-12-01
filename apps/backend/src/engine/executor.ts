@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
   analyzeLoopScopes,
@@ -22,6 +22,7 @@ import {
   HttpRequestConfigSchema,
   IfConditionConfigSchema,
   isMutatingDbOperation,
+  isMutatingDbSql,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
@@ -50,6 +51,7 @@ import {
   type ExecutionStreamEvent,
   type ExecutionSummary,
   type HttpRequestConfig,
+  type ItemStatus,
   type MapperTableInput,
   type SetFieldsConfig,
   type SqlTableInput,
@@ -217,35 +219,44 @@ class RunRegistry {
         snap.currentNodeLabel = event.nodeLabel;
         snap.currentRowText = event.iterationPath || `Row ${event.itemIndex + 1}/${event.total}`;
         snap.currentDataPreview = event.dataPreview ?? null;
-        snap.totalItems = Math.max(snap.totalItems, event.total);
-        snap.execution.totalItems = snap.totalItems;
+        if ((event.loopDepth ?? 0) === 0) {
+          snap.totalItems = Math.max(snap.totalItems, event.total);
+          snap.execution.totalItems = snap.totalItems;
+        }
         snap.updatedAt = now;
         break;
       case 'loop:progress':
-        snap.completedItems = Math.max(snap.completedItems, event.completed);
-        snap.totalItems = Math.max(
-          snap.totalItems,
-          event.total,
-          event.successCount + event.failedCount
-        );
-        snap.successCount = Math.max(snap.successCount, event.successCount);
-        snap.failedCount = Math.max(snap.failedCount, event.failedCount);
-        snap.execution.totalItems = snap.totalItems;
-        snap.execution.successCount = snap.successCount;
-        snap.execution.failedCount = snap.failedCount;
+        if ((event.loopDepth ?? 0) === 0) {
+          snap.completedItems = Math.max(snap.completedItems, event.completed);
+          snap.totalItems = Math.max(
+            snap.totalItems,
+            event.total,
+            event.successCount + event.failedCount
+          );
+          snap.successCount = Math.max(snap.successCount, event.successCount);
+          snap.failedCount = Math.max(snap.failedCount, event.failedCount);
+          snap.execution.totalItems = snap.totalItems;
+          snap.execution.successCount = snap.successCount;
+          snap.execution.failedCount = snap.failedCount;
+        }
         snap.updatedAt = now;
         break;
       case 'item:logged':
-        handle.itemLoggedCount += 1;
-        if (event.item.status === 'success') handle.itemSuccessCount += 1;
-        else if (event.item.status === 'failed') handle.itemFailedCount += 1;
-        snap.completedItems = Math.max(snap.completedItems, handle.itemLoggedCount);
-        snap.totalItems = Math.max(snap.totalItems, handle.itemLoggedCount);
-        snap.successCount = Math.max(snap.successCount, handle.itemSuccessCount);
-        snap.failedCount = Math.max(snap.failedCount, handle.itemFailedCount);
-        snap.execution.totalItems = snap.totalItems;
-        snap.execution.successCount = snap.successCount;
-        snap.execution.failedCount = snap.failedCount;
+        if (
+          (event.loopDepth ?? 0) === 0 &&
+          (event.item.status === 'success' || event.item.status === 'failed')
+        ) {
+          handle.itemLoggedCount += 1;
+          if (event.item.status === 'success') handle.itemSuccessCount += 1;
+          else if (event.item.status === 'failed') handle.itemFailedCount += 1;
+          snap.completedItems = Math.max(snap.completedItems, handle.itemLoggedCount);
+          snap.totalItems = Math.max(snap.totalItems, handle.itemLoggedCount);
+          snap.successCount = Math.max(snap.successCount, handle.itemSuccessCount);
+          snap.failedCount = Math.max(snap.failedCount, handle.itemFailedCount);
+          snap.execution.totalItems = snap.totalItems;
+          snap.execution.successCount = snap.successCount;
+          snap.execution.failedCount = snap.failedCount;
+        }
         snap.updatedAt = now;
         break;
       case 'execution:finished':
@@ -742,6 +753,27 @@ export async function startWorkflowExecution(
     throw new Error(`Workflow "${params.workflowId}" not found`);
   }
 
+  // Validate parentExecutionId for retry_failed and resume_incomplete
+  if (params.mode === 'retry_failed' || params.mode === 'resume_incomplete') {
+    const parentId = params.parentExecutionId?.trim();
+    if (!parentId) {
+      throw new Error(`parentExecutionId is required when mode is "${params.mode}"`);
+    }
+    const parentExec = await ctx.db
+      .select()
+      .from(executions)
+      .where(eq(executions.id, parentId))
+      .get();
+    if (!parentExec) {
+      throw new Error(`Parent execution "${parentId}" not found`);
+    }
+    if (parentExec.workflowId !== params.workflowId) {
+      throw new Error(
+        `Parent execution "${parentId}" belongs to workflow "${parentExec.workflowId}", not "${params.workflowId}"`
+      );
+    }
+  }
+
   let graph: WorkflowGraph = params.graphOverride ?? (JSON.parse(wfRow.graphJson) as WorkflowGraph);
 
   // Guardrail: Verify draft / workflow approval fingerprint (blocks reusing stale approvals after changes!)
@@ -834,7 +866,14 @@ export async function startWorkflowExecution(
   runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
 
   // Fire async execution loop in background while immediately returning executionId for SSE subscription
-  void executeGraphAsync(ctx, graph, summary, handle.abortController.signal, params.webhookPayload);
+  void executeGraphAsync(
+    ctx,
+    graph,
+    summary,
+    handle.abortController,
+    params.webhookPayload,
+    Boolean(params.confirmProd)
+  );
 
   return summary;
 }
@@ -1336,7 +1375,8 @@ async function executeDbOperationNode(
   env: EnvType,
   runtimeContext: Record<string, unknown>,
   signal: AbortSignal,
-  dryRun = false
+  dryRun = false,
+  confirmProd = false
 ): Promise<DbOperationExecOutput> {
   const cfg: DbOperationConfig = DbOperationConfigSchema.parse(node.data.config);
   const started = Date.now();
@@ -1352,6 +1392,16 @@ async function executeDbOperationNode(
     table = built.table;
     sql = built.sql;
     params = built.params;
+
+    // Defense-in-depth: verify resolved SQL cannot mutate PROD without explicit confirmation
+    if (
+      env === 'PROD' &&
+      !confirmProd &&
+      !dryRun &&
+      (cfg.operation !== 'select' && (cfg.operation !== 'raw_sql' || isMutatingDbSql(sql)))
+    ) {
+      throw new Error('Production DB mutation requires explicit confirmation');
+    }
 
     if (dryRun) {
       return {
@@ -1449,10 +1499,69 @@ function dbOutToStepLog(
   };
 }
 
+function buildDuplicateLabelHelper(nodes: WorkflowNode[], edges: WorkflowGraph['edges']) {
+  const labelCounts = new Map<string, number>();
+  const labelById = new Map<string, string>();
+  for (const n of nodes) {
+    labelById.set(n.id, n.data.label);
+    labelCounts.set(n.data.label, (labelCounts.get(n.data.label) ?? 0) + 1);
+  }
+  const duplicateLabels = new Set<string>();
+  for (const [lbl, cnt] of labelCounts.entries()) {
+    if (cnt > 1) duplicateLabels.add(lbl);
+  }
+  const upstreamCache = new Map<string, string[]>();
+  const getNearestUpstreamIds = (targetId: string): string[] => {
+    const cached = upstreamCache.get(targetId);
+    if (cached) return cached;
+    const ordered: string[] = [];
+    const visited = new Set<string>([targetId]);
+    const queue: string[] = [targetId];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const e of edges) {
+        if (e.target === curr && !visited.has(e.source)) {
+          visited.add(e.source);
+          ordered.push(e.source);
+          queue.push(e.source);
+        }
+      }
+    }
+    upstreamCache.set(targetId, ordered);
+    return ordered;
+  };
+  const scopeDollarNode = (
+    targetNodeId: string,
+    baseDollarNode: Record<string, unknown>,
+    outputsByNodeId: Record<string, unknown>
+  ): Record<string, unknown> => {
+    if (duplicateLabels.size === 0) return baseDollarNode;
+    const scoped: Record<string, unknown> = { ...baseDollarNode };
+    const nearestUpstream = getNearestUpstreamIds(targetNodeId);
+    for (const dupLabel of duplicateLabels) {
+      let resolved: unknown = undefined;
+      for (const uid of nearestUpstream) {
+        if (labelById.get(uid) === dupLabel && uid in outputsByNodeId) {
+          resolved = outputsByNodeId[uid];
+          break;
+        }
+      }
+      if (resolved !== undefined) {
+        scoped[dupLabel] = resolved;
+      } else {
+        delete scoped[dupLabel];
+      }
+    }
+    return scoped;
+  };
+  return { duplicateLabels, scopeDollarNode };
+}
+
 const MAX_COMPONENT_DEPTH = 6;
 
 export interface CompositeComponentExecResult {
   ok: boolean;
+  aborted?: boolean;
   componentId: string;
   componentName: string;
   activePorts: string[];
@@ -1475,6 +1584,7 @@ async function executeCompositeComponentNode(
   options: {
     env: EnvType;
     dryRun: boolean;
+    confirmProd?: boolean;
     signal: AbortSignal;
     inputValue: unknown;
     portInputs: Record<string, unknown>;
@@ -1527,7 +1637,7 @@ async function executeCompositeComponentNode(
   const subEdges = subGraph.edges.filter(
     (e) => subNodeIds.has(e.source) && subNodeIds.has(e.target)
   );
-  const subNodeById = new Map(subNodes.map((n) => [n.id, n]));
+  const subDupHelper = buildDuplicateLabelHelper(subNodes, subEdges);
   const subNumMap = resolveNodeNumbers(
     subNodes.map((n) => ({
       id: n.id,
@@ -1551,6 +1661,7 @@ async function executeCompositeComponentNode(
   let lastExecutedOutput: unknown = options.inputValue;
   let lastError: string | null = null;
   let hadStepFailure = false;
+  let aborted = false;
 
   const getSubEdgeFlow = (edge: WorkflowGraph['edges'][number]): unknown => {
     if (edge.sourceHandle && subFlowOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
@@ -1568,9 +1679,9 @@ async function executeCompositeComponentNode(
     lastExecutedOutput = outVal;
   };
 
-  const buildSubContext = (flowInput: unknown): Record<string, unknown> => ({
+  const buildSubContext = (flowInput: unknown, targetNodeId: string): Record<string, unknown> => ({
     ...subOutputs,
-    $node: subDollarNode,
+    $node: subDupHelper.scopeDollarNode(targetNodeId, subDollarNode, subOutputs),
     params: options.resolvedParams,
     ports: options.portInputs,
     input: flowInput,
@@ -1585,7 +1696,10 @@ async function executeCompositeComponentNode(
   });
 
   for (const sNode of orderedSubNodes) {
-    if (options.signal.aborted) break;
+    if (options.signal.aborted) {
+      aborted = true;
+      break;
+    }
     if (subSkipped.has(sNode.id)) continue;
 
     const incoming = subEdges.filter((e) => e.target === sNode.id);
@@ -1599,7 +1713,7 @@ async function executeCompositeComponentNode(
 
     const primaryEdge = activeIncoming[0];
     const stepInput = primaryEdge ? getSubEdgeFlow(primaryEdge) : options.inputValue;
-    const subCtx = buildSubContext(stepInput);
+    const subCtx = buildSubContext(stepInput, sNode.id);
 
     if (sNode.data.disabled) {
       recordSubOut(sNode, stepInput ?? { muted: true }, stepInput);
@@ -1855,7 +1969,8 @@ async function executeCompositeComponentNode(
           options.env,
           subCtx,
           options.signal,
-          options.dryRun
+          options.dryRun,
+          options.confirmProd
         );
         recordSubOut(sNode, dbOut, dbOut);
         localSteps.push(dbOutToStepLog(sNode, dbOut, options.componentPath));
@@ -1912,6 +2027,7 @@ async function executeCompositeComponentNode(
           const nestedRes = await executeCompositeComponentNode(ctx, nestedDef, {
             env: options.env,
             dryRun: options.dryRun,
+            confirmProd: options.confirmProd,
             signal: options.signal,
             inputValue: nestedPortInputs[defaultInPort] ?? stepInput,
             portInputs: nestedPortInputs,
@@ -1935,6 +2051,11 @@ async function executeCompositeComponentNode(
             ) {
               subDisabledEdges.add(e.id);
             }
+          }
+          if (nestedRes.aborted) {
+            aborted = true;
+            lastError = 'Execution stopped by user';
+            break;
           }
           if (!nestedRes.ok) {
             hadStepFailure = true;
@@ -1971,18 +2092,21 @@ async function executeCompositeComponentNode(
       }
 
       default: {
-        // Any non-standard node inside composite simply forwards stepInput
-        if (subNodeById.has(sNode.id)) {
-          recordSubOut(sNode, stepInput, stepInput);
-        }
-        break;
+        throw new Error(
+          `Node type "${sNode.type}" ("${sNode.data.label}") is not supported inside a Composite Component.`
+        );
       }
+    }
+
+    if (options.signal.aborted) {
+      aborted = true;
+      break;
     }
   }
 
   // If no component_output was executed, emit on the first defined output port with lastExecutedOutput
   const hasExplicitOutputs = subNodes.some((n) => n.type === 'component_output');
-  if (!hasExplicitOutputs && activePorts.length === 0) {
+  if (!aborted && !hasExplicitOutputs && activePorts.length === 0) {
     const defaultOut = def.outputPorts[0]?.id ?? 'out';
     activePorts.push(defaultOut);
     portOutputs[defaultOut] = lastExecutedOutput;
@@ -1997,13 +2121,14 @@ async function executeCompositeComponentNode(
       ? [primaryOutput]
       : [];
 
-  // Determine overall `ok`: if a failure occurred and either no port fired OR only an `error` port fired
+  // Determine overall `ok`: aborted is never `ok`; otherwise if a failure occurred and either no port fired OR only an `error` port fired
   const onlyErrorPortFired =
     activePorts.length > 0 && activePorts.every((p) => p.toLowerCase() === 'error');
-  const ok = !hadStepFailure || (activePorts.length > 0 && !onlyErrorPortFired);
+  const ok = !aborted && (!hadStepFailure || (activePorts.length > 0 && !onlyErrorPortFired));
 
   return {
     ok,
+    aborted,
     componentId: def.id,
     componentName: def.name,
     activePorts,
@@ -2017,7 +2142,7 @@ async function executeCompositeComponentNode(
     stepsCount: localSteps.length,
     innerNodeOutputs: subOutputs,
     durationMs: Date.now() - started,
-    error: ok ? null : lastError,
+    error: aborted ? 'Execution stopped by user' : ok ? null : lastError,
   };
 }
 
@@ -2089,17 +2214,51 @@ export async function testCompositeCustomNode(
   };
 }
 
+async function collectAncestorExecutionIds(
+  ctx: DbContext,
+  startParentId: string,
+  workflowId: string
+): Promise<string[]> {
+  const result: string[] = [];
+  const visited = new Set<string>();
+  let currId: string | null = startParentId;
+  while (currId && !visited.has(currId) && result.length < 50) {
+    visited.add(currId);
+    const row = await ctx.db
+      .select({
+        id: executions.id,
+        workflowId: executions.workflowId,
+        parentExecutionId: executions.parentExecutionId,
+      })
+      .from(executions)
+      .where(eq(executions.id, currId))
+      .get();
+    if (!row || row.workflowId !== workflowId) break;
+    result.push(row.id);
+    currId = row.parentExecutionId;
+  }
+  return result;
+}
+
+interface CollectionCarry {
+  output: unknown;
+  sourceNodeId: string;
+}
+
 async function executeGraphAsync(
   ctx: DbContext,
   graph: WorkflowGraph,
   summary: ExecutionSummary,
-  signal: AbortSignal,
-  webhookPayload?: unknown
+  abortController: AbortController,
+  webhookPayload?: unknown,
+  confirmProd = false
 ): Promise<void> {
+  const signal = abortController.signal;
   const executionId = summary.id;
   const nodeOutputs: Record<string, unknown> = {};
   const topDollarNode: Record<string, unknown> = {};
   const topFlowOutputs = new Map<string, unknown>();
+  const topCollectionOutputs = new Map<string, CollectionCarry>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
   const executableNodes = graph.nodes.filter((n) => n.type !== 'sticky_note');
@@ -2109,6 +2268,7 @@ async function executeGraphAsync(
   );
   const execGraph: WorkflowGraph = { nodes: executableNodes, edges: executableEdges };
   const nodeById = new Map(executableNodes.map((n) => [n.id, n]));
+  const graphDupHelper = buildDuplicateLabelHelper(executableNodes, executableEdges);
   const nodeNumberById = resolveNodeNumbers(
     executableNodes.map((n) => ({
       id: n.id,
@@ -2119,9 +2279,11 @@ async function executeGraphAsync(
     executableEdges
   );
 
-  const buildTopContext = (flowInput: unknown): Record<string, unknown> => ({
+  const buildTopContext = (flowInput: unknown, targetNodeId?: string): Record<string, unknown> => ({
     ...nodeOutputs,
-    $node: topDollarNode,
+    $node: targetNodeId
+      ? graphDupHelper.scopeDollarNode(targetNodeId, topDollarNode, nodeOutputs)
+      : topDollarNode,
     ...(webhookPayload !== undefined ? { webhook: webhookPayload, trigger: webhookPayload } : {}),
     ...(flowInput !== undefined ? { input: flowInput, $input: flowInput } : {}),
   });
@@ -2149,6 +2311,96 @@ async function executeGraphAsync(
   };
 
   try {
+    // Load ancestor chain & prior top-level node outcomes for retry_failed / resume_incomplete
+    const ancestorExecutionIds =
+      summary.parentExecutionId &&
+      (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete')
+        ? await collectAncestorExecutionIds(ctx, summary.parentExecutionId, summary.workflowId)
+        : [];
+    const parentFailedTopNodeIds = new Set<string>();
+    const ancestorSucceededTopNodeIds = new Set<string>();
+    const savedParentNodeOutputs = new Map<string, unknown>();
+
+    if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
+      const [parentNodeRuns, parentItems] = await Promise.all([
+        ctx.db
+          .select()
+          .from(executionNodeRuns)
+          .where(eq(executionNodeRuns.executionId, summary.parentExecutionId))
+          .all(),
+        ctx.db
+          .select()
+          .from(executionItemLogs)
+          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
+          .all(),
+      ]);
+      for (const nr of parentNodeRuns) {
+        if (nr.status === 'failed') parentFailedTopNodeIds.add(nr.nodeId);
+        if (nr.outputJson) {
+          try {
+            savedParentNodeOutputs.set(nr.nodeId, JSON.parse(nr.outputJson));
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+      }
+      for (const it of parentItems) {
+        if (it.status === 'failed') parentFailedTopNodeIds.add(it.loopNodeId);
+      }
+    } else if (summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
+      const [ancNodeRuns, ancItems] = await Promise.all([
+        ctx.db
+          .select()
+          .from(executionNodeRuns)
+          .where(inArray(executionNodeRuns.executionId, ancestorExecutionIds))
+          .all(),
+        ctx.db
+          .select()
+          .from(executionItemLogs)
+          .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
+          .all(),
+      ]);
+      const itemStatusesByExecNode = new Map<string, Set<string>>();
+      for (const it of ancItems) {
+        const key = `${it.executionId}::${it.loopNodeId}`;
+        const set = itemStatusesByExecNode.get(key) ?? new Set<string>();
+        set.add(it.status);
+        itemStatusesByExecNode.set(key, set);
+      }
+      // Process ancestors newest-first (ancestorExecutionIds[0] is direct parent)
+      for (const ancId of ancestorExecutionIds) {
+        for (const nr of ancNodeRuns) {
+          if (nr.executionId !== ancId) continue;
+          let parsedOut: unknown = undefined;
+          if (nr.outputJson) {
+            try {
+              parsedOut = JSON.parse(nr.outputJson);
+            } catch {
+              // ignore
+            }
+          }
+          if (!savedParentNodeOutputs.has(nr.nodeId) && parsedOut !== undefined) {
+            savedParentNodeOutputs.set(nr.nodeId, parsedOut);
+          }
+          const itemStatuses = itemStatusesByExecNode.get(`${ancId}::${nr.nodeId}`);
+          const hasSuccessItem = Boolean(itemStatuses?.has('success'));
+          const hasBadItem = Boolean(itemStatuses?.has('failed') || itemStatuses?.has('stopped'));
+          const outNotFailed =
+            !parsedOut ||
+            typeof parsedOut !== 'object' ||
+            (parsedOut as { ok?: unknown }).ok !== false;
+          if (
+            hasSuccessItem ||
+            (nr.status === 'success' && !hasBadItem && outNotFailed)
+          ) {
+            ancestorSucceededTopNodeIds.add(nr.nodeId);
+            if (parsedOut !== undefined) {
+              savedParentNodeOutputs.set(nr.nodeId, parsedOut);
+            }
+          }
+        }
+      }
+    }
     // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
     const loopScopes = analyzeLoopScopes(
       executableNodes.map((n) => ({
@@ -2192,6 +2444,7 @@ async function executeGraphAsync(
       loopNode: WorkflowNode,
       parentContext: Record<string, unknown>,
       parentFlowOutputs: Map<string, unknown>,
+      parentCollectionOutputs: Map<string, CollectionCarry>,
       primarySrcId: string | undefined,
       primarySrcOutput: unknown,
       depth: number,
@@ -2204,6 +2457,7 @@ async function executeGraphAsync(
       successCount: number;
       failedCount: number;
       autoStoppedReason: string | null;
+      aborted: boolean;
     }> => {
       if (depth > MAX_LOOP_DEPTH) {
         throw new Error(`Maximum nested loop depth (${MAX_LOOP_DEPTH}) exceeded at "${loopNode.data.label}"`);
@@ -2218,13 +2472,10 @@ async function executeGraphAsync(
           .from(executionItemLogs)
           .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
           .all();
-        const matchingLoop = prevFailed.filter(
-          (r) => r.status === 'failed' && r.loopNodeId === loopNode.id
-        );
-        const failedOnly = (matchingLoop.length > 0
-          ? matchingLoop
-          : prevFailed.filter((r) => r.status === 'failed')
-        ).sort((a, b) => a.itemIndex - b.itemIndex);
+        // Strictly match THIS loopNodeId — never fall back to logs of other loops or top-level nodes!
+        const failedOnly = prevFailed
+          .filter((r) => r.status === 'failed' && r.loopNodeId === loopNode.id)
+          .sort((a, b) => a.itemIndex - b.itemIndex);
 
         entries = failedOnly.map((row) => ({
           itemIndex: row.itemIndex,
@@ -2258,20 +2509,16 @@ async function executeGraphAsync(
               : { value: item }),
         }));
 
-        // Checkpoint Resume: skip itemIndex values that already succeeded in parentExecutionId
-        if (depth === 0 && summary.mode === 'resume_incomplete' && summary.parentExecutionId) {
+        // Checkpoint Resume: walk full ancestor execution chain and strictly match THIS loopNodeId
+        if (depth === 0 && summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
           const prevLogs = await ctx.db
             .select()
             .from(executionItemLogs)
-            .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
+            .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
             .all();
-          const matchingSuccess = prevLogs.filter(
+          const successRows = prevLogs.filter(
             (r) => r.status === 'success' && r.loopNodeId === loopNode.id
           );
-          const successRows =
-            matchingSuccess.length > 0
-              ? matchingSuccess
-              : prevLogs.filter((r) => r.status === 'success');
           const doneIndices = new Set(successRows.map((r) => r.itemIndex));
           const beforeCount = entries.length;
           entries = entries.filter((e) => !doneIndices.has(e.itemIndex));
@@ -2297,12 +2544,15 @@ async function executeGraphAsync(
         entries = entries.slice(0, 1);
       }
 
-      summary.totalItems += entries.length;
-      await ctx.db
-        .update(executions)
-        .set({ totalItems: summary.totalItems })
-        .where(eq(executions.id, executionId))
-        .run();
+      // Only depth-0 loops own execution-level totalItems (nested loops report sub-item totals in their own output)
+      if (depth === 0) {
+        summary.totalItems += entries.length;
+        await ctx.db
+          .update(executions)
+          .set({ totalItems: summary.totalItems })
+          .where(eq(executions.id, executionId))
+          .run();
+      }
 
       const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
       const bodyNodes = executableNodes.filter(
@@ -2332,6 +2582,7 @@ async function executeGraphAsync(
           ...((parentContext.$node as Record<string, unknown> | undefined) ?? {}),
         };
         const iterFlowOutputs = new Map<string, unknown>(parentFlowOutputs);
+        const iterCollectionOutputs = new Map<string, CollectionCarry>(parentCollectionOutputs);
 
         const loopState = {
           item: entry.item,
@@ -2345,6 +2596,7 @@ async function executeGraphAsync(
         iterDollarNode[loopNode.data.label] = loopState;
         iterDollarNode[`#${nodeNumberById[loopNode.id]}`] = loopState;
         iterFlowOutputs.set(loopNode.id, entry.item);
+        iterCollectionOutputs.set(loopNode.id, { output: entry.item, sourceNodeId: loopNode.id });
 
         const iterContext: Record<string, unknown> = {
           ...parentContext,
@@ -2356,12 +2608,22 @@ async function executeGraphAsync(
           $input: entry.item,
         };
 
-        const recordIterOutput = (bNode: WorkflowNode, outVal: unknown, flowVal: unknown) => {
+        const recordIterOutput = (
+          bNode: WorkflowNode,
+          outVal: unknown,
+          flowVal: unknown,
+          passthroughCollection?: CollectionCarry
+        ) => {
           iterContext[bNode.id] = outVal;
           iterDollarNode[bNode.id] = outVal;
           iterDollarNode[bNode.data.label] = outVal;
           iterDollarNode[`#${nodeNumberById[bNode.id]}`] = outVal;
           iterFlowOutputs.set(bNode.id, flowVal);
+          if (passthroughCollection) {
+            iterCollectionOutputs.set(bNode.id, passthroughCollection);
+          } else {
+            iterCollectionOutputs.set(bNode.id, { output: outVal, sourceNodeId: bNode.id });
+          }
         };
 
         const iterSkipped = new Set<string>();
@@ -2369,12 +2631,16 @@ async function executeGraphAsync(
         const stepLogs: ExecutionStepLog[] = [];
         let lastHttp: Awaited<ReturnType<typeof executeHttpRequestNode>> | null = null;
         let itemFailed = false;
+        let itemAborted = false;
         let itemError: string | null = null;
         const iterStarted = Date.now();
         let mergedExtra: Record<string, unknown> = {};
 
         for (const bNode of orderedBodyNodes) {
-          if (signal.aborted) break;
+          if (signal.aborted) {
+            itemAborted = true;
+            break;
+          }
           if (iterSkipped.has(bNode.id)) continue;
 
           // Transitive branch pruning: skip if not directly fed by Loop and ALL incoming body edges are skipped/disabled
@@ -2401,6 +2667,12 @@ async function executeGraphAsync(
             }
             return iterFlowOutputs.get(edge.source);
           };
+          const getIterEdgeCollection = (edge: WorkflowGraph['edges'][number]): CollectionCarry | undefined => {
+            if (edge.sourceHandle && iterCollectionOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
+              return iterCollectionOutputs.get(`${edge.source}::${edge.sourceHandle}`);
+            }
+            return iterCollectionOutputs.get(edge.source);
+          };
           const activeSrcEdge = activeIncomingInBody[0];
           const activeSrcId = activeSrcEdge?.source ?? (directFromLoop ? loopNode.id : undefined);
           const activeSrcNode = activeSrcId ? nodeById.get(activeSrcId) : undefined;
@@ -2409,12 +2681,18 @@ async function executeGraphAsync(
             : activeSrcId !== undefined && iterFlowOutputs.has(activeSrcId)
               ? iterFlowOutputs.get(activeSrcId)
               : entry.item;
+          const stepCollection: CollectionCarry | undefined = activeSrcEdge
+            ? getIterEdgeCollection(activeSrcEdge)
+            : activeSrcId !== undefined
+              ? iterCollectionOutputs.get(activeSrcId)
+              : undefined;
           iterContext.input = stepInput;
           iterContext.$input = stepInput;
+          iterContext.$node = graphDupHelper.scopeDollarNode(bNode.id, iterDollarNode, iterContext);
 
-          // Muted / Disabled Node: bypass cleanly while forwarding stepInput downstream
+          // Muted / Disabled Node: bypass cleanly while forwarding stepInput & collection downstream
           if (bNode.data.disabled) {
-            recordIterOutput(bNode, stepInput ?? { muted: true }, stepInput);
+            recordIterOutput(bNode, stepInput ?? { muted: true }, stepInput, stepCollection);
             bumpNestedStat(bNode.id, false, stepInput ?? { muted: true });
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
@@ -2474,15 +2752,17 @@ async function executeGraphAsync(
             dataPreview: currentItemHint,
           });
 
+          try {
           if (bNode.type === 'loop') {
-            // Recursive Nested Loop Execution!
-            const childPrimaryId = activeSrcEdge?.source;
-            const childPrimaryOut = childPrimaryId ? iterContext[childPrimaryId] : undefined;
+            // Recursive Nested Loop Execution! Uses collection-flow so If/Switch/Wait & direct Outer->Nested Loop work!
+            const childPrimaryId = stepCollection?.sourceNodeId ?? activeSrcId;
+            const childPrimaryOut = stepCollection?.output ?? stepInput;
             const childCfg = LoopConfigSchema.parse(bNode.data.config);
             const childRes = await executeLoopRecursive(
               bNode,
               iterContext,
               iterFlowOutputs,
+              iterCollectionOutputs,
               childPrimaryId,
               childPrimaryOut,
               depth + 1,
@@ -2490,6 +2770,27 @@ async function executeGraphAsync(
               new Date().toISOString()
             );
             recordIterOutput(bNode, childRes, childRes);
+            if (childRes.aborted || signal.aborted) {
+              itemAborted = true;
+              itemError = 'Execution stopped by user';
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                dataPreview: 'Stopped by user',
+                error: itemError,
+              });
+              break;
+            }
             bumpNestedStat(bNode.id, childRes.failedCount > 0 && childRes.successCount === 0, childRes);
             if (childRes.failedCount > 0 && !childCfg.continueOnError) {
               itemFailed = true;
@@ -2547,10 +2848,15 @@ async function executeGraphAsync(
               durationMs: res.durationMs,
             });
             if (!res.ok) {
-              itemFailed = true;
-              itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
+              if (signal.aborted) {
+                itemAborted = true;
+                itemError = 'Execution stopped by user';
+              } else {
+                itemFailed = true;
+                itemError = res.errorMessage ?? `HTTP ${res.status ?? 'ERROR'}`;
+              }
             }
-            bumpNestedStat(bNode.id, !res.ok, httpOut);
+            bumpNestedStat(bNode.id, !res.ok && !signal.aborted, httpOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -2564,18 +2870,23 @@ async function executeGraphAsync(
               phase: 'completed',
               status: res.ok ? 'success' : 'failed',
               durationMs: res.durationMs,
-              dataPreview:
-                summary.mode === 'dry_run'
+              dataPreview: signal.aborted
+                ? 'Stopped by user'
+                : summary.mode === 'dry_run'
                   ? `DRY-RUN ${res.method} ${res.url}`
                   : `${res.method} ${res.status ?? 'ERR'}${currentItemHint ? ` · ${currentItemHint}` : ''}`,
               error: res.errorMessage,
             });
+            if (signal.aborted) {
+              itemAborted = true;
+              break;
+            }
           } else if (bNode.type === 'if_condition') {
             const ifCfg = IfConditionConfigSchema.parse(bNode.data.config);
             const passed = evaluateIfCondition(ifCfg, iterContext);
             const branch: 'true' | 'false' = passed ? 'true' : 'false';
             const ifOut = { passed, branch };
-            recordIterOutput(bNode, ifOut, stepInput);
+            recordIterOutput(bNode, ifOut, stepInput, stepCollection);
             const disabledHandle = passed ? 'false' : 'true';
             for (const e of bodyEdges) {
               if (e.source === bNode.id && e.sourceHandle === disabledHandle) {
@@ -2602,7 +2913,7 @@ async function executeGraphAsync(
           } else if (bNode.type === 'switch') {
             const swCfg = SwitchConfigSchema.parse(bNode.data.config);
             const swRes = evaluateSwitchNode(swCfg, iterContext);
-            recordIterOutput(bNode, swRes, stepInput);
+            recordIterOutput(bNode, swRes, stepInput, stepCollection);
             for (const e of bodyEdges) {
               if (e.source === bNode.id && (e.sourceHandle || 'default') !== swRes.matchedHandle) {
                 iterDisabledEdges.add(e.id);
@@ -2648,8 +2959,29 @@ async function executeGraphAsync(
             const wCfg = WaitConfigSchema.parse(bNode.data.config);
             const waitMs = summary.mode === 'dry_run' ? 0 : wCfg.delayMs;
             if (waitMs > 0) await sleep(waitMs, signal);
+            if (signal.aborted) {
+              itemAborted = true;
+              itemError = 'Execution stopped by user';
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                dataPreview: 'Stopped during wait',
+                error: itemError,
+              });
+              break;
+            }
             const waitOut = { waitedMs: waitMs, note: wCfg.note };
-            recordIterOutput(bNode, waitOut, stepInput);
+            recordIterOutput(bNode, waitOut, stepInput, stepCollection);
             bumpNestedStat(bNode.id, false, waitOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
@@ -2773,6 +3105,11 @@ async function executeGraphAsync(
                 dataPreview: summarizeDataPreview(firstRow ?? sqlOut),
               });
             } catch (sqlErr) {
+              if (signal.aborted) {
+                itemAborted = true;
+                itemError = 'Execution stopped by user';
+                break;
+              }
               const errMsg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
               const errOut = { error: errMsg, items: [], rows: [], rowCount: 0 };
               recordIterOutput(bNode, errOut, errOut);
@@ -2842,6 +3179,11 @@ async function executeGraphAsync(
                 dataPreview: summarizeDataPreview(codeRes.result),
               });
             } catch (codeErr) {
+              if (signal.aborted) {
+                itemAborted = true;
+                itemError = 'Execution stopped by user';
+                break;
+              }
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
               bumpNestedStat(bNode.id, true, { error: itemError });
@@ -2869,15 +3211,21 @@ async function executeGraphAsync(
               summary.env,
               iterContext,
               signal,
-              summary.mode === 'dry_run'
+              summary.mode === 'dry_run',
+              confirmProd
             );
             recordIterOutput(bNode, dbOut, dbOut);
             stepLogs.push(dbOutToStepLog(bNode, dbOut));
             if (!dbOut.ok) {
-              itemFailed = true;
-              itemError = dbOut.error ?? 'Database operation failed';
+              if (signal.aborted) {
+                itemAborted = true;
+                itemError = 'Execution stopped by user';
+              } else {
+                itemFailed = true;
+                itemError = dbOut.error ?? 'Database operation failed';
+              }
             }
-            bumpNestedStat(bNode.id, !dbOut.ok, dbOut);
+            bumpNestedStat(bNode.id, !dbOut.ok && !signal.aborted, dbOut);
             runRegistry.emit(executionId, {
               type: 'loop:node_step',
               loopNodeId: loopNode.id,
@@ -2891,8 +3239,9 @@ async function executeGraphAsync(
               phase: 'completed',
               status: dbOut.ok ? 'success' : 'failed',
               durationMs: dbOut.durationMs,
-              dataPreview:
-                summary.mode === 'dry_run'
+              dataPreview: signal.aborted
+                ? 'Stopped by user'
+                : summary.mode === 'dry_run'
                   ? `DRY-RUN DB ${dbOut.operation.toUpperCase()} ${dbOut.table}`
                   : `DB ${dbOut.operation.toUpperCase()} ${dbOut.table} · ${
                       dbOut.operation === 'select'
@@ -2901,6 +3250,10 @@ async function executeGraphAsync(
                     }`,
               error: dbOut.error,
             });
+            if (signal.aborted) {
+              itemAborted = true;
+              break;
+            }
           } else if (bNode.type === 'custom_node') {
             const instCfg = CustomNodeInstanceConfigSchema.parse(bNode.data.config);
             try {
@@ -2928,6 +3281,7 @@ async function executeGraphAsync(
                 const compRes = await executeCompositeComponentNode(ctx, def, {
                   env: summary.env,
                   dryRun: summary.mode === 'dry_run',
+                  confirmProd,
                   signal,
                   inputValue: portInputs[defaultInPort] ?? stepInput,
                   portInputs,
@@ -2950,6 +3304,31 @@ async function executeGraphAsync(
                 recordIterOutput(bNode, compOut, compRes.primaryOutput);
                 for (const [pId, pVal] of Object.entries(compRes.portOutputs)) {
                   iterFlowOutputs.set(`${bNode.id}::${pId}`, pVal);
+                  iterCollectionOutputs.set(`${bNode.id}::${pId}`, {
+                    output: pVal,
+                    sourceNodeId: bNode.id,
+                  });
+                }
+                if (compRes.aborted || signal.aborted) {
+                  itemAborted = true;
+                  itemError = 'Execution stopped by user';
+                  runRegistry.emit(executionId, {
+                    type: 'loop:node_step',
+                    loopNodeId: loopNode.id,
+                    loopDepth: depth,
+                    iterationPath: iterPath,
+                    nodeId: bNode.id,
+                    nodeType: bNode.type,
+                    nodeLabel: bNode.data.label,
+                    itemIndex: entry.itemIndex,
+                    total: entries.length,
+                    phase: 'completed',
+                    status: 'failed',
+                    durationMs: compRes.durationMs,
+                    dataPreview: 'Stopped by user',
+                    error: itemError,
+                  });
+                  break;
                 }
                 // Multi-port branch pruning for outgoing edges of this Composite Component
                 for (const e of bodyEdges) {
@@ -3031,6 +3410,11 @@ async function executeGraphAsync(
                 });
               }
             } catch (codeErr) {
+              if (signal.aborted) {
+                itemAborted = true;
+                itemError = 'Execution stopped by user';
+                break;
+              }
               itemFailed = true;
               itemError = codeErr instanceof Error ? codeErr.message : String(codeErr);
               bumpNestedStat(bNode.id, true, { error: itemError });
@@ -3083,17 +3467,114 @@ async function executeGraphAsync(
               durationMs: Date.now() - stepStartedMs,
               dataPreview: `Collected (${itemFailed ? 'FAIL' : 'OK'})`,
             });
+          } else if (bNode.type === 'manual_form') {
+            const mfCfg = ManualFormConfigSchema.parse(bNode.data.config);
+            let record: Record<string, unknown> = {};
+            if (mfCfg.mode === 'json') {
+              record = JSON.parse(mfCfg.rawJson || '{}') as Record<string, unknown>;
+            } else {
+              for (const f of mfCfg.fields) {
+                if (!f.name.trim()) continue;
+                if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
+                else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
+                else record[f.name] = f.value;
+              }
+            }
+            const mfOut = { ...record, item: record, items: [record], rows: [record] };
+            recordIterOutput(bNode, mfOut, record);
+            bumpNestedStat(bNode.id, false, mfOut);
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'success',
+              durationMs: Date.now() - stepStartedMs,
+              dataPreview: summarizeDataPreview(record),
+            });
+          } else {
+            throw new Error(
+              `Node type "${bNode.type}" ("${bNode.data.label}") is not supported inside a Loop body. Place "${bNode.type}" outside the loop (e.g. after the Loop's "done" output).`
+            );
+          }
+          } catch (bodyErr) {
+            if (signal.aborted) {
+              itemAborted = true;
+              itemError = 'Execution stopped by user';
+              runRegistry.emit(executionId, {
+                type: 'loop:node_step',
+                loopNodeId: loopNode.id,
+                loopDepth: depth,
+                iterationPath: iterPath,
+                nodeId: bNode.id,
+                nodeType: bNode.type,
+                nodeLabel: bNode.data.label,
+                itemIndex: entry.itemIndex,
+                total: entries.length,
+                phase: 'completed',
+                status: 'failed',
+                durationMs: Date.now() - stepStartedMs,
+                dataPreview: 'Stopped by user',
+                error: itemError,
+              });
+              break;
+            }
+            const errMsg = bodyErr instanceof Error ? bodyErr.message : String(bodyErr);
+            itemFailed = true;
+            itemError = errMsg;
+            stepLogs.push({
+              nodeId: bNode.id,
+              nodeLabel: bNode.data.label,
+              nodeType: bNode.type,
+              ok: false,
+              httpMethod: null,
+              requestUrl: null,
+              maskedHeaders: null,
+              requestBody: null,
+              httpStatus: null,
+              responseBody: null,
+              errorMessage: errMsg,
+              durationMs: Date.now() - stepStartedMs,
+            });
+            bumpNestedStat(bNode.id, true, { error: errMsg });
+            runRegistry.emit(executionId, {
+              type: 'loop:node_step',
+              loopNodeId: loopNode.id,
+              loopDepth: depth,
+              iterationPath: iterPath,
+              nodeId: bNode.id,
+              nodeType: bNode.type,
+              nodeLabel: bNode.data.label,
+              itemIndex: entry.itemIndex,
+              total: entries.length,
+              phase: 'completed',
+              status: 'failed',
+              durationMs: Date.now() - stepStartedMs,
+              error: errMsg,
+            });
+            break;
           }
         }
 
         const durationMs = Math.max(lastHttp?.durationMs ?? 0, Date.now() - iterStarted);
         const lastStep = stepLogs.length > 0 ? stepLogs[stepLogs.length - 1] : null;
+        const itemStatus: ItemStatus =
+          itemAborted || signal.aborted ? 'stopped' : itemFailed ? 'failed' : 'success';
+        const finalErrorMessage =
+          itemStatus === 'stopped' ? (itemError ?? 'Execution stopped by user') : itemError;
+
         const itemLog: ExecutionItemLog = {
           id: `item_${nanoid(12)}`,
           executionId,
           loopNodeId: loopNode.id,
           itemIndex: entry.itemIndex,
-          status: itemFailed ? 'failed' : 'success',
+          status: itemStatus,
           originalRow: entry.originalRow,
           mappedPayload: entry.item,
           httpMethod: lastHttp?.method ?? lastStep?.httpMethod ?? null,
@@ -3102,7 +3583,7 @@ async function executeGraphAsync(
           requestBody: lastHttp?.requestBody ?? lastStep?.requestBody ?? entry.item,
           httpStatus: lastHttp?.status ?? lastStep?.httpStatus ?? null,
           responseBody: lastHttp?.body ?? lastStep?.responseBody ?? null,
-          errorMessage: itemError,
+          errorMessage: finalErrorMessage,
           durationMs,
           steps: stepLogs.length > 0 ? stepLogs : undefined,
           createdAt: new Date().toISOString(),
@@ -3115,10 +3596,10 @@ async function executeGraphAsync(
           extra: mergedExtra,
         });
 
-        completed += 1;
-        if (itemFailed) {
+        if (itemStatus === 'failed') {
+          completed += 1;
           localFailedCount += 1;
-          summary.failedCount += 1;
+          if (depth === 0) summary.failedCount += 1;
           consecutiveErrors += 1;
           if (
             cfg.stopOnConsecutiveErrors > 0 &&
@@ -3126,20 +3607,22 @@ async function executeGraphAsync(
           ) {
             autoStoppedReason = `Auto-stopped after ${consecutiveErrors} consecutive errors`;
           }
-        } else {
+        } else if (itemStatus === 'success') {
+          completed += 1;
           localSuccessCount += 1;
-          summary.successCount += 1;
+          if (depth === 0) summary.successCount += 1;
           consecutiveErrors = 0;
         }
 
-        runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
+        runRegistry.emit(executionId, { type: 'item:logged', item: itemLog, loopDepth: depth });
         runRegistry.emit(executionId, {
           type: 'loop:progress',
           loopNodeId: loopNode.id,
+          loopDepth: depth,
           completed,
           total: entries.length,
-          successCount: summary.successCount,
-          failedCount: summary.failedCount,
+          successCount: depth === 0 ? summary.successCount : localSuccessCount,
+          failedCount: depth === 0 ? summary.failedCount : localFailedCount,
         });
       };
 
@@ -3154,19 +3637,29 @@ async function executeGraphAsync(
         }
       } else {
         let cursor = 0;
+        let fatalWorkerError: unknown = null;
         const workers = Array.from(
           { length: Math.min(concurrency, entries.length) },
           async () => {
             while (cursor < entries.length && !signal.aborted && !autoStoppedReason) {
               const idx = cursor++;
-              await processOneItem(entries[idx]);
+              try {
+                await processOneItem(entries[idx]);
+              } catch (workerErr) {
+                if (!fatalWorkerError) fatalWorkerError = workerErr;
+                abortController.abort();
+                throw workerErr;
+              }
               if (cfg.delayMs > 0 && !signal.aborted && !autoStoppedReason) {
                 await sleep(cfg.delayMs, signal);
               }
             }
           }
         );
-        await Promise.all(workers);
+        await Promise.allSettled(workers);
+        if (fatalWorkerError) {
+          throw fatalWorkerError;
+        }
       }
 
       // At top-level loop completion, persist EACH body node's own actual last output!
@@ -3220,6 +3713,7 @@ async function executeGraphAsync(
         successCount: localSuccessCount,
         failedCount: localFailedCount,
         autoStoppedReason,
+        aborted: signal.aborted,
       };
     };
 
@@ -3300,18 +3794,33 @@ async function executeGraphAsync(
           }
           return nodeOutputs[edge.source];
         };
-        // Prefer an incoming source that carries an items/rows array when a node has multiple inputs (e.g. HTTP GET + Excel -> Code)
+        const getTopEdgeCollection = (
+          edge: WorkflowGraph['edges'][number]
+        ): CollectionCarry | undefined => {
+          if (edge.sourceHandle && topCollectionOutputs.has(`${edge.source}::${edge.sourceHandle}`)) {
+            return topCollectionOutputs.get(`${edge.source}::${edge.sourceHandle}`);
+          }
+          if (topCollectionOutputs.has(edge.source)) {
+            return topCollectionOutputs.get(edge.source);
+          }
+          if (nodeOutputs[edge.source] !== undefined) {
+            return { output: nodeOutputs[edge.source], sourceNodeId: edge.source };
+          }
+          return undefined;
+        };
+        // Prefer an incoming source that carries an items/rows array when a node has multiple inputs (e.g. HTTP GET + Excel -> Code, even through If/Switch/Wait)
         const arrayEdge = incomingEdges.find((e) => {
-          const out = nodeOutputs[e.source] as { items?: unknown[]; rows?: unknown[] } | undefined;
-          return Boolean(out && (Array.isArray(out.items) || Array.isArray(out.rows)));
+          const colOut = getTopEdgeCollection(e)?.output;
+          return extractArrayFromOutput(colOut).length > 0;
         });
         const primaryEdge = arrayEdge ?? incomingEdges[0];
         const primarySourceId = primaryEdge?.source;
         const primarySourceOutput = primarySourceId ? nodeOutputs[primarySourceId] : undefined;
+        const primaryCollection = primaryEdge ? getTopEdgeCollection(primaryEdge) : undefined;
         const flowInput = primaryEdge ? getTopEdgeFlow(primaryEdge) : undefined;
-        const nodeContext = buildTopContext(flowInput);
+        const nodeContext = buildTopContext(flowInput, node.id);
 
-        // 1. Muted / Disabled node bypasses execution while passing flowInput downstream cleanly
+        // 1. Muted / Disabled node bypasses execution while passing flowInput & collection downstream cleanly
         if (node.data.disabled) {
           output = flowInput ?? { muted: true };
           nodeOutputs[node.id] = output;
@@ -3319,6 +3828,9 @@ async function executeGraphAsync(
           topDollarNode[node.data.label] = output;
           topDollarNode[`#${nodeNumberById[node.id]}`] = output;
           topFlowOutputs.set(node.id, flowInput);
+          if (primaryCollection) {
+            topCollectionOutputs.set(node.id, primaryCollection);
+          }
           const preview = makePreview(output);
           await ctx.db
             .update(executionNodeRuns)
@@ -3342,6 +3854,104 @@ async function executeGraphAsync(
             durationMs: 0,
           });
           continue;
+        }
+
+        // 1b. Retry Failed / Resume Incomplete: never re-fire top-level HTTP/DB/Composite side-effect nodes
+        // that already succeeded (or did not fail in parent for retry_failed); replay saved output instead!
+        if (
+          (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete') &&
+          summary.parentExecutionId &&
+          (node.type === 'http_request' || node.type === 'db_operation' || node.type === 'custom_node')
+        ) {
+          let isSideEffectNode = node.type === 'http_request' || node.type === 'db_operation';
+          if (node.type === 'custom_node') {
+            const instCfg = CustomNodeInstanceConfigSchema.safeParse(node.data.config);
+            if (instCfg.success && instCfg.data.customNodeId) {
+              const maybeDef = await getCustomNodeById(ctx, instCfg.data.customNodeId);
+              if (maybeDef?.kind === 'composite') isSideEffectNode = true;
+            }
+          }
+          const shouldSkipReplay =
+            isSideEffectNode &&
+            (summary.mode === 'retry_failed'
+              ? !parentFailedTopNodeIds.has(node.id)
+              : ancestorSucceededTopNodeIds.has(node.id));
+          if (shouldSkipReplay) {
+            const replayed = savedParentNodeOutputs.has(node.id)
+              ? savedParentNodeOutputs.get(node.id)
+              : { skipped: true, reason: 'Skipped on retry/resume (no failure in parent execution)' };
+            nodeOutputs[node.id] = replayed;
+            topDollarNode[node.id] = replayed;
+            topDollarNode[node.data.label] = replayed;
+            topDollarNode[`#${nodeNumberById[node.id]}`] = replayed;
+            topFlowOutputs.set(
+              node.id,
+              deriveFlowOutput(node.type, replayed, { insideLoop: false })
+            );
+            topCollectionOutputs.set(node.id, { output: replayed, sourceNodeId: node.id });
+            if (
+              node.type === 'db_operation' &&
+              replayed &&
+              typeof replayed === 'object' &&
+              Array.isArray((replayed as { rows?: Record<string, unknown>[] }).rows)
+            ) {
+              nodeOriginalRows[node.id] = (replayed as { rows: Record<string, unknown>[] }).rows;
+            }
+            if (
+              node.type === 'custom_node' &&
+              replayed &&
+              typeof replayed === 'object' &&
+              'portOutputs' in replayed
+            ) {
+              const compSaved = replayed as {
+                portOutputs?: Record<string, unknown>;
+                activePorts?: string[];
+              };
+              if (compSaved.portOutputs && typeof compSaved.portOutputs === 'object') {
+                for (const [pId, pVal] of Object.entries(compSaved.portOutputs)) {
+                  topFlowOutputs.set(`${node.id}::${pId}`, pVal);
+                  topCollectionOutputs.set(`${node.id}::${pId}`, {
+                    output: pVal,
+                    sourceNodeId: node.id,
+                  });
+                }
+              }
+              if (Array.isArray(compSaved.activePorts)) {
+                for (const e of topLevelEdges) {
+                  if (
+                    e.source === node.id &&
+                    e.sourceHandle &&
+                    !compSaved.activePorts.includes(e.sourceHandle)
+                  ) {
+                    disabledTopEdgeIds.add(e.id);
+                  }
+                }
+              }
+            }
+            const preview = makePreview(replayed);
+            await ctx.db
+              .update(executionNodeRuns)
+              .set({
+                status: 'skipped',
+                itemCount: 0,
+                outputPreviewJson: safeJsonStringify(preview),
+                outputJson: safeJsonStringify(replayed),
+                finishedAt: new Date().toISOString(),
+              })
+              .where(eq(executionNodeRuns.id, nodeRunId))
+              .run();
+            runRegistry.emit(executionId, {
+              type: 'node:completed',
+              nodeId: node.id,
+              status: 'success',
+              itemCount: 0,
+              outputPreview: preview,
+              output: replayed,
+              dataPreview: 'Skipped (reused from parent)',
+              durationMs: 0,
+            });
+            continue;
+          }
         }
 
         // 2. Pinned Sample Data (honored in DEV/UAT only — NEVER short-circuits PROD!)
@@ -3369,6 +3979,7 @@ async function executeGraphAsync(
               insideLoop: false,
             })
           );
+          topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
           const preview = makePreview(output);
           await ctx.db
             .update(executionNodeRuns)
@@ -3823,6 +4434,7 @@ async function executeGraphAsync(
               const compRes = await executeCompositeComponentNode(ctx, def, {
                 env: summary.env,
                 dryRun: summary.mode === 'dry_run',
+                confirmProd,
                 signal,
                 inputValue: portInputs[defaultInPort] ?? flowInput,
                 portInputs,
@@ -3847,6 +4459,10 @@ async function executeGraphAsync(
               // Store per-port outputs & prune inactive top-level outgoing handles
               for (const [pId, pVal] of Object.entries(compRes.portOutputs)) {
                 topFlowOutputs.set(`${node.id}::${pId}`, pVal);
+                topCollectionOutputs.set(`${node.id}::${pId}`, {
+                  output: pVal,
+                  sourceNodeId: node.id,
+                });
               }
               for (const e of topLevelEdges) {
                 if (
@@ -3859,32 +4475,43 @@ async function executeGraphAsync(
               }
 
               // Log composite inner HTTP/DB steps to permanent audit log so Audit Logs & Dry-Run show them!
-              if (compRes.steps.length > 0) {
+              if (compRes.steps.length > 0 || compRes.aborted) {
                 const lastStep = compRes.steps[compRes.steps.length - 1];
+                const compItemStatus: ItemStatus =
+                  compRes.aborted || signal.aborted ? 'stopped' : compRes.ok ? 'success' : 'failed';
                 const itemLog: ExecutionItemLog = {
                   id: `item_${nanoid(12)}`,
                   executionId,
                   loopNodeId: node.id,
                   itemIndex: 0,
-                  status: compRes.ok ? 'success' : 'failed',
+                  status: compItemStatus,
                   originalRow: origRowObj,
                   mappedPayload: portInputs[defaultInPort] ?? null,
-                  httpMethod: lastStep.httpMethod,
-                  requestUrl: lastStep.requestUrl,
-                  maskedHeaders: lastStep.maskedHeaders,
-                  requestBody: lastStep.requestBody ?? null,
-                  httpStatus: lastStep.httpStatus,
-                  responseBody: compRes.primaryOutput ?? lastStep.responseBody ?? null,
-                  errorMessage: compRes.error,
+                  httpMethod: lastStep?.httpMethod ?? null,
+                  requestUrl: lastStep?.requestUrl ?? null,
+                  maskedHeaders: lastStep?.maskedHeaders ?? null,
+                  requestBody: lastStep?.requestBody ?? null,
+                  httpStatus: lastStep?.httpStatus ?? null,
+                  responseBody: compRes.primaryOutput ?? lastStep?.responseBody ?? null,
+                  errorMessage:
+                    compItemStatus === 'stopped'
+                      ? (compRes.error ?? 'Execution stopped by user')
+                      : compRes.error,
                   durationMs: compRes.durationMs,
-                  steps: compRes.steps,
+                  steps: compRes.steps.length > 0 ? compRes.steps : undefined,
                   createdAt: new Date().toISOString(),
                 };
                 await insertItemLog(ctx, itemLog);
                 allItemLogs.push(itemLog);
-                summary.totalItems += 1;
-                if (compRes.ok) summary.successCount += 1;
-                else summary.failedCount += 1;
+                if (compItemStatus === 'success') {
+                  summary.totalItems += 1;
+                  summary.successCount += 1;
+                } else if (compItemStatus === 'failed') {
+                  summary.totalItems += 1;
+                  summary.failedCount += 1;
+                } else {
+                  summary.status = 'stopped';
+                }
                 runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
               }
               break;
@@ -4004,7 +4631,8 @@ async function executeGraphAsync(
 
           case 'set_fields': {
             const cfg = SetFieldsConfigSchema.parse(node.data.config);
-            const extractedArr = extractArrayFromOutput(primarySourceOutput);
+            const sourceForExtract = primaryCollection?.output ?? primarySourceOutput;
+            const extractedArr = extractArrayFromOutput(sourceForExtract);
             if (extractedArr.length > 0) {
               const transformed = extractedArr.map((rowItem) => {
                 const rowCtx = { ...nodeContext, input: rowItem, $input: rowItem };
@@ -4019,12 +4647,7 @@ async function executeGraphAsync(
               itemCount = transformed.length;
             } else {
               const single = applySetFields(cfg, flowInput, nodeContext);
-              output = {
-                ...single,
-                item: single,
-                items: [single],
-                rows: [single],
-              };
+              output = single;
               itemCount = 1;
             }
             break;
@@ -4093,12 +4716,14 @@ async function executeGraphAsync(
               flowInput && typeof flowInput === 'object' && !Array.isArray(flowInput)
                 ? (flowInput as Record<string, unknown>)
                 : null;
+            const httpItemStatus: ItemStatus =
+              !res.ok && signal.aborted ? 'stopped' : res.ok ? 'success' : 'failed';
             const itemLog: ExecutionItemLog = {
               id: `item_${nanoid(12)}`,
               executionId,
               loopNodeId: node.id,
               itemIndex: 0,
-              status: res.ok ? 'success' : 'failed',
+              status: httpItemStatus,
               originalRow: origRowObj,
               mappedPayload: res.requestBody ?? null,
               httpMethod: res.method,
@@ -4107,7 +4732,10 @@ async function executeGraphAsync(
               requestBody: res.requestBody ?? null,
               httpStatus: res.status,
               responseBody: res.body ?? null,
-              errorMessage: res.errorMessage,
+              errorMessage:
+                httpItemStatus === 'stopped'
+                  ? (res.errorMessage ?? 'Execution stopped by user')
+                  : res.errorMessage,
               durationMs: res.durationMs,
               steps: [
                 {
@@ -4129,9 +4757,15 @@ async function executeGraphAsync(
             };
             await insertItemLog(ctx, itemLog);
             allItemLogs.push(itemLog);
-            summary.totalItems += 1;
-            if (res.ok) summary.successCount += 1;
-            else summary.failedCount += 1;
+            if (httpItemStatus === 'success') {
+              summary.totalItems += 1;
+              summary.successCount += 1;
+            } else if (httpItemStatus === 'failed') {
+              summary.totalItems += 1;
+              summary.failedCount += 1;
+            } else {
+              summary.status = 'stopped';
+            }
             runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
             break;
           }
@@ -4154,7 +4788,8 @@ async function executeGraphAsync(
               summary.env,
               singleContext,
               signal,
-              summary.mode === 'dry_run'
+              summary.mode === 'dry_run',
+              confirmProd
             );
             output = dbOut;
             itemCount = dbOut.operation === 'select' ? dbOut.rowCount : dbOut.affectedRows || 1;
@@ -4167,12 +4802,14 @@ async function executeGraphAsync(
                 ? (flowInput as Record<string, unknown>)
                 : null;
             const stepLog = dbOutToStepLog(node, dbOut);
+            const dbItemStatus: ItemStatus =
+              !dbOut.ok && signal.aborted ? 'stopped' : dbOut.ok ? 'success' : 'failed';
             const itemLog: ExecutionItemLog = {
               id: `item_${nanoid(12)}`,
               executionId,
               loopNodeId: node.id,
               itemIndex: 0,
-              status: dbOut.ok ? 'success' : 'failed',
+              status: dbItemStatus,
               originalRow: origRowObj,
               mappedPayload: { sql: dbOut.sql, params: dbOut.params },
               httpMethod: stepLog.httpMethod,
@@ -4181,16 +4818,25 @@ async function executeGraphAsync(
               requestBody: stepLog.requestBody,
               httpStatus: stepLog.httpStatus,
               responseBody: stepLog.responseBody,
-              errorMessage: dbOut.error,
+              errorMessage:
+                dbItemStatus === 'stopped'
+                  ? (dbOut.error ?? 'Execution stopped by user')
+                  : dbOut.error,
               durationMs: dbOut.durationMs,
               steps: [stepLog],
               createdAt: new Date().toISOString(),
             };
             await insertItemLog(ctx, itemLog);
             allItemLogs.push(itemLog);
-            summary.totalItems += 1;
-            if (dbOut.ok) summary.successCount += 1;
-            else summary.failedCount += 1;
+            if (dbItemStatus === 'success') {
+              summary.totalItems += 1;
+              summary.successCount += 1;
+            } else if (dbItemStatus === 'failed') {
+              summary.totalItems += 1;
+              summary.failedCount += 1;
+            } else {
+              summary.status = 'stopped';
+            }
             runRegistry.emit(executionId, { type: 'item:logged', item: itemLog });
             break;
           }
@@ -4220,12 +4866,15 @@ async function executeGraphAsync(
           }
 
           case 'loop': {
+            const loopSrcId = primaryCollection?.sourceNodeId ?? primarySourceId;
+            const loopSrcOut = primaryCollection?.output ?? flowInput ?? primarySourceOutput;
             const loopRes = await executeLoopRecursive(
               node,
               nodeContext,
               topFlowOutputs,
-              primarySourceId,
-              primarySourceOutput,
+              topCollectionOutputs,
+              loopSrcId,
+              loopSrcOut,
               0,
               '',
               nodeStartedAt
@@ -4233,6 +4882,8 @@ async function executeGraphAsync(
             if (loopRes.autoStoppedReason) {
               summary.status = 'stopped';
               summary.error = loopRes.autoStoppedReason;
+            } else if (loopRes.aborted) {
+              summary.status = 'stopped';
             }
             output = loopRes;
             itemCount = loopRes.completed;
@@ -4352,6 +5003,9 @@ async function executeGraphAsync(
         topDollarNode[`#${nodeNumberById[node.id]}`] = output;
         if (node.type === 'if_condition' || node.type === 'switch' || node.type === 'wait') {
           topFlowOutputs.set(node.id, flowInput);
+          if (primaryCollection) {
+            topCollectionOutputs.set(node.id, primaryCollection);
+          }
         } else {
           topFlowOutputs.set(
             node.id,
@@ -4360,6 +5014,7 @@ async function executeGraphAsync(
               insideLoop: false,
             })
           );
+          topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
         }
         const preview = makePreview(output);
         const nodeFinishedAt = new Date().toISOString();
@@ -4407,8 +5062,13 @@ async function executeGraphAsync(
           error: errMsg,
         });
 
-        summary.status = 'failed';
-        summary.error = `Node "${node.data.label}" failed: ${errMsg}`;
+        if (signal.aborted) {
+          summary.status = 'stopped';
+        } else {
+          abortController.abort();
+          summary.status = 'failed';
+          summary.error = `Node "${node.data.label}" failed: ${errMsg}`;
+        }
         break;
       }
     }
@@ -4417,9 +5077,15 @@ async function executeGraphAsync(
       summary.status = signal.aborted ? 'stopped' : 'completed';
     }
   } catch (err) {
+    if (!signal.aborted) {
+      abortController.abort();
+    }
     summary.status = 'failed';
     summary.error = err instanceof Error ? err.message : String(err);
   } finally {
+    if (summary.status === 'failed' && !abortController.signal.aborted) {
+      abortController.abort();
+    }
     summary.finishedAt = new Date().toISOString();
     await ctx.db
       .update(executions)

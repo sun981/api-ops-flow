@@ -33,17 +33,30 @@ const ExecutionModeEnum = z.enum([
   'resume_incomplete',
 ]);
 
-const RunExecutionBodySchema = z.object({
-  workflowId: z.string().min(1),
-  env: EnvTypeSchema.default('DEV'),
-  mode: ExecutionModeEnum.default('full'),
-  targetNodeId: z.string().optional(),
-  parentExecutionId: z.string().optional(),
-  confirmProd: z.boolean().optional().default(false),
-  graphOverride: WorkflowGraphSchema.optional(),
-  draftId: z.string().optional(),
-  requireApprovedDraft: z.boolean().optional().default(false),
-});
+const RunExecutionBodySchema = z
+  .object({
+    workflowId: z.string().min(1),
+    env: EnvTypeSchema.default('DEV'),
+    mode: ExecutionModeEnum.default('full'),
+    targetNodeId: z.string().optional(),
+    parentExecutionId: z.string().optional(),
+    confirmProd: z.boolean().optional().default(false),
+    graphOverride: WorkflowGraphSchema.optional(),
+    draftId: z.string().optional(),
+    requireApprovedDraft: z.boolean().optional().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      (data.mode === 'retry_failed' || data.mode === 'resume_incomplete') &&
+      (!data.parentExecutionId || !data.parentExecutionId.trim())
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['parentExecutionId'],
+        message: `parentExecutionId is required when mode is "${data.mode}"`,
+      });
+    }
+  });
 
 const PatchItemBodySchema = z.object({
   mappedPayload: z.unknown().optional(),
@@ -123,6 +136,17 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
 
   app.get('/api/executions/:id/stream', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const query = (req.query ?? {}) as { after?: string };
+    const lastEventHeader = req.headers['last-event-id'];
+    const rawAfter =
+      typeof query.after === 'string' && query.after.trim() !== ''
+        ? query.after
+        : typeof lastEventHeader === 'string'
+          ? lastEventHeader
+          : '';
+    const parsedAfter = rawAfter !== '' ? Number(rawAfter) : -1;
+    const afterIndex = Number.isInteger(parsedAfter) && parsedAfter >= 0 ? parsedAfter : -1;
+
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
@@ -130,8 +154,10 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       'X-Accel-Buffering': 'no',
     });
 
-    const writeEvent = (ev: ExecutionStreamEvent) => {
-      reply.raw.write(`data: ${JSON.stringify(ev)}\n\n`);
+    const writeEvent = (ev: ExecutionStreamEvent, eventIndex?: number) => {
+      if (reply.raw.writableEnded) return;
+      const idLine = eventIndex !== undefined ? `id: ${eventIndex}\n` : '';
+      reply.raw.write(`${idLine}data: ${JSON.stringify(ev)}\n\n`);
     };
 
     const handle = runRegistry.get(id);
@@ -140,31 +166,44 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       if (detail) {
         writeEvent({ type: 'execution:finished', execution: detail });
       }
-      reply.raw.end();
+      if (!reply.raw.writableEnded) reply.raw.end();
       return reply;
     }
 
-    for (const ev of handle.events) {
-      writeEvent(ev);
+    let sentUpTo = -1;
+    for (let idx = 0; idx < handle.events.length; idx++) {
+      sentUpTo = idx;
+      if (idx <= afterIndex) continue;
+      writeEvent(handle.events[idx], idx);
     }
 
     if (handle.finished) {
-      reply.raw.end();
+      if (!reply.raw.writableEnded) reply.raw.end();
       return reply;
     }
 
+    const heartbeat = setInterval(() => {
+      if (reply.raw.writableEnded) return;
+      reply.raw.write(': keep-alive\n\n');
+    }, 25_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      handle.emitter.off('event', onEvent);
+    };
+
     const onEvent = (ev: ExecutionStreamEvent) => {
-      writeEvent(ev);
+      sentUpTo += 1;
+      writeEvent(ev, sentUpTo);
       if (ev.type === 'execution:finished') {
-        handle.emitter.off('event', onEvent);
-        reply.raw.end();
+        cleanup();
+        if (!reply.raw.writableEnded) reply.raw.end();
       }
     };
 
     handle.emitter.on('event', onEvent);
-    req.raw.on('close', () => {
-      handle.emitter.off('event', onEvent);
-    });
+    req.raw.on('close', cleanup);
 
     return reply;
   });

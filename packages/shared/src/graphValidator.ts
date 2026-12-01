@@ -9,10 +9,12 @@ import type {
   IfConditionConfig,
   LoopConfig,
   MergeConfig,
+  NodeType,
   SetFieldsConfig,
   SqlQueryConfig,
   SwitchConfig,
 } from './types.js';
+import { analyzeLoopScopes } from './loopScope.js';
 import { isValidSqlAlias, validateReadOnlySqlQuery } from './sqlQueryUtils.js';
 import {
   analyzeUpstreamContext,
@@ -20,6 +22,21 @@ import {
   type UpstreamGraphEdge,
   type UpstreamGraphNode,
 } from './upstreamContext.js';
+
+/** Node types that cannot run inside a Loop body. */
+export const UNSUPPORTED_LOOP_BODY_NODE_TYPES = new Set<NodeType>([
+  'export_excel',
+  'excel_input',
+  'component_input',
+  'component_output',
+]);
+
+/** Node types that cannot run inside a Composite Component subgraph. */
+export const UNSUPPORTED_COMPOSITE_NODE_TYPES = new Set<NodeType>([
+  'loop',
+  'export_excel',
+  'excel_input',
+]);
 
 export interface GraphValidationIssue {
   nodeId: string;
@@ -34,7 +51,9 @@ export interface GraphValidationIssue {
     | 'missing_table'
     | 'unsafe_bulk_db'
     | 'invalid_sql'
-    | 'duplicate_sql_alias';
+    | 'duplicate_sql_alias'
+    | 'duplicate_label'
+    | 'unsupported_node_context';
   message: string;
   field?: string;
 }
@@ -183,8 +202,62 @@ export function validateWorkflowGraph(
   const issues: GraphValidationIssue[] = [];
   const liveOutputs = options?.liveNodeOutputs ?? {};
 
+  // Precompute loop body membership, composite-subgraph mode, and duplicate labels
+  const loopScopes = analyzeLoopScopes(
+    nodes.map((n) => ({ id: n.id, type: n.type, label: n.label, config: n.config })),
+    edges
+  );
+  const allLoopBodyNodeIds = new Set<string>();
+  for (const s of loopScopes) {
+    for (const bid of s.bodyNodeIds) allLoopBodyNodeIds.add(bid);
+  }
+  const isCompositeSubgraph =
+    options?.componentInputPorts !== undefined ||
+    options?.componentParamsSchema !== undefined ||
+    nodes.some((n) => n.type === 'component_input' || n.type === 'component_output');
+
+  const labelCounts = new Map<string, number>();
+  for (const n of nodes) {
+    if (n.type === 'sticky_note') continue;
+    const lbl = n.label.trim();
+    if (!lbl) continue;
+    labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+  }
+
   for (const node of nodes) {
     if (node.type === 'sticky_note' || node.disabled) continue;
+
+    // 0a. Warn on duplicate node labels (makes `$("Label")` ambiguous)
+    const trimmedLabel = node.label.trim();
+    if (trimmedLabel && (labelCounts.get(trimmedLabel) ?? 0) > 1) {
+      issues.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        severity: 'warning',
+        code: 'duplicate_label',
+        message: `ชื่อโหนด "${trimmedLabel}" ซ้ำกับโหนดอื่น ควรตั้งชื่อให้ไม่ซ้ำเพื่อไม่ให้การอ้างถึง $("${trimmedLabel}") สับสน`,
+      });
+    }
+
+    // 0b. Reject unsupported node types inside Loop body or Composite Component subgraph
+    if (allLoopBodyNodeIds.has(node.id) && UNSUPPORTED_LOOP_BODY_NODE_TYPES.has(node.type)) {
+      issues.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        severity: 'error',
+        code: 'unsupported_node_context',
+        message: `โหนดชนิด "${node.type}" ไม่รองรับการวางไว้ภายใน Loop body กรุณาย้ายออกนอก Loop (เช่น ต่อออกจากขา Done)`,
+      });
+    }
+    if (isCompositeSubgraph && UNSUPPORTED_COMPOSITE_NODE_TYPES.has(node.type)) {
+      issues.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        severity: 'error',
+        code: 'unsupported_node_context',
+        message: `โหนดชนิด "${node.type}" ไม่รองรับการวางไว้ภายใน Composite Component`,
+      });
+    }
 
     // 1. Check broken/deleted/downstream variable expressions
     const exprFields = collectNodeExpressionFields(node);

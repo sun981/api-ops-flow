@@ -70,6 +70,7 @@ import {
   sanitizeSqlAlias,
   trimJsonSample,
   SqlQueryConfigSchema,
+  UNSUPPORTED_COMPOSITE_NODE_TYPES,
   validateWorkflowGraph,
   type ActiveExecutionSnapshot,
   type CodeNodeConfig,
@@ -629,12 +630,41 @@ function graphToReactFlow(
   return { rfNodes, rfEdges };
 }
 
+function makeUniqueNodeLabel(
+  baseLabel: string,
+  existingLabels: Iterable<string>,
+  mode: 'numbered' | 'plain' | 'copy' = 'numbered'
+): string {
+  const used = new Set<string>();
+  for (const lbl of existingLabels) {
+    used.add(lbl.trim());
+  }
+  const cleanBase = baseLabel.trim() || 'Node';
+  if (mode === 'plain') {
+    if (!used.has(cleanBase)) return cleanBase;
+    let n = 2;
+    while (used.has(`${cleanBase} ${n}`)) n += 1;
+    return `${cleanBase} ${n}`;
+  }
+  if (mode === 'copy') {
+    const first = `${cleanBase} (Copy)`;
+    if (!used.has(first)) return first;
+    let n = 2;
+    while (used.has(`${cleanBase} (Copy ${n})`)) n += 1;
+    return `${cleanBase} (Copy ${n})`;
+  }
+  let n = 1;
+  while (used.has(`${cleanBase} ${n}`)) n += 1;
+  return `${cleanBase} ${n}`;
+}
+
 function reactFlowToGraph(nodes: Node<CanvasNodeData>[], edges: Edge[]): WorkflowGraph {
   const numMap = resolveNodeNumbers(
     nodes.map((n) => ({
       id: n.id,
       type: n.data.nodeType,
       position: n.position,
+      nodeNumber: n.data.nodeNumber,
     })),
     edges.map((e) => ({
       source: e.source,
@@ -820,6 +850,8 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [pendingProdRun, setPendingProdRun] = useState<PendingProdRun | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const dryRunUnsubRef = useRef<(() => void) | null>(null);
+  const dryRunSeqRef = useRef(0);
 
   // Global active tasks (MCP / Cron / Webhook / other tabs)
   const [activeTasks, setActiveTasks] = useState<ActiveExecutionSnapshot[]>([]);
@@ -969,7 +1001,15 @@ export default function App() {
         position: { x: src.position.x + 48, y: src.position.y + 48 },
         data: {
           ...src.data,
-          label: `${src.data.label} (Copy)`,
+          label: makeUniqueNodeLabel(
+            src.data.label,
+            nodesRef.current.map((n) => n.data.label),
+            'copy'
+          ),
+          nodeNumber:
+            src.data.nodeType === 'sticky_note'
+              ? undefined
+              : getNextNodeNumber(nodesRef.current.map((n) => ({ nodeNumber: n.data.nodeNumber }))),
           config: clonedCfg,
           pinnedOutput:
             src.data.pinnedOutput !== undefined
@@ -1215,7 +1255,7 @@ export default function App() {
     [nodes, edges]
   );
 
-  // Live execution-flow node numbering (#1, #2, #3...) — updates instantly on add/delete/rewire!
+  // Live execution-flow node numbering (#1, #2, #3...) — preserves persisted nodeNumber so #N never drifts!
   const nodeNumberById = useMemo(
     () =>
       resolveNodeNumbers(
@@ -1223,6 +1263,7 @@ export default function App() {
           id: n.id,
           type: n.data.nodeType,
           position: n.position,
+          nodeNumber: n.data.nodeNumber,
         })),
         edges.map((e) => ({
           source: e.source,
@@ -1301,7 +1342,8 @@ export default function App() {
           n.selected &&
           n.data.nodeType !== 'sticky_note' &&
           n.data.nodeType !== 'component_input' &&
-          n.data.nodeType !== 'component_output'
+          n.data.nodeType !== 'component_output' &&
+          !UNSUPPORTED_COMPOSITE_NODE_TYPES.has(n.data.nodeType)
       ),
     [nodes]
   );
@@ -1770,7 +1812,15 @@ export default function App() {
           position: { x: src.position.x + 60, y: src.position.y + 60 },
           data: {
             ...src.data,
-            label: `${src.data.label} (Copy)`,
+            label: makeUniqueNodeLabel(
+              src.data.label,
+              nodesRef.current.map((n) => n.data.label),
+              'copy'
+            ),
+            nodeNumber:
+              src.data.nodeType === 'sticky_note'
+                ? undefined
+                : getNextNodeNumber(nodesRef.current.map((n) => ({ nodeNumber: n.data.nodeNumber }))),
             config: structuredClone(src.data.config),
             pinnedOutput:
               src.data.pinnedOutput !== undefined
@@ -1853,6 +1903,7 @@ export default function App() {
 
     return () => {
       unsubscribeRef.current?.();
+      dryRunUnsubRef.current?.();
     };
   }, [loadWorkspaceData]);
 
@@ -2466,6 +2517,25 @@ export default function App() {
       () => {
         setIsRunning(false);
         setActiveNodeId(null);
+      },
+      (connState) => {
+        if (connState === 'reconnecting') {
+          setActiveHud((prev) => ({
+            nodeLabel: prev?.nodeLabel ?? 'Running…',
+            rowText: prev?.rowText,
+            dataPreview: 'เชื่อมต่อ stream ใหม่… (งานยังรันอยู่ที่ server)',
+            status: 'running',
+            triggerType: prev?.triggerType ?? summary.triggerType,
+          }));
+        } else if (connState === 'disconnected') {
+          setActiveHud((prev) => ({
+            nodeLabel: 'ขาดการเชื่อมต่อ stream (งานอาจยังรันอยู่ที่ server)',
+            rowText: prev?.rowText,
+            dataPreview: 'กำลังลองเชื่อมต่อใหม่… หลีกเลี่ยงการกดรันซ้ำ',
+            status: 'failed',
+            triggerType: prev?.triggerType ?? summary.triggerType,
+          }));
+        }
       }
     );
   }, []);
@@ -2778,6 +2848,9 @@ export default function App() {
 
   const handleRunDryPreview = useCallback(async () => {
     if (!activeWorkflowId) return;
+    dryRunUnsubRef.current?.();
+    dryRunUnsubRef.current = null;
+    const seq = ++dryRunSeqRef.current;
     setDryRunItems([]);
     setDryRunLoading(true);
     setShowDryRunModal(true);
@@ -2790,23 +2863,32 @@ export default function App() {
         confirmProd: false,
         graphOverride: graph,
       });
+      if (dryRunSeqRef.current !== seq) return;
       seenRunningIdsRef.current.add(summary.id);
       // Subscribe to stream and collect simulated items cleanly
       const unsub = api.subscribeExecutionStream(
         summary.id,
         (ev) => {
+          if (dryRunSeqRef.current !== seq) return;
           if (ev.type === 'item:logged') {
-            setDryRunItems((prev) => [...prev, ev.item]);
+            setDryRunItems((prev) =>
+              prev.some((item) => item.id === ev.item.id) ? prev : [...prev, ev.item]
+            );
           } else if (ev.type === 'execution:finished') {
             setDryRunLoading(false);
           }
         },
         () => {
+          if (dryRunSeqRef.current !== seq) return;
           setDryRunLoading(false);
-          unsub();
+          if (dryRunUnsubRef.current === unsub) {
+            dryRunUnsubRef.current = null;
+          }
         }
       );
+      dryRunUnsubRef.current = unsub;
     } catch (err) {
+      if (dryRunSeqRef.current !== seq) return;
       setDryRunLoading(false);
       showToast(err instanceof Error ? err.message : 'Dry-run failed');
     }
@@ -3034,7 +3116,6 @@ export default function App() {
       if (effectiveLocked) return null;
       if (!opts?.skipUndo) pushUndoSnapshot();
       const curNodes = nodesRef.current;
-      const count = curNodes.filter((n) => n.data.nodeType === type).length + 1;
       const id = `${type.split('_')[0]}_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
       const nextNum =
         type === 'sticky_note'
@@ -3047,6 +3128,14 @@ export default function App() {
       const isSection =
         type === 'sticky_note' &&
         (mergedConfig as Partial<StickyNoteConfig>).variant === 'section';
+      const existingLabels = curNodes.map((n) => n.data.label);
+      const uniqueLabel = opts?.labelOverride
+        ? makeUniqueNodeLabel(opts.labelOverride, existingLabels, 'plain')
+        : makeUniqueNodeLabel(
+            type === 'sticky_note' ? 'Note' : NODE_META[type].title,
+            existingLabels,
+            'numbered'
+          );
       const newNode: Node<CanvasNodeData> = {
         id,
         type: type === 'sticky_note' ? 'stickyNote' : 'workflowNode',
@@ -3057,9 +3146,7 @@ export default function App() {
         draggable: !effectiveLocked,
         ...(isSection ? { zIndex: -10, className: '!z-[-10] !pointer-events-none' } : {}),
         data: {
-          label:
-            opts?.labelOverride ??
-            (type === 'sticky_note' ? `Note ${count}` : `${NODE_META[type].title} ${count}`),
+          label: uniqueLabel,
           nodeNumber: nextNum,
           nodeType: type,
           config: mergedConfig,
@@ -3220,7 +3307,11 @@ export default function App() {
         },
         draggable: !effectiveLocked,
         data: {
-          label: def.name,
+          label: makeUniqueNodeLabel(
+            def.name,
+            curNodes.map((n) => n.data.label),
+            'plain'
+          ),
           nodeNumber: nextNum,
           nodeType: 'custom_node',
           customNodeDef: def,
@@ -6271,7 +6362,13 @@ export default function App() {
           workflowName={workflowName}
           items={dryRunItems}
           loading={dryRunLoading}
-          onClose={() => setShowDryRunModal(false)}
+          onClose={() => {
+            dryRunSeqRef.current += 1;
+            dryRunUnsubRef.current?.();
+            dryRunUnsubRef.current = null;
+            setDryRunLoading(false);
+            setShowDryRunModal(false);
+          }}
           onProceedRealRun={() => void requestRun('full')}
         />
 

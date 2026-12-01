@@ -125,6 +125,10 @@ export function AuditLogsPage({
           <span className="inline-flex items-center gap-1 text-emerald-400">
             <CheckCircle2 className="h-3.5 w-3.5" /> OK
           </span>
+        ) : item.status === 'stopped' ? (
+          <span className="inline-flex items-center gap-1 text-amber-400">
+            <XCircle className="h-3.5 w-3.5" /> Stopped
+          </span>
         ) : (
           <span className="inline-flex items-center gap-1 text-rose-400">
             <XCircle className="h-3.5 w-3.5" /> Failed
