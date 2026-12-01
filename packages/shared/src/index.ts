@@ -12,3 +12,4 @@ export * from './exportTables.js';
 export * from './curlParser.js';
 export * from './workflowDiff.js';
 export * from './liveSync.js';
+export * from './diffOverlay.js';
