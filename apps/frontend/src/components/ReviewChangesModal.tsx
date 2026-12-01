@@ -54,6 +54,11 @@ interface ReviewChangesModalProps {
   onWorkflowUpdated: (wf: Workflow) => void;
   onNotify?: (msg: string) => void;
   onClose: () => void;
+  /**
+   * Diff-only mode (e.g. "your unsaved edits → newer server version"): shows only the
+   * Canvas Diff tab for the single provided pseudo-draft; no evidence, decisions or approval.
+   */
+  diffOnly?: { title: string; description: string };
 }
 
 interface DiffNodeData extends Record<string, unknown> {
@@ -284,6 +289,7 @@ export function ReviewChangesModal({
   onWorkflowUpdated,
   onNotify,
   onClose,
+  diffOnly,
 }: ReviewChangesModalProps) {
   const [selectedDraftId, setSelectedDraftId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'diff' | 'evidence' | 'approve'>('diff');
@@ -466,22 +472,26 @@ export function ReviewChangesModal({
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-bold text-white">Review AI Changes — {workflowName}</h2>
-                {activeDraft && <DraftStatusBadge status={activeDraft.status} />}
-                {activeDraft && (
+                <h2 className="text-sm font-bold text-white">
+                  {diffOnly ? diffOnly.title : `Review AI Changes — ${workflowName}`}
+                </h2>
+                {activeDraft && !diffOnly && <DraftStatusBadge status={activeDraft.status} />}
+                {activeDraft && !diffOnly && (
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
                     Base v{activeDraft.baseVersionNumber} → Draft rev #{activeDraft.draftRevision}
                   </span>
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                Inspect system-verified canvas diff, zero-HTTP Reference ID payload evidence, and approval history before applying.
+                {diffOnly
+                  ? diffOnly.description
+                  : 'Inspect system-verified canvas diff, zero-HTTP Reference ID payload evidence, and approval history before applying.'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {drafts.length > 1 && (
+            {drafts.length > 1 && !diffOnly && (
               <select
                 value={activeDraft?.id ?? ''}
                 onChange={(e) => {
@@ -550,6 +560,7 @@ export function ReviewChangesModal({
 
             {/* Separated AI Summary (Unverified) vs System-Computed Diff Summary */}
             <div className="grid grid-cols-12 gap-3 border-b border-slate-800 bg-slate-950/60 px-4 py-2.5 text-xs">
+              {!diffOnly && (
               <div className="col-span-5 rounded-xl border border-fuchsia-500/30 bg-fuchsia-950/15 px-3 py-2">
                 <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300">
                   <Bot className="h-3.5 w-3.5" />
@@ -559,7 +570,8 @@ export function ReviewChangesModal({
                   {activeDraft.aiSummary || '(No summary provided by agent)'}
                 </p>
               </div>
-              <div className="col-span-7 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-cyan-950/15 px-3 py-2">
+              )}
+              <div className={`${diffOnly ? 'col-span-12' : 'col-span-7'} flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-cyan-950/15 px-3 py-2`}>
                 <div>
                   <div className="mb-1 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-cyan-300">
                     <ShieldCheck className="h-3.5 w-3.5" />
@@ -607,6 +619,8 @@ export function ReviewChangesModal({
                     <FileDiff className="h-3.5 w-3.5" />
                     Canvas Diff ({changedNodeDiffs.length})
                   </button>
+                  {!diffOnly && (
+                  <>
                   <button
                     type="button"
                     onClick={() => setActiveTab('evidence')}
@@ -631,6 +645,8 @@ export function ReviewChangesModal({
                     <ShieldCheck className="h-3.5 w-3.5" />
                     Decision & History ({activeDraft.decisions?.length ?? 0})
                   </button>
+                  </>
+                  )}
                 </div>
               </div>
             </div>

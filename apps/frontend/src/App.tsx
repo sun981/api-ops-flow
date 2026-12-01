@@ -63,6 +63,7 @@ import {
 import {
   analyzeLoopScopes,
   analyzeUpstreamContext,
+  computeWorkflowChangeDiff,
   createDefaultNodeConfig,
   getNextNodeNumber,
   resolveNodeNumbers,
@@ -98,11 +99,13 @@ import {
   type WikiShelf,
   type Workflow,
   type WorkflowChangeDraft,
+  type WorkflowDraftSnapshot,
   type WorkflowGraph,
   type WorkflowNodeComment,
 } from '@api-ops/shared';
-import { api } from './api/client';
+import { api, WorkflowConflictError } from './api/client';
 import { useWorkflowLiveSync } from './hooks/useWorkflowLiveSync';
+import { RemoteChangeBanner } from './components/RemoteChangeBanner';
 import {
   NODE_META,
   WorkflowNodeCard,
@@ -2128,13 +2131,24 @@ export default function App() {
     [effectiveLocked, pushUndoSnapshot, selectedGroupableNodes, setEdges, setNodes, showToast]
   );
 
+  const { remoteChange, setRemoteChange } = liveSync;
+
+  /**
+   * Saves the canvas with an optimistic-concurrency guard (`expectedRevision`).
+   * Returns null when nothing was saved — including a 409 conflict, in which case the
+   * remote-change banner is raised and local edits stay dirty.
+   */
   const handleSaveWorkflow = useCallback(
-    async (silent = false): Promise<Workflow | null> => {
+    async (silent = false, opts?: { force?: boolean }): Promise<Workflow | null> => {
       if (editingComponent) {
         await handleSaveEditingComponent(silent);
         return null;
       }
       if (!activeWorkflowId) return null;
+      if (remoteChange?.kind === 'deleted') {
+        showToast('This workflow was deleted — nothing to save', 'warning');
+        return null;
+      }
       setSaving(true);
       try {
         const graph = reactFlowToGraph(nodes, edges);
@@ -2143,12 +2157,28 @@ export default function App() {
           defaultEnv: activeEnv,
           isLocked,
           graph,
+          expectedRevision: knownRevisionRef.current ?? undefined,
+          force: opts?.force,
         });
         if (updated.id === activeWorkflowIdRef.current) knownRevisionRef.current = updated.revision;
         setWorkflows((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
         setDirty(false);
+        setRemoteChange(null);
         if (!silent) showToast('Workflow saved');
         return updated;
+      } catch (err) {
+        if (err instanceof WorkflowConflictError) {
+          const conflictRevision = err.current.revision;
+          // Keep the actor already reported by live sync (e.g. AI Agent); default to human.
+          setRemoteChange((prev) =>
+            prev?.kind === 'updated'
+              ? { ...prev, revision: conflictRevision }
+              : { kind: 'updated', revision: conflictRevision, actorType: 'human' }
+          );
+          showToast('Not saved — workflow changed elsewhere', 'warning');
+          return null;
+        }
+        throw err;
       } finally {
         setSaving(false);
       }
@@ -2161,10 +2191,80 @@ export default function App() {
       handleSaveEditingComponent,
       isLocked,
       nodes,
+      remoteChange,
+      setRemoteChange,
       showToast,
       workflowName,
     ]
   );
+
+  // Remote-change banner actions
+  const [remoteDiffDraft, setRemoteDiffDraft] = useState<WorkflowChangeDraft | null>(null);
+
+  const handleLoadLatestRemote = useCallback(async () => {
+    const id = activeWorkflowIdRef.current;
+    if (!id) return;
+    try {
+      const wf = await api.getWorkflow(id);
+      if (activeWorkflowIdRef.current !== id) return;
+      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? wf : w)));
+      loadWorkflowIntoCanvas(wf);
+      setRemoteChange(null);
+      showToast('Loaded latest version from server', 'info');
+    } catch (err) {
+      showToast(`Failed to load latest: ${(err as Error).message}`, 'error');
+    }
+  }, [loadWorkflowIntoCanvas, setRemoteChange, showToast]);
+
+  const handleViewRemoteDiff = useCallback(async () => {
+    const id = activeWorkflowIdRef.current;
+    if (!id) return;
+    try {
+      const server = await api.getWorkflow(id);
+      if (activeWorkflowIdRef.current !== id) return;
+      const local: WorkflowDraftSnapshot = {
+        name: workflowName.trim() || 'Untitled Workflow',
+        description: server.description,
+        defaultEnv: activeEnv,
+        graph: reactFlowToGraph(nodesRef.current, edgesRef.current),
+      };
+      const remote: WorkflowDraftSnapshot = {
+        name: server.name,
+        description: server.description,
+        defaultEnv: server.defaultEnv,
+        graph: server.graph,
+      };
+      const now = new Date().toISOString();
+      setRemoteDiffDraft({
+        id: 'local-remote-diff',
+        workflowId: id,
+        status: 'pending_review',
+        draftRevision: server.revision,
+        baseVersionNumber: knownRevisionRef.current ?? 0,
+        aiSummary: '',
+        createdBy: 'live-sync',
+        baseSnapshot: local,
+        draftSnapshot: remote,
+        currentFingerprint: '',
+        approvedFingerprint: null,
+        approvedRevision: null,
+        approvedBy: null,
+        approvedAt: null,
+        approvedWorkflowVersionId: null,
+        isApprovalValid: false,
+        invalidationReasons: [],
+        lastDecisionNote: '',
+        lastDecidedBy: null,
+        lastDecidedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        diff: computeWorkflowChangeDiff(local, remote),
+        decisions: [],
+      });
+    } catch (err) {
+      showToast(`Failed to load server version: ${(err as Error).message}`, 'error');
+    }
+  }, [activeEnv, showToast, workflowName]);
 
   const attachToExecution = useCallback((summary: ExecutionSummary) => {
     unsubscribeRef.current?.();
@@ -2554,7 +2654,13 @@ export default function App() {
 
       // Save pending changes automatically before full/test runs on current workflow
       if (!opts?.overrideWorkflowId && dirty) {
-        await handleSaveWorkflow(true);
+        const saved = await handleSaveWorkflow(true);
+        // Save conflict (or deleted workflow): never run a graph the server doesn't have.
+        if (!saved && !editingComponent) return;
+      }
+      if (!opts?.overrideWorkflowId && remoteChange?.kind === 'deleted') {
+        showToast('This workflow was deleted — cannot run it', 'warning');
+        return;
       }
 
       if (envToUse === 'PROD' && graph) {
@@ -2587,7 +2693,19 @@ export default function App() {
         graphOverride: graph,
       });
     },
-    [activeEnv, activeWorkflowId, dirty, edges, executeWorkflowNow, handleSaveWorkflow, nodes, workflowName]
+    [
+      activeEnv,
+      activeWorkflowId,
+      dirty,
+      edges,
+      editingComponent,
+      executeWorkflowNow,
+      handleSaveWorkflow,
+      nodes,
+      remoteChange,
+      showToast,
+      workflowName,
+    ]
   );
 
   runHandlerRef.current = (nodeId: string) => {
@@ -3980,7 +4098,7 @@ export default function App() {
             <>
               <button
                 type="button"
-                disabled={saving || effectiveLocked}
+                disabled={saving || effectiveLocked || remoteChange?.kind === 'deleted'}
                 onClick={() => void handleSaveWorkflow(false)}
                 className="relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-45"
               >
@@ -4133,6 +4251,21 @@ export default function App() {
           </div>
         );
       })()}
+
+      {/* Live sync: remote change while this tab has unsaved edits / is busy, or workflow deleted */}
+      {pageTab === 'canvas' && remoteChange && (
+        <RemoteChangeBanner
+          change={remoteChange}
+          onLoadLatest={() => void handleLoadLatestRemote()}
+          onViewDiff={() => void handleViewRemoteDiff()}
+          onOverwrite={() => {
+            if (window.confirm('Overwrite the newer version on the server with your edits?')) {
+              void handleSaveWorkflow(false, { force: true });
+            }
+          }}
+          onClose={() => setRemoteChange(null)}
+        />
+      )}
 
       {/* Separate AI Change Draft Review Banner (non-destructive review before applying) */}
       {pageTab === 'canvas' &&
@@ -5236,7 +5369,10 @@ export default function App() {
                       type="button"
                       title="Export Workflow JSON"
                       onClick={async () => {
-                        if (dirty) await handleSaveWorkflow(true);
+                        if (dirty) {
+                          const saved = await handleSaveWorkflow(true);
+                          if (!saved && !editingComponent) return;
+                        }
                         setShowExportModal(true);
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-sky-300 hover:border-slate-700 hover:bg-slate-800"
@@ -6035,6 +6171,23 @@ export default function App() {
             setWorkflows((prev) => prev.map((w) => (w.id === restoredWf.id ? restoredWf : w)));
             loadWorkflowIntoCanvas(restoredWf);
             showToast('Workflow rolled back cleanly');
+          }}
+        />
+
+        <ReviewChangesModal
+          open={remoteDiffDraft !== null}
+          workflowId={activeWorkflowId}
+          workflowName={workflowName}
+          drafts={remoteDiffDraft ? [remoteDiffDraft] : []}
+          canApprove={false}
+          onDraftsChanged={() => undefined}
+          onWorkflowUpdated={() => undefined}
+          onNotify={showToast}
+          onClose={() => setRemoteDiffDraft(null)}
+          diffOnly={{
+            title: `Your unsaved edits → newer server version — ${workflowName}`,
+            description:
+              'Base = your current canvas (unsaved). Draft = the version now on the server. Use Load latest or Overwrite on the banner to resolve.',
           }}
         />
 
