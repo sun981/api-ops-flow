@@ -80,6 +80,9 @@ import {
   type VariableNodeGroup,
   type WaitConfig,
   type WorkflowNodeComment,
+  buildJsonDisplayPreview,
+  JSON_DEBUG_PREVIEW_OPTIONS,
+  JSON_PREVIEW_DEFAULT_ARRAY_ITEMS,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { NODE_META } from './WorkflowNodeCard';
@@ -154,6 +157,11 @@ const INSPECTOR_WIDTH_KEY = 'api_ops_inspector_width';
 const DEFAULT_INSPECTOR_WIDTH = 440;
 const MIN_INSPECTOR_WIDTH = 360;
 const MAX_INSPECTOR_WIDTH = 760;
+
+/** Max upstream field rows rendered per group before "show more" (wide objects can yield 10k+ paths). */
+const UPSTREAM_FIELD_RENDER_CAP = 200;
+/** Pinned JSON larger than this is not loaded into the inline editor (unpin or re-pin instead). */
+const PIN_EDIT_MAX_CHARS = 5_000_000;
 
 export function NodeInspector({
   workflowId = null,
@@ -426,6 +434,33 @@ export function NodeInspector({
       .filter((g) => g.suggestions.length > 0);
   }, [upstreamAnalysis.groups, upstreamFilterId, upstreamSearch]);
 
+  // Large outputs (tens of thousands of rows) would freeze the DOM if pretty-printed in full,
+  // so the Output tab renders a bounded preview; the full JSON is available via download.
+  const displayedOutputValue = pinnedOutput !== undefined ? pinnedOutput : lastOutput;
+  const outputDisplayPreview = useMemo(
+    () =>
+      displayedOutputValue !== undefined && displayedOutputValue !== null
+        ? buildJsonDisplayPreview(displayedOutputValue)
+        : null,
+    [displayedOutputValue]
+  );
+
+  const handleDownloadFullOutput = () => {
+    if (displayedOutputValue === undefined || displayedOutputValue === null) return;
+    const blob = new Blob([JSON.stringify(displayedOutputValue, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeLabel = (label || nodeId).replace(/[^\w.-]+/g, '_').slice(0, 60);
+    a.href = url;
+    a.download = `${safeLabel || 'node'}-output.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const [upstreamRenderLimits, setUpstreamRenderLimits] = useState<Record<string, number>>({});
+
   // ------------------------------------------------------------------
   // Panel 1: Upstream Input Explorer (Draggable + Click-to-Copy)
   // ------------------------------------------------------------------
@@ -626,7 +661,9 @@ export function NodeInspector({
 
                 {!isCollapsed && (
                   <div className="divide-y divide-slate-800/40 p-1.5">
-                    {group.suggestions.map((s) => (
+                    {group.suggestions
+                      .slice(0, upstreamRenderLimits[group.id] ?? UPSTREAM_FIELD_RENDER_CAP)
+                      .map((s) => (
                       <div
                         key={s.path}
                         draggable
@@ -663,6 +700,27 @@ export function NodeInspector({
                         </span>
                       </div>
                     ))}
+                    {group.suggestions.length >
+                      (upstreamRenderLimits[group.id] ?? UPSTREAM_FIELD_RENDER_CAP) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUpstreamRenderLimits((prev) => ({
+                            ...prev,
+                            [group.id]:
+                              (prev[group.id] ?? UPSTREAM_FIELD_RENDER_CAP) + UPSTREAM_FIELD_RENDER_CAP,
+                          }))
+                        }
+                        className="w-full px-2 py-1.5 text-center text-[10px] text-indigo-300 hover:text-indigo-200"
+                      >
+                        แสดงเพิ่ม (
+                        {(
+                          group.suggestions.length -
+                          (upstreamRenderLimits[group.id] ?? UPSTREAM_FIELD_RENDER_CAP)
+                        ).toLocaleString()}{' '}
+                        field ที่เหลือ — หรือพิมพ์ค้นหาด้านบน)
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -704,7 +762,16 @@ export function NodeInspector({
                     <button
                       type="button"
                       onClick={() => {
-                        setPinDraftJson(JSON.stringify(pinnedOutput, null, 2));
+                        if (!editingPin) {
+                          const draft = JSON.stringify(pinnedOutput, null, 2);
+                          if (draft.length > PIN_EDIT_MAX_CHARS) {
+                            onNotify?.(
+                              `Pinned data is too large to edit inline (${(draft.length / 1e6).toFixed(1)} MB). Unpin and pin a smaller output instead.`
+                            );
+                            return;
+                          }
+                          setPinDraftJson(draft);
+                        }
                         setPinError(null);
                         setEditingPin((v) => !v);
                       }}
@@ -792,10 +859,35 @@ export function NodeInspector({
           )}
         </div>
 
-        {displayedOutput !== undefined && displayedOutput !== null ? (
-          <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
-            {JSON.stringify(displayedOutput, null, 2)}
-          </pre>
+        {displayedOutput !== undefined && displayedOutput !== null && outputDisplayPreview ? (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+              <span className={outputDisplayPreview.truncated ? 'text-amber-300' : 'text-slate-500'}>
+                {outputDisplayPreview.truncated
+                  ? `แสดงบางส่วน${
+                      outputDisplayPreview.rootItemCount !== null
+                        ? ` (${Math.min(JSON_PREVIEW_DEFAULT_ARRAY_ITEMS, outputDisplayPreview.rootItemCount).toLocaleString()} จาก ${outputDisplayPreview.rootItemCount.toLocaleString()} รายการ)`
+                        : outputDisplayPreview.hiddenArrayItems > 0
+                          ? ` (ซ่อนไว้ ${outputDisplayPreview.hiddenArrayItems.toLocaleString()} รายการ)`
+                          : ''
+                    } เพื่อไม่ให้หน้าค้าง — ดาวน์โหลดเพื่อดูทั้งหมด`
+                  : outputDisplayPreview.rootItemCount !== null
+                    ? `${outputDisplayPreview.rootItemCount.toLocaleString()} รายการ`
+                    : ''}
+              </span>
+              <button
+                type="button"
+                onClick={handleDownloadFullOutput}
+                title="Download the full output as JSON"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+              >
+                <Download className="h-3 w-3" /> Full JSON
+              </button>
+            </div>
+            <pre className="max-h-[70vh] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+              {outputDisplayPreview.text}
+            </pre>
+          </div>
         ) : (
           <div className="space-y-3 rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
             <div>
@@ -2882,7 +2974,7 @@ export function NodeInspector({
               cfg.rawBody ?? '{}',
               upstreamAnalysis.previewContext
             );
-            jsonPreviewText = JSON.stringify(resolved, null, 2);
+            jsonPreviewText = buildJsonDisplayPreview(resolved, JSON_DEBUG_PREVIEW_OPTIONS).text;
           } catch (err) {
             jsonPreviewErr = err instanceof Error ? err.message : 'Invalid JSON template';
           }

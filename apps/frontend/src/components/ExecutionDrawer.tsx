@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ExecutionItemLog, ExecutionSummary, NodeType, WikiHttpMethod } from '@api-ops/shared';
+import { buildJsonDisplayPreview, JSON_DEBUG_PREVIEW_OPTIONS, trimJsonSample } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor } from './SyntaxEditor';
 import { VirtualTable } from './VirtualTable';
@@ -152,14 +153,14 @@ export function ExecutionDrawer({
         {item.httpMethod} {item.requestUrl}
       </td>
       <td className="max-w-[220px] truncate px-3 py-1.5 font-mono text-[11px] text-slate-400">
-        {JSON.stringify(item.mappedPayload ?? item.requestBody)}
+        {(JSON.stringify(item.mappedPayload ?? item.requestBody) ?? '').slice(0, 300)}
       </td>
       <td className="max-w-[260px] truncate px-3 py-1.5 text-[11px]">
         {item.errorMessage ? (
           <span className="text-rose-300">{item.errorMessage}</span>
         ) : (
           <span className="font-mono text-slate-400">
-            {JSON.stringify(item.responseBody)}
+            {(JSON.stringify(item.responseBody) ?? '').slice(0, 300)}
           </span>
         )}
       </td>
@@ -569,7 +570,7 @@ export function ExecutionDrawer({
                               : '',
                           responseSampleJson:
                             resBody !== undefined && resBody !== null
-                              ? JSON.stringify(resBody, null, 2)
+                              ? JSON.stringify(trimJsonSample(resBody, { maxArrayItems: 5 }), null, 2)
                               : '',
                           source: 'network_capture',
                           content: `Captured from Execution #${execution?.id ?? ''} (HTTP ${(activeInspectStep ? activeInspectStep.httpStatus : inspectItem.httpStatus) ?? 'ERR'})`,
@@ -632,23 +633,25 @@ export function ExecutionDrawer({
                 </pre>
                 <div className="mb-1 font-semibold text-slate-300">Request Body</div>
                 <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px] text-sky-300">
-                  {JSON.stringify(
-                    (activeInspectStep ? activeInspectStep.requestBody : inspectItem.requestBody) ?? {},
-                    null,
-                    2
-                  )}
+                  {
+                    buildJsonDisplayPreview(
+                      (activeInspectStep ? activeInspectStep.requestBody : inspectItem.requestBody) ?? {},
+                      JSON_DEBUG_PREVIEW_OPTIONS
+                    ).text
+                  }
                 </pre>
               </div>
               <div>
                 <div className="mb-1 font-semibold text-slate-300">Response Body</div>
                 <pre className="max-h-[400px] overflow-auto rounded-lg bg-slate-950 p-2 font-mono text-[11px] text-emerald-300">
-                  {JSON.stringify(
-                    activeInspectStep
+                  {(() => {
+                    const body = activeInspectStep
                       ? (activeInspectStep.responseBody ?? activeInspectStep.errorMessage)
-                      : (inspectItem.responseBody ?? inspectItem.errorMessage),
-                    null,
-                    2
-                  )}
+                      : (inspectItem.responseBody ?? inspectItem.errorMessage);
+                    return body === undefined
+                      ? ''
+                      : buildJsonDisplayPreview(body, JSON_DEBUG_PREVIEW_OPTIONS).text;
+                  })()}
                 </pre>
               </div>
             </div>

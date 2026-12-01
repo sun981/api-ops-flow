@@ -22,6 +22,9 @@ import { NODE_META } from './WorkflowNodeCard';
 
 export const DRAG_EXPR_MIME = 'application/x-apiops-expr';
 
+/** Max field rows rendered per section before "show more" (wide objects can yield 10k+ paths). */
+const SECTION_RENDER_CAP = 200;
+
 interface VariablePickerPopoverProps {
   groups: VariableNodeGroup[];
   chainPath?: UpstreamChainNode[];
@@ -183,6 +186,7 @@ export function VariablePickerPopover({
   const [query, setQuery] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [sectionRenderLimits, setSectionRenderLimits] = useState<Record<string, number>>({});
   const [hoveredSuggestion, setHoveredSuggestion] = useState<VariableSuggestion | null>(null);
   const [copiedExpr, setCopiedExpr] = useState<string | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
@@ -699,10 +703,33 @@ export function VariablePickerPopover({
                                 </button>
                                 {!isCollapsed && (
                                   <div className="divide-y divide-slate-800/40 px-1 pb-1">
-                                    {sec.items.map((s) =>
-                                      renderFieldRow(s, activeGroup, {
-                                        emphasizeLeaf: Boolean(sec.isQuick),
-                                      })
+                                    {sec.items
+                                      .slice(0, sectionRenderLimits[secKey] ?? SECTION_RENDER_CAP)
+                                      .map((s) =>
+                                        renderFieldRow(s, activeGroup, {
+                                          emphasizeLeaf: Boolean(sec.isQuick),
+                                        })
+                                      )}
+                                    {sec.items.length >
+                                      (sectionRenderLimits[secKey] ?? SECTION_RENDER_CAP) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSectionRenderLimits((prev) => ({
+                                            ...prev,
+                                            [secKey]:
+                                              (prev[secKey] ?? SECTION_RENDER_CAP) + SECTION_RENDER_CAP,
+                                          }))
+                                        }
+                                        className="w-full px-2 py-1.5 text-center text-[10px] text-indigo-300 hover:text-indigo-200"
+                                      >
+                                        แสดงเพิ่ม (
+                                        {(
+                                          sec.items.length -
+                                          (sectionRenderLimits[secKey] ?? SECTION_RENDER_CAP)
+                                        ).toLocaleString()}{' '}
+                                        field ที่เหลือ — หรือพิมพ์ค้นหาด้านบน)
+                                      </button>
                                     )}
                                   </div>
                                 )}

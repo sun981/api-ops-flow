@@ -10,6 +10,15 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-01] perf | Large Output Freeze Guardrails: Output Tab, Upstream/Variable Picker & Field Mapper
+- **Problem:** Output ใหญ่ (เช่น Code node 20k แถว × 20 คอลัมน์ + object 5k keys) ทำให้หน้าเว็บค้าง: แท็บ Output `JSON.stringify(..., null, 2)` ทั้งก้อนลง `<pre>` (21.6 MB, ค้าง ~2.5 วิ), แท็บ Upstream render ทุก field (~910k DOM elements, ค้าง ~6.4 วิ), Field Mapper dry-run ทุกแถว + สร้าง `<option>` 20k ตัวทุก keystroke (~197ms/keystroke)
+- **Change:**
+  - **Shared (`jsonPreview.ts` + `jsonPreview.test.ts`):** `buildJsonDisplayPreview()` (bounded display preview + `truncated`/`rootItemCount`/`hiddenArrayItems`) และ `trimJsonSample()` (ตัดตัวอย่างแบบคง shape ไม่มี marker) — display-only
+  - **Frontend:** `NodeInspector.tsx` (Output tab preview + ปุ่ม Full JSON download, Upstream tab render cap 200/กลุ่ม + แสดงเพิ่ม, Pin edit guard >5 MB, JSON template preview), `VariablePickerPopover.tsx` (render cap 200/หมวด + แสดงเพิ่ม), `FieldMapperModal.tsx` (full dry-run debounce 300ms เมื่อ >2,000 แถว, stable `normalizedTables`, option cap 300, key diagnostics cap 30, preview payload bounded), `App.tsx` (`mapperTableCache` WeakMap ต่อ output object, Save-to-Wiki sample trim), `ExecutionDrawer.tsx` (Inspect Request/Response bounded ด้วย `JSON_DEBUG_PREVIEW_OPTIONS`, table cells ตัด 300 ตัว, Save-to-Wiki response sample trim)
+  - **Not changed (by design):** backend ยังส่ง `output` เต็มใน SSE `node:completed` และ `getExecutionDetail` — การตัดฝั่ง backend จะทำให้ข้อมูลที่ใช้กับ Mapper/Pin/Code sample ต่างจากตอน reload (ต้องมี lazy full-fetch path ก่อน); `schemaSource.sampleResponse` ยังเก็บเต็มใน graph
+  - **Verification:** `npm run build && npm run typecheck && npm run test` ผ่าน; วัดใน browser (production bundle) ก่อน/หลังด้วย Long Animation Frames: Output 2.47s → ไม่มี long frame, Upstream 6.4s → ไม่มี long frame (~6k elements), Mapper single-table ~197ms → ~35ms และ 2-port parent+child ~120ms → ~10ms ต่อ keystroke
+- **Wiki pages updated:** `architecture/frontend-canvas-and-ux.md`, `log.md`.
+
 ## [2026-12-01] feature | Realtime MCP Workflow Sync (SSE Live Events), Revision-Based Save Conflict Guard & Watch AI Overlay
 - **Problem:** เมื่อ AI Agent แก้ workflow ผ่าน MCP หน้าเว็บที่เปิดอยู่ไม่เห็นแบบ realtime (ต้องสลับ workflow/refresh เอง) และการ Save เป็น last-write-wins ทำให้งานของ agent หรือคนหายเงียบ ๆ เมื่อแก้พร้อมกัน
 - **Change:**

@@ -27,6 +27,8 @@ import {
 } from 'lucide-react';
 import {
   applyFieldMappings,
+  buildJsonDisplayPreview,
+  JSON_DEBUG_PREVIEW_OPTIONS,
   applyMultiTableFieldMappings,
   autoMatchArrayItemColumns,
   autoMatchColumns,
@@ -85,6 +87,35 @@ type SelectedTarget =
 interface ArmedSourceCol {
   portId: string;
   column: string;
+}
+
+/** Above this many source rows the full dry-run is debounced instead of running per keystroke. */
+const LARGE_DRY_RUN_ROW_THRESHOLD = 2000;
+const LARGE_DRY_RUN_DEBOUNCE_MS = 300;
+/** Max <option>s rendered in the preview row picker; the rest are reachable via the ID filter / Prev-Next. */
+const PREVIEW_OPTION_RENDER_CAP = 300;
+
+function sameMapperTables(
+  a: Record<string, MapperTableInput>,
+  b: Record<string, MapperTableInput>
+): boolean {
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== Object.keys(b).length) return false;
+  return aKeys.every((k) => {
+    const x = a[k];
+    const y = b[k];
+    return (
+      Boolean(y) &&
+      // Row objects are stable across rebuilds, but multi-port tables get a fresh concatenated
+      // array each time, so compare element pointers rather than the array itself.
+      (x.rows === y.rows ||
+        (x.rows.length === y.rows.length && x.rows.every((r, i) => r === y.rows[i]))) &&
+      x.label === y.label &&
+      x.portId === y.portId &&
+      x.columns.length === y.columns.length &&
+      x.columns.every((c, i) => c === y.columns[i])
+    );
+  });
 }
 
 const PORT_PALETTE = ['emerald', 'violet', 'sky', 'amber', 'cyan', 'fuchsia', 'indigo', 'rose'];
@@ -590,7 +621,7 @@ export function FieldMapperModal({
   );
 
   // Build normalized tables map (supports both legacy single-input and multi-port mode seamlessly)
-  const normalizedTables = useMemo<Record<string, MapperTableInput>>(() => {
+  const freshNormalizedTables = useMemo<Record<string, MapperTableInput>>(() => {
     const result: Record<string, MapperTableInput> = {};
     if (sourceTables && Object.keys(sourceTables).length > 0) {
       for (const [k, v] of Object.entries(sourceTables)) {
@@ -614,6 +645,17 @@ export function FieldMapperModal({
     }
     return result;
   }, [inputPorts, sourceColumns, sourceRows, sourceTables]);
+
+  // The parent rebuilds `sourceTables` on every canvas edit (including edits made in this
+  // modal). Keep the previous map when rows/columns/labels are unchanged so the full dry-run
+  // below does not re-run on every keystroke.
+  const stableTablesRef = useRef<Record<string, MapperTableInput> | null>(null);
+  const normalizedTables = useMemo(() => {
+    const prev = stableTablesRef.current;
+    if (prev && sameMapperTables(prev, freshNormalizedTables)) return prev;
+    stableTablesRef.current = freshNormalizedTables;
+    return freshNormalizedTables;
+  }, [freshNormalizedTables]);
 
   const orderedPortList = useMemo<Array<{ port: FieldMapperInputPort; table: MapperTableInput }>>(() => {
     const seen = new Set<string>();
@@ -670,12 +712,29 @@ export function FieldMapperModal({
     [arrayMappings]
   );
 
+  // The dry-run maps EVERY source row so diagnostics (key errors, orphans, payload count) stay
+  // exact. On large tables (~0.5s per pass at 50k rows) recomputing on every keystroke/drag
+  // makes the modal stutter, so the dry-run follows a debounced copy of the config instead.
+  const totalSourceRows = useMemo(
+    () => Object.values(normalizedTables).reduce((sum, t) => sum + t.rows.length, 0),
+    [normalizedTables]
+  );
+  const dryRunDelayMs = totalSourceRows > LARGE_DRY_RUN_ROW_THRESHOLD ? LARGE_DRY_RUN_DEBOUNCE_MS : 0;
+  const [debouncedConfig, setDebouncedConfig] = useState(config);
+  useEffect(() => {
+    if (dryRunDelayMs === 0) return;
+    const timer = setTimeout(() => setDebouncedConfig(config), dryRunDelayMs);
+    return () => clearTimeout(timer);
+  }, [config, dryRunDelayMs]);
+  const dryRunConfig = dryRunDelayMs === 0 ? config : debouncedConfig;
+  const dryRunPending = dryRunConfig !== config;
+
   const multiDryRun = useMemo(() => {
     if (isMultiTableUi) {
-      return applyMultiTableFieldMappings(normalizedTables, config);
+      return applyMultiTableFieldMappings(normalizedTables, dryRunConfig);
     }
     const sampleRows = primaryTable.rows.length > 0 ? primaryTable.rows : [{}];
-    const single = applyFieldMappings(sampleRows, config);
+    const single = applyFieldMappings(sampleRows, dryRunConfig);
     return {
       items: single.items,
       primaryRows: sampleRows,
@@ -686,7 +745,7 @@ export function FieldMapperModal({
         isMultiTable: false,
         primaryPortId,
         primaryPortLabel: primaryTable.label,
-        primaryKeyColumn: config.primaryKeyColumn ?? null,
+        primaryKeyColumn: dryRunConfig.primaryKeyColumn ?? null,
         primaryRowCount: sampleRows.length,
         payloadCount: single.results.length,
         emptyPrimaryKeys: [],
@@ -696,7 +755,7 @@ export function FieldMapperModal({
         childStats: [],
       },
     };
-  }, [config, isMultiTableUi, normalizedTables, primaryPortId, primaryTable.label, primaryTable.rows]);
+  }, [dryRunConfig, isMultiTableUi, normalizedTables, primaryPortId, primaryTable.label, primaryTable.rows]);
 
   // Filtered preview entries by Reference ID search
   const filteredPreviewEntries = useMemo(() => {
@@ -3071,8 +3130,11 @@ export function FieldMapperModal({
                   Live Preview (No API Calls)
                 </span>
                 <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] font-bold text-emerald-300">
-                  {diag.payloadCount} payload{diag.payloadCount === 1 ? '' : 's'}
+                  {diag.payloadCount.toLocaleString()} payload{diag.payloadCount === 1 ? '' : 's'}
                 </span>
+                {dryRunPending && (
+                  <span className="text-[10px] text-amber-300">กำลังอัปเดต preview…</span>
+                )}
               </div>
 
               <div className="flex items-center gap-1 text-[11px] text-slate-400">
@@ -3169,12 +3231,12 @@ export function FieldMapperModal({
 
                 {showDiagPanel === 'keys' && (
                   <>
-                    {diag.emptyPrimaryKeys.map((k, i) => (
+                    {diag.emptyPrimaryKeys.slice(0, 30).map((k, i) => (
                       <div key={`ek_${i}`} className="font-mono text-rose-300">
                         • Row {k.rowIndex + 1}: Empty primary key
                       </div>
                     ))}
-                    {diag.duplicatePrimaryKeys.map((k, i) => (
+                    {diag.duplicatePrimaryKeys.slice(0, 30).map((k, i) => (
                       <div key={`dk_${i}`} className="font-mono text-rose-300">
                         • Row {k.rowIndex + 1}: Duplicate key "{k.key}" (first at Row{' '}
                         {(k.firstSeenRowIndex ?? 0) + 1})
@@ -3222,7 +3284,17 @@ export function FieldMapperModal({
                   onChange={(e) => setPreviewRowIdx(Number(e.target.value))}
                   className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-indigo-500"
                 >
-                  {filteredPreviewEntries.map(({ res, idx }) => {
+                  {(() => {
+                    const shown = filteredPreviewEntries.slice(0, PREVIEW_OPTION_RENDER_CAP);
+                    // Always keep the currently selected row as an option so the <select> stays in sync.
+                    if (
+                      !shown.some((e) => e.idx === clampedRowIdx) &&
+                      multiDryRun.results[clampedRowIdx]
+                    ) {
+                      shown.unshift({ res: multiDryRun.results[clampedRowIdx], idx: clampedRowIdx });
+                    }
+                    return shown;
+                  })().map(({ res, idx }) => {
                     const keyLabel = res.primaryKey
                       ? res.primaryKey
                       : `Row ${idx + 1}`;
@@ -3237,6 +3309,11 @@ export function FieldMapperModal({
                       </option>
                     );
                   })}
+                  {filteredPreviewEntries.length > PREVIEW_OPTION_RENDER_CAP && (
+                    <option disabled value={-1}>
+                      … อีก {(filteredPreviewEntries.length - PREVIEW_OPTION_RENDER_CAP).toLocaleString()} แถว — ใช้ช่อง Filter ID หรือ Prev/Next
+                    </option>
+                  )}
                 </select>
               </div>
             )}
@@ -3249,7 +3326,7 @@ export function FieldMapperModal({
             )}
 
             <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-slate-800 bg-slate-900/90 p-2.5 font-mono text-[11px] leading-relaxed text-emerald-300">
-              {JSON.stringify(currentPreview?.payload ?? {}, null, 2)}
+              {buildJsonDisplayPreview(currentPreview?.payload ?? {}, JSON_DEBUG_PREVIEW_OPTIONS).text}
             </pre>
           </div>
         </div>

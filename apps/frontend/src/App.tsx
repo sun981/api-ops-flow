@@ -68,6 +68,7 @@ import {
   getNextNodeNumber,
   resolveNodeNumbers,
   sanitizeSqlAlias,
+  trimJsonSample,
   SqlQueryConfigSchema,
   validateWorkflowGraph,
   type ActiveExecutionSnapshot,
@@ -459,6 +460,10 @@ function extractMapperTableFromNode(
 
   const out = nodeOutputs[resolvedNode.id];
   if (!out || typeof out !== 'object') return { columns: [], rows: [] };
+  // Cache per output object: this runs on every canvas/config edit, and returning a fresh
+  // 20k-row array each time would force the Field Mapper to re-run its full dry-run.
+  const cached = mapperTableCache.get(out);
+  if (cached) return cached;
   const o = out as Record<string, unknown>;
   const rawArr = Array.isArray(o.rows)
     ? o.rows
@@ -485,8 +490,12 @@ function extractMapperTableFromNode(
   const cols = Array.isArray(o.columns)
     ? (o.columns as unknown[]).map(String)
     : Array.from(new Set(liveRows.slice(0, 10).flatMap((r) => Object.keys(r))));
-  return { columns: cols, rows: liveRows };
+  const result = { columns: cols, rows: liveRows };
+  mapperTableCache.set(out, result);
+  return result;
 }
+
+const mapperTableCache = new WeakMap<object, { columns: string[]; rows: Record<string, unknown>[] }>();
 
 function getDefaultTargetHandle(
   nodeType: NodeType,
@@ -6074,7 +6083,7 @@ export default function App() {
                   | undefined;
                 const resSample =
                   lastOut && lastOut.body !== undefined
-                    ? JSON.stringify(lastOut.body, null, 2)
+                    ? JSON.stringify(trimJsonSample(lastOut.body, { maxArrayItems: 5 }), null, 2)
                     : '';
                 setSaveToWikiPrefill({
                   title: selectedNode.data.label || `${method} ${cfg.path ?? '/'}`,
