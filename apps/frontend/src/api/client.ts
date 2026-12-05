@@ -807,9 +807,10 @@ export const api = {
 
   async testCode(params: {
     language: CodeLanguage;
-    mode: CodeExecutionMode;
+    mode?: CodeExecutionMode;
     code: string;
     timeoutMs?: number;
+    inputs?: Record<string, unknown>;
     items?: unknown[];
     nodes?: Record<string, unknown>;
   }): Promise<{

@@ -15,3 +15,4 @@ export * from './liveSync.js';
 export * from './diffOverlay.js';
 export * from './jsonPreview.js';
 export * from './executionSummary.js';
+export * from './codeInputs.js';

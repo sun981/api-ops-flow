@@ -134,31 +134,32 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (32 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (33 Tools at `POST /mcp`)
 
-ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)):
+ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)) ทุกผลลัพธ์ของ `tools/call` ถูก serialize แบบ compact JSON (`JSON.stringify` ไม่มี indent) และมี response size guard (`capMcpPayload`, default cap `36,000` chars พร้อม `_truncated` + `_truncationHint`):
 
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
 | `list_connections` | ดู HTTP & Database Connections (`kind`, Base URL, `headerKeys`, DB dialect/host/database) | **ไม่คืนค่า Secret / DB Password / ConnectionString** |
-| `inspect_db_schema` | ดูรายชื่อ Tables และ Columns ของ Database Connection | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
-| `fetch_schema_sample` | ยิง `GET` สกัด Target Fields (รวม `array[]` itemFields) และ Data Path | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
-| `list_custom_nodes` | ดูรายการ Code Custom Nodes และ Composite Components (กรองตาม `status` ได้) | Read-only |
+| `inspect_db_schema` | ดูรายชื่อ Tables และ Columns ของ Database Connection (ถ้าไม่ส่ง `table` และมี >20 ตารางจะคืนสรุปแบบ compact พร้อม `columnCount`/`sampleColumns`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `fetch_schema_sample` | ยิง `GET` สกัด Target Fields (รวม `array[]` itemFields) และ Data Path โดยตัด array ใน `sampleResponse` เหลือ 2 รายการพร้อม `_originalLength` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
+| `list_custom_nodes` | ดูรายการ Code Custom Nodes และ Composite Components แบบ slim metadata (`codeLength`, `subGraphNodeCount`, ตัด raw `code`/`subGraph`/`sampleInput` เว้นแต่ `includeDetails: true`) | Read-only |
+| `get_custom_node` | อ่านรายละเอียดเต็มของ Custom Node / Composite Component เดียวตาม `id` (รวม `code`, `subGraph`, `sampleInput`) | Read-only |
 | `create_custom_node_draft` | สร้าง Code Node (`JS`/`Python`) หรือ Composite Component (`kind: 'composite'`, `inputPorts`, `outputPorts`, `subGraph`, `paramsSchema`) | บังคับ `reviewStatus = 'pending_review'` |
 | `update_custom_node_draft` | แก้ไขโค้ด/สคีมา/Subgraph/Ports ของ Custom Node หรือ Component | รีเซ็ตเป็น `pending_review` เสมอ |
 | `test_custom_node` | รันทดสอบ Code Node (Sandbox) หรือ Composite Component (`DEV`/`UAT` หรือ `dryRun: true`) | Stripped env + **บล็อก `PROD`** |
 | `list_projects` | ดูรายการ Workflow Projects พร้อม `color` และ `workflowCount` | Read-only |
 | `create_project` | สร้าง Workflow Project ใหม่ (`name`, `description`, `color`) | ตรวจชื่อซ้ำ (409 error) |
 | `list_workflows` | ดูรายการ Workflow (กรองตาม `projectId` ได้) | Read-only |
-| `get_workflow` | อ่าน Workflow Graph JSON เต็ม (พร้อม `projectId`, `node.data.note` และ `nodeComments` จัดกลุ่มตาม `nodeId`) | Read-only |
-| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph (กำหนด `projectId` และ Multi-CSV `field_mapper` ได้) | บังคับ `reviewStatus = 'pending_review'` |
-| `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`) พร้อม `diagnostics` (คีย์ว่าง/ซ้ำ, orphan) | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
-| `preview_sql_query` | Preview โหนด `sql_query` ใน isolated read-only `:memory:` SQLite sandbox (รองรับ `referenceId` filter, JSON array/object parsing และ key/orphan/duplicate-output `diagnostics`) | Pure preview (**ไม่ยิง HTTP, ไม่เขียนไฟล์/DB, ไม่สร้าง Execution Log**) |
+| `get_workflow` | อ่าน Workflow Graph JSON พร้อม `nodeComments` — ค่าเริ่มต้น (`includeDataRows: false`) ตัดแถว `excel_input` (`_rowsOmitted`/`_rowCount`/`_sampleRows`) และย่อ `pinnedOutput`/`sampleResponse` ขนาดใหญ่ รองรับ `summaryOnly: true` (เฉพาะโหนด/เส้นเชื่อม/จำนวนคอมเมนต์ ไม่มี config), `draftId` (ดู Change Draft แยก), `nodeId` (เจาะดูโหนดเดียว+เส้นเชื่อม) และ `sampleRowLimit` (0–20) | Read-only (ไม่แก้ DB) |
+| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph เป็น Change Draft แยกจาก active workflow — คืนค่า `rows` ของ `excel_input` เดิมอัตโนมัติเมื่อส่ง `_rowsOmitted: true` หรือ `rows: []` (เว้นแต่ตั้ง `clearRows: true`) และลบ internal markers ก่อนคำนวณ diff | บังคับ `reviewStatus = 'pending_review'` |
+| `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`, default `limit: 5`, max `50`) พร้อม `diagnostics` ที่จำกัด array ละไม่เกิน 20 รายการพร้อม `counts` เต็ม | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
+| `preview_sql_query` | Preview โหนด `sql_query` ใน isolated read-only `:memory:` SQLite sandbox (default `limit: 5`, max `50`, `referenceId` filter, `availableReferenceIds` และ `diagnostics` จำกัด array ละ 20 พร้อม total counts) | Pure preview (**ไม่ยิง HTTP, ไม่เขียนไฟล์/DB, ไม่สร้าง Execution Log**) |
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
 | `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
 | `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |
-| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed` พร้อม step-level replay, `resume_incomplete`, `dry_run`) รองรับ `pauseOnError` + `pauseAfterFailures` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD` และ `parentExecutionId` ที่เป็น `PROD`**) |
-| `get_execution_detail` | ดูผลทุกโหนด, `itemLogs`, `steps[]` และประวัติ `patches[]` + `originalMappedPayload` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**), mask secret headers อัตโนมัติ |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed` พร้อม step-level replay, `resume_incomplete`, `dry_run`) รองรับ `pauseOnError` + `pauseAfterFailures`; คืนสรุปแบบ ultra-compact (`nodeRuns` ไม่มี `outputPreview` ยกเว้น capped `output` ของ `targetNodeId` ใน `run_to_node`; 0 error ไม่ส่ง `itemLogs`; มี error/paused ส่ง `failureSummary` + failed items สูงสุด 3 แถวแบบ deduplicated) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD` และ `parentExecutionId` ที่เป็น `PROD`**) |
+| `get_execution_detail` | ดูผล execution แบบ compact (`nodeRuns` พร้อม `outputPreview` ที่ตัดซ้ำและอ้างอิง `_total` จริง; ถ้าส่ง `nodeId` จะคืนเฉพาะโหนดนั้นพร้อม capped `output` โดยไม่ส่ง sibling previews หรือ `outputPreview` ซ้ำ; `itemLogs` แบ่งหน้าด้วย `itemFilter`/`itemLimit` 1–50/`itemOffset`, `itemFilter="none"` คืน `hasMoreItems: false`, ตัด body ยาว ~1,500 chars และ deduplicate ฟิลด์ซ้ำใน `mappedPayload`/`requestBody`/`steps[]`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**), mask secret headers อัตโนมัติ |
 | `get_failure_summary` | สรุป error แบบจัดกลุ่ม (ตามโหนดที่พัง, HTTP status, error code/field, normalized message) พร้อม `itemIds` ทั้งกลุ่มและ `sampleItems` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `wait_for_execution` | รอแบบ event-driven จนจบ, `paused`, fail ถึงเกณฑ์ `stopOnFailCount`, หรือ timeout แล้วคืนสถานะ + `failureSummary` ในคำสั่งเดียว | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `list_active_executions` | ดูรายการงานที่กำลังรัน/paused และเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |

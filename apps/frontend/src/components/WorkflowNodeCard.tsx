@@ -337,8 +337,20 @@ function getNodeSummary(
     }
     case 'code': {
       const lang = config.language === 'python' ? 'Python 3' : 'JavaScript';
-      const mode = config.mode === 'per_item' ? 'Per Item' : 'All Items';
-      return `${lang} · ${mode}`;
+      const rawInputs = Array.isArray(config.inputs)
+        ? (config.inputs as Array<{ name?: string }>)
+            .map((i) => String(i?.name ?? '').trim())
+            .filter(Boolean)
+        : [];
+      if (rawInputs.length > 0) {
+        const previewNames = rawInputs.slice(0, 3).join(', ');
+        const more = rawInputs.length > 3 ? ` +${rawInputs.length - 3}` : '';
+        return `${lang} · inputs: ${previewNames}${more}`;
+      }
+      if (config.mode === 'per_item') {
+        return `${lang} · Legacy Per-Item`;
+      }
+      return `${lang} · 0 inputs`;
     }
     case 'custom_node': {
       const name =

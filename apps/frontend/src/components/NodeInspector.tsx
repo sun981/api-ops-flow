@@ -85,13 +85,14 @@ import {
   JSON_PREVIEW_DEFAULT_ARRAY_ITEMS,
 } from '@api-ops/shared';
 import { api } from '../api/client';
-import { NODE_META } from './WorkflowNodeCard';
+import { NODE_META, type NodeRuntimeBadge } from './WorkflowNodeCard';
 import { NodeCommentsPanel } from './NodeCommentsPanel';
 import { DRAG_EXPR_MIME, VariablePickerPopover } from './VariablePickerPopover';
 import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
 import { VirtualTable } from './VirtualTable';
 import { DbOperationInspectorSection } from './DbOperationInspectorSection';
+import { CodeNodeInspectorSection } from './CodeNodePanels';
 import {
   STICKY_BADGES,
   STICKY_BADGE_KEYS,
@@ -119,6 +120,7 @@ interface NodeInspectorProps {
   validationIssues?: GraphValidationIssue[];
   config: Record<string, unknown>;
   lastOutput: unknown;
+  runtime?: NodeRuntimeBadge;
   connections: Connection[];
   customNodes: CustomNodeDefinition[];
   upstreamAnalysis: UpstreamAnalysisResult;
@@ -182,6 +184,7 @@ export function NodeInspector({
   validationIssues = [],
   config,
   lastOutput,
+  runtime,
   connections,
   customNodes,
   upstreamAnalysis,
@@ -859,8 +862,47 @@ export function NodeInspector({
           )}
         </div>
 
+        {runtime?.status === 'failed' && (
+          <div className="space-y-2 rounded-xl border border-rose-500/45 bg-rose-950/35 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-300">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                Execution Error
+                {(() => {
+                  const m = (runtime.error ?? '').match(/\(line\s+(\d+)\)/i);
+                  return m ? (
+                    <span className="rounded border border-rose-500/40 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                      บรรทัดที่ {m[1]}
+                    </span>
+                  ) : null;
+                })()}
+              </div>
+              <div className="flex items-center gap-2 text-[10px] text-rose-300/80">
+                {runtime.durationMs !== undefined && (
+                  <span className="font-mono">{runtime.durationMs}ms</span>
+                )}
+                <button
+                  type="button"
+                  onClick={onRunToNode}
+                  className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Play className="h-2.5 w-2.5" /> Run again
+                </button>
+              </div>
+            </div>
+            <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-rose-500/25 bg-slate-950/80 p-2.5 font-mono text-[11px] leading-relaxed text-rose-200">
+              {runtime.error || 'Node execution failed'}
+            </pre>
+          </div>
+        )}
+
         {displayedOutput !== undefined && displayedOutput !== null && outputDisplayPreview ? (
           <div className="space-y-1.5">
+            {runtime?.status === 'failed' && pinnedOutput === undefined && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-2.5 py-1.5 text-[10px] text-amber-200">
+                ข้อมูลด้านล่างเป็น Output จากรอบก่อนหน้า (รอบล่าสุดเกิด Error ด้านบน)
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
               <span className={outputDisplayPreview.truncated ? 'text-amber-300' : 'text-slate-500'}>
                 {outputDisplayPreview.truncated
@@ -888,7 +930,7 @@ export function NodeInspector({
               {outputDisplayPreview.text}
             </pre>
           </div>
-        ) : (
+        ) : runtime?.status === 'failed' ? null : (
           <div className="space-y-3 rounded-xl border border-dashed border-slate-700 p-6 text-center text-slate-500">
             <div>
               ยังไม่มีข้อมูลผลรัน กด <strong className="text-indigo-300">Run here</strong> เพื่อดู Output จริงของโหนดนี้
@@ -1826,59 +1868,19 @@ export function NodeInspector({
       })()}
 
       {/* 3b. CODE NODE (JS / PYTHON) */}
-      {nodeType === 'code' && (() => {
-        const cfg = config as unknown as CodeNodeConfig;
-        return (
-          <div className="space-y-3">
-            <button
-              type="button"
-              onClick={onOpenCodeEditor}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-xs font-bold text-slate-950 shadow-lg shadow-amber-900/30 transition hover:bg-amber-400"
-            >
-              <Code2 className="h-4 w-4" />
-              Open Full Code Editor & Tester
-            </button>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-[11px] text-slate-400">Language</label>
-                <select
-                  value={cfg.language ?? 'javascript'}
-                  disabled={configReadOnly}
-                  onChange={(e) => onChangeConfig({ ...cfg, language: e.target.value })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                >
-                  <option value="javascript">JavaScript (Node)</option>
-                  <option value="python">Python 3</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-slate-400">Run Mode</label>
-                <select
-                  value={cfg.mode ?? 'all_items'}
-                  disabled={configReadOnly}
-                  onChange={(e) => onChangeConfig({ ...cfg, mode: e.target.value })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                >
-                  <option value="all_items">All Items (once)</option>
-                  <option value="per_item">Per Item (loop)</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Quick Code View</label>
-              <SyntaxEditor
-                value={cfg.code ?? ''}
-                onChange={(next) => onChangeConfig({ ...cfg, code: next })}
-                language={cfg.language ?? 'javascript'}
-                readOnly={configReadOnly}
-                height="240px"
-              />
-            </div>
-          </div>
-        );
-      })()}
+      {nodeType === 'code' && (
+        <CodeNodeInspectorSection
+          key={nodeId}
+          config={config as unknown as CodeNodeConfig}
+          onChangeConfig={onChangeConfig}
+          note={note}
+          upstreamAnalysis={upstreamAnalysis}
+          onRunUpstreamNode={onRunUpstreamNode}
+          onHoverNode={onHoverNode}
+          onOpenCodeEditor={onOpenCodeEditor}
+          readOnly={configReadOnly}
+        />
+      )}
 
       {/* 3c. CUSTOM NODE */}
       {nodeType === 'custom_node' && (() => {
@@ -4822,13 +4824,20 @@ export function NodeInspector({
             onClick={() => setTab('output')}
             className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
               tab === 'output'
-                ? 'border-emerald-500 text-white'
+                ? runtime?.status === 'failed'
+                  ? 'border-rose-500 text-white'
+                  : 'border-emerald-500 text-white'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
             Output
-            {lastOutput !== undefined && lastOutput !== null && (
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            {runtime?.status === 'failed' ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+            ) : (
+              lastOutput !== undefined &&
+              lastOutput !== null && (
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              )
             )}
           </button>
           <button

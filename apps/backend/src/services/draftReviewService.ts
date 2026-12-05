@@ -17,12 +17,14 @@ import {
   FieldMapperConfigSchema,
   HttpRequestConfigSchema,
   IfConditionConfigSchema,
+  isLegacyPerItemCodeConfig,
   isMutatingDbOperation,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
   normalizeJoinKey,
   redactSecretsDeep,
+  resolveCodeInputs,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
@@ -1747,22 +1749,22 @@ export async function runDraftTracePreview(
 
         case 'code': {
           const cfg = CodeNodeConfigSchema.parse(node.data.config);
+          const { inputs: resolvedInputs } = resolveCodeInputs(cfg.inputs, evalCtx);
+          const effectiveMode = isLegacyPerItemCodeConfig(cfg) ? 'per_item' : 'all_items';
           const inputItems = extractArrayItems(primaryOut);
           const codeRes = await runUserCode({
             language: cfg.language,
-            mode: cfg.mode,
+            mode: effectiveMode,
             code: cfg.code,
             timeoutMs: Math.min(cfg.timeoutMs, 5000),
+            inputs: resolvedInputs,
             items: inputItems.length > 0 ? inputItems : primaryFlow ? [primaryFlow] : [],
             nodes: nodeOutputs,
             context: evalCtx,
           });
           const arr = Array.isArray(codeRes.result) ? codeRes.result : [codeRes.result];
           const matched = matchItemToRefId(arr, selectedRefId);
-          const out = Array.isArray(codeRes.result)
-            ? { items: arr, rows: arr, item: matched.item ?? arr[0], result: codeRes.result }
-            : { item: codeRes.result, result: codeRes.result, items: arr };
-          nodeOutputs[node.id] = out;
+          nodeOutputs[node.id] = codeRes.result ?? null;
           flowOutputs[node.id] = matched.item ?? codeRes.result;
           steps.push({
             nodeId: node.id,
@@ -2006,19 +2008,21 @@ export async function runDraftTracePreview(
                 });
               } else if (bNode.type === 'code') {
                 const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
+                const { inputs: resolvedInputs } = resolveCodeInputs(codeCfg.inputs, iterCtx);
                 const res = await runUserCode({
                   language: codeCfg.language,
                   mode: 'per_item',
                   singleItemMode: true,
                   code: codeCfg.code,
                   timeoutMs: Math.min(codeCfg.timeoutMs, 5000),
+                  inputs: resolvedInputs,
                   item: stepInput,
                   index: Math.max(0, matched.index),
                   originalRow: sampleItem as Record<string, unknown>,
                   nodes: iterCtx,
                   context: iterCtx,
                 });
-                iterOutputs[bNode.id] = { item: res.result, result: res.result };
+                iterOutputs[bNode.id] = res.result ?? null;
                 iterFlow[bNode.id] = res.result;
                 steps.push({
                   nodeId: bNode.id,

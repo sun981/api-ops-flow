@@ -280,6 +280,25 @@ export type CodeLanguage = z.infer<typeof CodeLanguageSchema>;
 export const CodeExecutionModeSchema = z.enum(['all_items', 'per_item']);
 export type CodeExecutionMode = z.infer<typeof CodeExecutionModeSchema>;
 
+export const CodeInputBindingSchema = z.object({
+  name: z.string().default(''),
+  value: z.string().default(''),
+});
+export type CodeInputBinding = z.infer<typeof CodeInputBindingSchema>;
+
+export const DEFAULT_JS_CODE = `// Read values mapped in Inputs via \`inputs.<name>\` and return any JSON object or array
+return {
+  id: String(inputs.id ?? ''),
+  name: String(inputs.name ?? '').trim(),
+};`;
+
+export const DEFAULT_PY_CODE = `# Read values mapped in Inputs via \`inputs.get("<name>")\` and return any dict or list
+return {
+    "id": str(inputs.get("id", "")),
+    "name": str(inputs.get("name", "")).strip(),
+}`;
+
+// Legacy default templates kept exported for backward compatibility
 export const DEFAULT_JS_ALL_ITEMS_CODE = `// Available: items (array), rows (alias), nodes (all upstream outputs), context
 // Tip: return an array of items to pass downstream (e.g. to Field Mapper or Loop)
 return items.map((item, index) => ({
@@ -310,11 +329,24 @@ return {
 
 export const CodeNodeConfigSchema = z.object({
   language: CodeLanguageSchema.default('javascript'),
+  inputs: z.array(CodeInputBindingSchema).default([]),
   mode: CodeExecutionModeSchema.default('all_items'),
   timeoutMs: z.number().int().min(500).max(60000).default(10000),
-  code: z.string().default(DEFAULT_JS_ALL_ITEMS_CODE),
+  code: z.string().default(DEFAULT_JS_CODE),
 });
 export type CodeNodeConfig = z.infer<typeof CodeNodeConfigSchema>;
+
+export interface CodeExecutionErrorDetails {
+  name: string;
+  message: string;
+  line?: number;
+  column?: number;
+  snippet?: string;
+  stack?: string;
+  logs: string[];
+  durationMs: number;
+  language: CodeLanguage;
+}
 
 // 3c. Custom Reusable Node & ComfyUI-Style Composite Component (Human or AI Agent via MCP)
 export const ReviewStatusSchema = z.enum(['pending_review', 'approved', 'rejected']);

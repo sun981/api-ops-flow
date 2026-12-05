@@ -480,25 +480,29 @@ function extractMapperTableFromNode(
   const cached = mapperTableCache.get(out);
   if (cached) return cached;
   const o = out as Record<string, unknown>;
-  const rawArr = Array.isArray(o.rows)
-    ? o.rows
-    : Array.isArray(o.items)
-      ? o.items
-      : Array.isArray(o.body)
-        ? o.body
-        : o.body && typeof o.body === 'object' && Array.isArray((o.body as Record<string, unknown>).items)
-          ? (o.body as { items: unknown[] }).items
-          : o.body &&
-              typeof o.body === 'object' &&
-              (o.body as Record<string, unknown>).data &&
-              typeof (o.body as Record<string, unknown>).data === 'object' &&
-              Array.isArray(((o.body as { data: Record<string, unknown> }).data).items)
-            ? ((o.body as { data: { items: unknown[] } }).data).items
-            : o.item && typeof o.item === 'object' && !Array.isArray(o.item)
-              ? [o.item]
-              : o.body && typeof o.body === 'object' && !Array.isArray(o.body)
-                ? [o.body]
-                : [];
+  const rawArr = Array.isArray(out)
+    ? out
+    : Array.isArray(o.rows)
+      ? o.rows
+      : Array.isArray(o.items)
+        ? o.items
+        : Array.isArray(o.body)
+          ? o.body
+          : o.body && typeof o.body === 'object' && Array.isArray((o.body as Record<string, unknown>).items)
+            ? (o.body as { items: unknown[] }).items
+            : o.body &&
+                typeof o.body === 'object' &&
+                (o.body as Record<string, unknown>).data &&
+                typeof (o.body as Record<string, unknown>).data === 'object' &&
+                Array.isArray(((o.body as { data: Record<string, unknown> }).data).items)
+              ? ((o.body as { data: { items: unknown[] } }).data).items
+              : o.item && typeof o.item === 'object' && !Array.isArray(o.item)
+                ? [o.item]
+                : o.body && typeof o.body === 'object' && !Array.isArray(o.body)
+                  ? [o.body]
+                  : Object.keys(o).length > 0
+                    ? [o]
+                    : [];
   const liveRows = rawArr.filter(
     (r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && !Array.isArray(r))
   );
@@ -3810,7 +3814,8 @@ export default function App() {
     const lastOut = nodeOutputs[incoming.source] as
       | { items?: unknown[]; rows?: unknown[]; item?: unknown; body?: unknown }
       | undefined;
-    if (lastOut) {
+    if (lastOut !== undefined) {
+      if (Array.isArray(lastOut)) return lastOut;
       if (Array.isArray(lastOut.items)) return lastOut.items;
       if (Array.isArray(lastOut.rows)) return lastOut.rows;
       if (lastOut.item !== undefined) return [lastOut.item];
@@ -6243,6 +6248,7 @@ export default function App() {
               validationIssues={issuesByNodeId[selectedNode.id] ?? []}
               config={selectedNode.data.config}
               lastOutput={nodeOutputs[selectedNode.id]}
+              runtime={nodeRuntime[selectedNode.id]}
               connections={connections}
               customNodes={customNodes}
               upstreamAnalysis={upstreamAnalysis}
@@ -6475,9 +6481,13 @@ export default function App() {
               );
               setDirty(true);
             }}
+            nodeLabel={codeNode.data.label}
+            nodeNote={codeNode.data.note}
             upstreamItems={codeUpstreamItems}
             upstreamNodes={nodeOutputs}
             upstreamAnalysis={codeUpstreamAnalysis}
+            onRunUpstreamNode={(nid) => runHandlerRef.current(nid)}
+            onHoverNode={setHighlightedNodeId}
             isLocked={effectiveLocked}
           />
         )}

@@ -22,11 +22,13 @@ import {
   FieldMapperConfigSchema,
   HttpRequestConfigSchema,
   IfConditionConfigSchema,
+  isLegacyPerItemCodeConfig,
   isMutatingDbOperation,
   isMutatingDbSql,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
+  resolveCodeInputs,
   resolveExpressionValue,
   resolveJsonTemplate,
   resolveNodeNumbers,
@@ -2027,12 +2029,14 @@ async function executeCompositeComponentNode(
 
       case 'code': {
         const codeCfg = CodeNodeConfigSchema.parse(sNode.data.config);
+        const { inputs: resolvedInputs } = resolveCodeInputs(codeCfg.inputs, subCtx);
         const codeRes = await runUserCode({
           language: codeCfg.language,
           mode: 'per_item',
           singleItemMode: true,
           code: codeCfg.code,
           timeoutMs: codeCfg.timeoutMs,
+          inputs: resolvedInputs,
           item: stepInput,
           index: 0,
           originalRow: options.originalRow,
@@ -2041,17 +2045,7 @@ async function executeCompositeComponentNode(
           context: subCtx,
           signal: options.signal,
         });
-        const resObj =
-          codeRes.result !== null &&
-          typeof codeRes.result === 'object' &&
-          !Array.isArray(codeRes.result)
-            ? (codeRes.result as Record<string, unknown>)
-            : {};
-        recordSubOut(
-          sNode,
-          { ...resObj, item: codeRes.result, result: codeRes.result, logs: codeRes.logs },
-          codeRes.result
-        );
+        recordSubOut(sNode, codeRes.result ?? null, codeRes.result);
         break;
       }
 
@@ -3422,6 +3416,7 @@ async function executeGraphAsync(
             }
           } else if (bNode.type === 'code') {
             const codeCfg = CodeNodeConfigSchema.parse(bNode.data.config);
+            const { inputs: resolvedInputs } = resolveCodeInputs(codeCfg.inputs, iterContext);
             try {
               const codeRes = await runUserCode({
                 language: codeCfg.language,
@@ -3429,6 +3424,7 @@ async function executeGraphAsync(
                 singleItemMode: true,
                 code: codeCfg.code,
                 timeoutMs: codeCfg.timeoutMs,
+                inputs: resolvedInputs,
                 item: stepInput,
                 index: entry.itemIndex,
                 originalRow: entry.originalRow,
@@ -3436,18 +3432,7 @@ async function executeGraphAsync(
                 context: iterContext,
                 signal,
               });
-              const resObj =
-                codeRes.result !== null &&
-                typeof codeRes.result === 'object' &&
-                !Array.isArray(codeRes.result)
-                  ? (codeRes.result as Record<string, unknown>)
-                  : {};
-              const codeOut = {
-                ...resObj,
-                item: codeRes.result,
-                result: codeRes.result,
-                logs: codeRes.logs,
-              };
+              const codeOut = codeRes.result ?? null;
               recordIterOutput(bNode, codeOut, codeRes.result);
               bumpNestedStat(bNode.id, false, codeOut);
               runRegistry.emit(executionId, {
@@ -4847,30 +4832,38 @@ async function executeGraphAsync(
 
           case 'code': {
             const cfg = CodeNodeConfigSchema.parse(node.data.config);
-            const srcObj = (primarySourceOutput ?? {}) as {
-              rows?: unknown[];
-              items?: unknown[];
-              item?: unknown;
-              originalRows?: Record<string, unknown>[];
-            };
-            const inputItems = Array.isArray(srcObj.items)
-              ? srcObj.items
-              : Array.isArray(srcObj.rows)
-                ? srcObj.rows
-                : srcObj.item !== undefined
-                  ? [srcObj.item]
-                  : primarySourceOutput !== undefined
-                    ? [primarySourceOutput]
-                    : [];
+            const { inputs: resolvedInputs } = resolveCodeInputs(cfg.inputs, nodeContext);
+            const effectiveMode = isLegacyPerItemCodeConfig(cfg) ? 'per_item' : 'all_items';
+            const srcObj =
+              primarySourceOutput && typeof primarySourceOutput === 'object' && !Array.isArray(primarySourceOutput)
+                ? (primarySourceOutput as {
+                    rows?: unknown[];
+                    items?: unknown[];
+                    item?: unknown;
+                    originalRows?: Record<string, unknown>[];
+                  })
+                : {};
+            const inputItems = Array.isArray(primarySourceOutput)
+              ? primarySourceOutput
+              : Array.isArray(srcObj.items)
+                ? srcObj.items
+                : Array.isArray(srcObj.rows)
+                  ? srcObj.rows
+                  : srcObj.item !== undefined
+                    ? [srcObj.item]
+                    : primarySourceOutput !== undefined
+                      ? [primarySourceOutput]
+                      : [];
             const origRows =
               srcObj.originalRows ??
               (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
 
             const codeRes = await runUserCode({
               language: cfg.language,
-              mode: cfg.mode,
+              mode: effectiveMode,
               code: cfg.code,
               timeoutMs: cfg.timeoutMs,
+              inputs: resolvedInputs,
               items: inputItems,
               originalRows: origRows,
               nodes: nodeOutputs,
@@ -4880,53 +4873,14 @@ async function executeGraphAsync(
 
             if (Array.isArray(codeRes.result)) {
               const arr = codeRes.result;
-              output = {
-                items: arr,
-                rows: arr,
-                originalRows: origRows.length === arr.length ? origRows : undefined,
-                logs: codeRes.logs,
-                durationMs: codeRes.durationMs,
-                language: codeRes.language,
-              };
+              output = arr;
               if (origRows.length === arr.length) {
                 nodeOriginalRows[node.id] = origRows;
               }
               itemCount = arr.length;
-            } else if (
-              codeRes.result !== null &&
-              typeof codeRes.result === 'object' &&
-              'items' in codeRes.result &&
-              Array.isArray((codeRes.result as { items: unknown[] }).items)
-            ) {
-              const obj = codeRes.result as Record<string, unknown> & { items: unknown[] };
-              output = {
-                ...obj,
-                rows: obj.items,
-                logs: codeRes.logs,
-                durationMs: codeRes.durationMs,
-                language: codeRes.language,
-              };
-              itemCount = obj.items.length;
             } else {
-              const singleList =
-                codeRes.result !== undefined && codeRes.result !== null ? [codeRes.result] : [];
-              const resObj =
-                codeRes.result !== null &&
-                typeof codeRes.result === 'object' &&
-                !Array.isArray(codeRes.result)
-                  ? (codeRes.result as Record<string, unknown>)
-                  : {};
-              output = {
-                ...resObj,
-                result: codeRes.result,
-                item: codeRes.result,
-                items: singleList,
-                rows: singleList,
-                logs: codeRes.logs,
-                durationMs: codeRes.durationMs,
-                language: codeRes.language,
-              };
-              itemCount = singleList.length;
+              output = codeRes.result ?? null;
+              itemCount = codeRes.result !== undefined && codeRes.result !== null ? 1 : 0;
             }
             break;
           }
@@ -5423,6 +5377,7 @@ async function executeGraphAsync(
           case 'export_excel': {
             const cfg = ExportExcelConfigSchema.parse(node.data.config);
             const extractUpstreamExportItems = (): unknown[] => {
+              if (Array.isArray(primarySourceOutput)) return primarySourceOutput;
               if (Array.isArray(flowInput)) return flowInput;
               if (primarySourceOutput && typeof primarySourceOutput === 'object') {
                 const src = primarySourceOutput as Record<string, unknown>;

@@ -331,7 +331,13 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
     expect(missingReasonRes.text).toMatch(/reason/i);
 
     // Guardrail check: patching an already-succeeded item MUST be rejected!
-    const detailBefore = (await callMcp('get_execution_detail', { executionId: execId })).data as {
+    const detailBefore = (
+      await callMcp('get_execution_detail', {
+        executionId: execId,
+        itemFilter: 'sample',
+        itemLimit: 5,
+      })
+    ).data as {
       execution: ExecutionDetail;
     };
     const okItem = detailBefore.execution.itemLogs.find((it) => it.status === 'success')!;
@@ -480,7 +486,11 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
       waitForCompletion: true,
     });
     expect(run1.isError).toBe(false);
-    const exec1 = (run1.data as { execution: ExecutionDetail }).execution;
+    const run1Payload = run1.data as {
+      execution: ExecutionDetail;
+      failureSummary: ExecutionFailureSummary;
+    };
+    const exec1 = run1Payload.execution;
     expect(exec1.failedCount).toBe(1);
     expect(postUsersCount).toBe(1);
     expect(putUsersCount).toBe(1);
@@ -488,9 +498,10 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
     const createdUserId = users[0].id;
 
     // Fix ONLY email first (firstName still missing) -> Run 2 fails on MISSING_FIRST_NAME, STILL must NOT duplicate POST!
+    const failedItem1Id = run1Payload.failureSummary.groups[0].itemIds[0];
     const patch1 = await callMcp('patch_execution_item', {
       executionId: exec1.id,
-      itemId: exec1.itemLogs[0].id,
+      itemId: failedItem1Id,
       setFields: { email: 'alice@corp.local' },
       reason: 'Fix invalid email format',
     });
@@ -504,18 +515,29 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
       waitForCompletion: true,
     });
     expect(run2.isError).toBe(false);
-    const exec2 = (run2.data as { execution: ExecutionDetail }).execution;
+    const run2Payload = run2.data as {
+      execution: ExecutionDetail;
+      failureSummary: ExecutionFailureSummary;
+    };
+    const exec2 = run2Payload.execution;
     expect(exec2.failedCount).toBe(1);
     expect(postUsersCount).toBe(1); // ZERO duplicate POSTs!
     expect(putUsersCount).toBe(2);
     expect(users).toHaveLength(1);
-    expect(exec2.itemLogs[0].steps?.[0].replayed).toBe(true);
-    expect(exec2.itemLogs[0].steps?.[1].ok).toBe(false);
+    const exec2DetailRes = await callMcp('get_execution_detail', {
+      executionId: exec2.id,
+      itemFilter: 'failed',
+      itemLimit: 5,
+    });
+    const exec2Detail = (exec2DetailRes.data as { execution: ExecutionDetail }).execution;
+    expect(exec2Detail.itemLogs[0].steps?.[0].replayed).toBe(true);
+    expect(exec2Detail.itemLogs[0].steps?.[1].ok).toBe(false);
 
     // Now fix firstName on Run 2 -> Run 3 (chained retry-on-retry!) MUST STILL replay POST and succeed on PUT!
+    const failedItem2Id = run2Payload.failureSummary.groups[0].itemIds[0];
     const patch2 = await callMcp('patch_execution_item', {
       executionId: exec2.id,
-      itemId: exec2.itemLogs[0].id,
+      itemId: failedItem2Id,
       setFields: { firstName: 'Alice' },
       reason: 'Fill missing firstName',
     });
@@ -539,8 +561,11 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
     expect(users[0].id).toBe(createdUserId);
     expect(users[0].email).toBe('alice@corp.local');
     expect(users[0].firstName).toBe('Alice');
-    expect(exec3.itemLogs[0].steps?.[0].replayed).toBe(true);
-    expect(exec3.itemLogs[0].steps?.[1].httpStatus).toBe(200);
+    const exec3Detail = (
+      await callMcp('get_execution_detail', { executionId: exec3.id })
+    ).data as { execution: ExecutionDetail };
+    expect(exec3Detail.execution.itemLogs[0].steps?.[0].replayed).toBe(true);
+    expect(exec3Detail.execution.itemLogs[0].steps?.[1].httpStatus).toBe(200);
   });
 
   it('AC #4: run_workflow_dev supports resume_incomplete via MCP, skips succeeded rows, and honors patched payloads', async () => {
@@ -601,16 +626,20 @@ describe('Issue #5 — MCP Run Supervision E2E', () => {
       waitForCompletion: true,
     });
     expect(run1.isError).toBe(false);
-    const exec1 = (run1.data as { execution: ExecutionDetail }).execution;
+    const run1Payload = run1.data as {
+      execution: ExecutionDetail;
+      failureSummary: ExecutionFailureSummary;
+    };
+    const exec1 = run1Payload.execution;
     expect(exec1.successCount).toBe(1);
     expect(exec1.failedCount).toBe(1);
     expect(resumePostCount).toBe(2); // A1 + A2 only
 
-    // Patch failed A2 via MCP
-    const failedA2 = exec1.itemLogs.find((it) => it.status === 'failed')!;
+    // Patch failed A2 via MCP (using itemId directly from failureSummary!)
+    const failedA2Id = run1Payload.failureSummary.groups[0].itemIds[0];
     const patchRes = await callMcp('patch_execution_item', {
       executionId: exec1.id,
-      itemId: failedA2.id,
+      itemId: failedA2Id,
       setFields: { shouldFail: false },
       reason: 'Clear failure flag on A2 before resume_incomplete',
     });

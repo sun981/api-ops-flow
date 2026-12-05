@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
@@ -27,12 +27,20 @@ import {
   WikiVerificationStatusSchema,
   WorkflowGraphSchema,
   type EnvType,
+  type ItemStatus,
   type MapperTableInput,
   type SqlTableInput,
   type WorkflowGraph,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { projects, workflows } from '../db/schema.js';
+import {
+  executionItemLogs,
+  executionNodeRuns,
+  executions,
+  projects,
+  workflowChangeDrafts,
+  workflows,
+} from '../db/schema.js';
 import {
   fetchSchemaSampleViaGet,
   listConnections,
@@ -60,6 +68,7 @@ import {
 import {
   getExecutionDetail,
   getExecutionFailureSummary,
+  listExecutionItemLogs,
   resumePausedExecution,
   runRegistry,
   startWorkflowExecution,
@@ -70,7 +79,28 @@ import { runSqlQueryPreview } from '../services/sqlQueryRunner.js';
 import { submitWorkflowChangeDraft } from '../services/draftReviewService.js';
 import { emitWorkflowEventById } from '../services/workflowEvents.js';
 import { patchExecutionItems } from '../services/executionPatchService.js';
-import { executions } from '../db/schema.js';
+import {
+  capDiagnosticArray,
+  capMcpPayload,
+  compactExecutionItemLogForMcp,
+  compactExecutionNodeRunForMcp,
+  compactFailureSummaryForMcp,
+  compactSchemaSampleResponse,
+  MCP_DB_SCHEMA_COMPACT_THRESHOLD,
+  MCP_DB_SCHEMA_SAMPLE_COLUMNS,
+  MCP_DEFAULT_MAX_RESPONSE_CHARS,
+  MCP_DEFAULT_PREVIEW_LIMIT,
+  MCP_DEFAULT_SAMPLE_ROW_LIMIT,
+  MCP_MAX_DIAGNOSTIC_ITEMS,
+  MCP_MAX_PREVIEW_LIMIT,
+  MCP_MAX_SAMPLE_ROW_LIMIT,
+  MCP_NODE_OUTPUT_ALL_MAX_CHARS,
+  MCP_NODE_OUTPUT_SINGLE_MAX_CHARS,
+  restoreWorkflowGraphFromActive,
+  sanitizeWorkflowGraphForMcp,
+  sanitizeWorkflowNodeForMcp,
+  truncateStringWithNote,
+} from './mcpContextHelpers.js';
 import {
   createWikiPage,
   createWikiShelf,
@@ -102,13 +132,13 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'inspect_db_schema',
     description:
-      'Introspect database tables and columns on DEV or UAT ONLY (PROD is blocked for MCP) using a Database connection ID from list_connections.',
+      'Introspect database tables and columns on DEV or UAT ONLY (PROD is blocked for MCP) using a Database connection ID from list_connections. When table is omitted and >20 tables exist, returns compact table summaries; pass table="<name>" for full column details.',
     inputSchema: {
       type: 'object',
       properties: {
         connectionId: { type: 'string', description: 'Database Connection ID from list_connections' },
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
-        table: { type: 'string', description: 'Optional specific table name to inspect' },
+        table: { type: 'string', description: 'Optional specific table name to inspect in full' },
       },
       required: ['connectionId'],
     },
@@ -116,7 +146,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'fetch_schema_sample',
     description:
-      'Safely execute a GET request against DEV or UAT to discover real API target fields and JSON data paths (PROD is blocked for MCP).',
+      'Safely execute a GET request against DEV or UAT to discover real API target fields and JSON data paths (PROD is blocked for MCP). sampleResponse arrays are trimmed to 2 items for context efficiency.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,12 +160,30 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'list_custom_nodes',
-    description: 'List all reusable Custom Nodes (approved and pending_review drafts).',
+    description:
+      'List reusable Custom Nodes (approved and pending_review drafts). Returns slim metadata by default (omitting raw code, subGraph, and sampleInput); call get_custom_node(id) or pass includeDetails=true to inspect full code/subGraph.',
     inputSchema: {
       type: 'object',
       properties: {
         status: { type: 'string', enum: ['pending_review', 'approved', 'rejected'] },
+        includeDetails: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, include full code, subGraph, and sampleInput (default false)',
+        },
       },
+    },
+  },
+  {
+    name: 'get_custom_node',
+    description:
+      'Get full details of a single Custom Node or Composite Component by ID (including full code, subGraph, paramsSchema, ports, and sampleInput).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Custom Node ID from list_custom_nodes' },
+      },
+      required: ['id'],
     },
   },
   {
@@ -273,17 +321,44 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_workflow',
     description:
-      'Get full Workflow Graph JSON (nodes & edges, including per-node data.note) AND threaded nodeComments grouped by nodeId for full human/agent context.',
+      'Get Workflow Graph JSON (nodes & edges, including per-node data.note) AND threaded nodeComments grouped by nodeId. By default (includeDataRows=false), excel_input rows are omitted (returning _rowsOmitted, _rowCount, _sampleRows) and large pinnedOutput/sampleResponse fields are summarized to save context; pass summaryOnly=true to survey nodes/edges/comment counts without config blobs, nodeId to inspect a single node + its edges, draftId to inspect a specific change draft, or includeDataRows=true for raw rows.',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'string' } },
+      properties: {
+        id: { type: 'string' },
+        draftId: {
+          type: 'string',
+          description:
+            'Optional change draft ID (must belong to workflow id) to inspect that draft graph instead of the active workflow',
+        },
+        summaryOnly: {
+          type: 'boolean',
+          default: false,
+          description:
+            'If true, return workflow metadata, slim nodes ([{ id, type, label, note, disabled }]), edges, and nodeCommentCounts with zero node config blobs',
+        },
+        nodeId: {
+          type: 'string',
+          description: 'Optional node ID to return only that single node in detail plus incoming/outgoing edges',
+        },
+        includeDataRows: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, include full excel_input rows and unsummarized pinnedOutput/sampleResponse (default false)',
+        },
+        sampleRowLimit: {
+          type: 'number',
+          default: 3,
+          description: 'Number of _sampleRows included per excel_input when includeDataRows=false (0-20, default 3)',
+        },
+      },
       required: ['id'],
     },
   },
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
+      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. When updating (id provided), existing excel_input rows are automatically preserved if _rowsOmitted=true or rows is empty (unless clearRows=true is explicitly set on the excel_input config). BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Code nodes (type="code"): declare explicit config.inputs: [{ name, value: "{{...}}" }] for every upstream value (e.g. inside a loop bind [{ name: "id", value: "{{loop.item.id}}" }, { name: "name", value: "{{loop.item.name}}" }]; for top-level batch/aggregate bind [{ name: "rows", value: "{{excel_1.rows}}" }]), read them via inputs.<name> (JS) or inputs.get("<name>") (Python), and return a plain JSON object or array directly (no n8n { json: ... } wrappers or redundant loops; leave inputs: [] only for self-contained generators). Always write a short node.data.note stating fields read and returned. For Loop/If/Merge nodes: wire loop-body edges with sourceHandle="item" and post-loop edges with sourceHandle="done"; if_condition uses sourceHandle="true"|"false" and conditions[].operator in eq|neq|gt|gte|lt|lte|contains|not_contains|is_empty|is_not_empty|in_range; to pass per-iteration code/transform outputs to a post-loop node, end the loop body with a merge node (config: { mode: "collect", includeOriginalRow: false, extraFields: [{ key: "...", expression: "{{code_id.field}}" }] }) and read {{loop_id.items}} after "done" (each entry has .extra; iterations skipped by if_condition have extra: {}, so filter non-empty .extra). For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -331,7 +406,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'preview_field_mapper',
     description:
-      'Pure zero-HTTP preview of a field_mapper node (including Multi-CSV joins by Reference ID) without creating an execution log or calling any external API. Returns assembled JSON payloads (optionally filtered to a single referenceId), key/orphan diagnostics (emptyPrimaryKeys, duplicatePrimaryKeys, orphanChildRows, parentsWithoutChildren), fatalKeyErrors, and validationErrors.',
+      'Pure zero-HTTP preview of a field_mapper node (including Multi-CSV joins by Reference ID) without creating an execution log or calling any external API. Returns up to limit payloads (default 5, max 50) or a single referenceId, plus capped diagnostics (max 20 per array with total counts), fatalKeyErrors, and validationErrors.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -346,8 +421,8 @@ export const MCP_TOOLS_CATALOG = [
         },
         limit: {
           type: 'number',
-          default: 20,
-          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-100)',
+          default: 5,
+          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-50, default 5)',
         },
       },
       required: ['workflowId'],
@@ -356,7 +431,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'preview_sql_query',
     description:
-      'Pure zero-HTTP preview of a sql_query node in an isolated read-only in-memory SQLite sandbox without creating an execution log or calling any external API. Returns assembled JSON payloads (with JSON arrays/objects parsed as real JSON, optionally filtered to a single referenceId), key/orphan/duplicate-output diagnostics, and fatalKeyErrors.',
+      'Pure zero-HTTP preview of a sql_query node in an isolated read-only in-memory SQLite sandbox without creating an execution log or calling any external API. Returns up to limit payloads (default 5, max 50) or a single referenceId, plus capped availableReferenceIds & diagnostics (max 20 per array with total counts) and fatalKeyErrors.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -371,8 +446,8 @@ export const MCP_TOOLS_CATALOG = [
         },
         limit: {
           type: 'number',
-          default: 20,
-          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-100)',
+          default: 5,
+          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-50, default 5)',
         },
       },
       required: ['workflowId'],
@@ -381,7 +456,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'run_workflow_dev',
     description:
-      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked, including PROD parentExecutionId). Supports modes: run_to_node, test_first_row, full, retry_failed (replays leading succeeded HTTP/DB steps before the failing node to avoid duplicate POSTs), resume_incomplete (skips already-succeeded rows across ancestor runs), dry_run (zero HTTP calls). Optional pauseOnError=true pauses the execution in-place when failures occur so you can inspect, patch payloads, and call resume_execution. Waits for completion/pause by default.',
+      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked, including PROD parentExecutionId). Supports modes: run_to_node, test_first_row, full, retry_failed (replays leading succeeded HTTP/DB steps before the failing node to avoid duplicate POSTs), resume_incomplete (skips already-succeeded rows across ancestor runs), dry_run (zero HTTP calls). Optional pauseOnError=true pauses in-place when failures occur. Waits by default and returns an ultra-compact summary (slim nodeRuns without outputPreview; omits itemLogs when 0 failures, or includes failureSummary + up to 3 compact failed items when paused/failed); drill into specific nodes/items via get_execution_detail.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -419,11 +494,38 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_execution_detail',
     description:
-      'Inspect the full result of a DEV/UAT workflow execution (PROD is blocked) including every node output, item-level HTTP/DB logs (API key headers masked), multi-step timeline (steps[]), and permanent payload patch audit history (patches[] + originalMappedPayload). For large runs with many rows, prefer get_failure_summary first to save tokens.',
+      'Inspect a compact result of a DEV/UAT workflow execution (PROD is blocked). Returns compact nodeRuns (outputPreview; omit huge outputs by default) and bounded, deduplicated itemLogs (default: up to 5 failed items, or up to 5 sample items if 0 failed; huge bodies truncated; API headers masked). Pass nodeId to return ONLY that single node with its capped output (no sibling previews), or itemFilter/itemLimit/itemOffset to paginate itemLogs. For grouped error analysis on large runs, prefer get_failure_summary.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
+        nodeId: {
+          type: 'string',
+          description:
+            'Optional node ID to return ONLY that single node in nodeRuns with its capped output (omitting sibling previews; also defaults itemFilter to "none" unless explicitly set)',
+        },
+        includeNodeOutputs: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, include capped outputs for all nodeRuns (default false)',
+        },
+        itemFilter: {
+          type: 'string',
+          enum: ['none', 'failed', 'sample', 'all'],
+          default: 'failed',
+          description:
+            'Which itemLogs to return: "failed" (default when nodeId is omitted; falls back to sample items if 0 failed), "sample", "all" (paginated), or "none" (default when nodeId is specified)',
+        },
+        itemLimit: {
+          type: 'number',
+          default: 5,
+          description: 'Maximum itemLogs returned (1-50, default 5)',
+        },
+        itemOffset: {
+          type: 'number',
+          default: 0,
+          description: 'Offset for paginating itemLogs (default 0)',
+        },
       },
       required: ['executionId'],
     },
@@ -767,6 +869,189 @@ export const MCP_TOOLS_CATALOG = [
   },
 ];
 
+type McpExecutionItemFilter = 'none' | 'failed' | 'sample' | 'all';
+
+async function buildCompactExecutionForMcp(
+  ctx: DbContext,
+  executionId: string,
+  options: {
+    nodeId?: string;
+    includeNodeOutputs?: boolean;
+    /** When true (run_workflow_dev), omit outputPreview on non-target nodeRuns. */
+    slimNodeRuns?: boolean;
+    /** When true (get_execution_detail with nodeId), return ONLY the target node in nodeRuns. */
+    singleNodeOnly?: boolean;
+    itemFilter?: McpExecutionItemFilter;
+    itemLimit?: number;
+    itemOffset?: number;
+  } = {}
+): Promise<Record<string, unknown> | null> {
+  const base = await getExecutionDetail(ctx, executionId, { items: 'none', outputs: 'none' });
+  if (!base) return null;
+  if (base.env === 'PROD') {
+    throw new Error('MCP security guardrail: Cannot inspect PROD executions via MCP.');
+  }
+
+  const requestedNodeId = options.nodeId?.trim() || undefined;
+  const includeNodeOutputs = options.includeNodeOutputs === true;
+  const slimNodeRuns = options.slimNodeRuns === true;
+  const singleNodeOnly = options.singleNodeOnly === true && Boolean(requestedNodeId);
+
+  // Targeted node output query ONLY when requested (never load unused huge output blobs)
+  const outputByNodeId = new Map<string, unknown>();
+  if (includeNodeOutputs || requestedNodeId) {
+    const outRows = includeNodeOutputs
+      ? await ctx.db
+          .select({
+            nodeId: executionNodeRuns.nodeId,
+            outputJson: executionNodeRuns.outputJson,
+          })
+          .from(executionNodeRuns)
+          .where(eq(executionNodeRuns.executionId, executionId))
+          .all()
+      : await ctx.db
+          .select({
+            nodeId: executionNodeRuns.nodeId,
+            outputJson: executionNodeRuns.outputJson,
+          })
+          .from(executionNodeRuns)
+          .where(
+            and(
+              eq(executionNodeRuns.executionId, executionId),
+              eq(executionNodeRuns.nodeId, requestedNodeId!)
+            )
+          )
+          .all();
+    for (const r of outRows) {
+      outputByNodeId.set(r.nodeId, r.outputJson ? JSON.parse(r.outputJson) : null);
+    }
+  }
+
+  const maxOutputChars = includeNodeOutputs
+    ? MCP_NODE_OUTPUT_ALL_MAX_CHARS
+    : MCP_NODE_OUTPUT_SINGLE_MAX_CHARS;
+  const sourceNodeRuns = singleNodeOnly
+    ? base.nodeRuns.filter((nr) => nr.nodeId === requestedNodeId)
+    : base.nodeRuns;
+  const compactNodeRuns = sourceNodeRuns.map((nr) => {
+    const includeThis =
+      includeNodeOutputs || (Boolean(requestedNodeId) && nr.nodeId === requestedNodeId);
+    return compactExecutionNodeRunForMcp(
+      {
+        ...nr,
+        output: includeThis ? (outputByNodeId.get(nr.nodeId) ?? null) : null,
+      },
+      {
+        includeOutput: includeThis,
+        maxOutputChars,
+        slim: slimNodeRuns,
+      }
+    );
+  });
+
+  // Bounded item logs via indexed SQL pagination
+  const itemLimit = Math.min(50, Math.max(1, Math.floor(options.itemLimit ?? 5)));
+  const itemOffset = Math.max(0, Math.floor(options.itemOffset ?? 0));
+  const explicitFilter = options.itemFilter;
+
+  let appliedFilter: McpExecutionItemFilter = explicitFilter ?? 'failed';
+  let compactItems: Record<string, unknown>[] = [];
+  let totalAll = 0;
+  let matchingTotal = 0;
+  let statusCounts: Partial<Record<ItemStatus, number>> = {};
+
+  if (explicitFilter === 'none') {
+    const countRows = await ctx.db
+      .select({ status: executionItemLogs.status, n: sql<number>`count(*)` })
+      .from(executionItemLogs)
+      .where(eq(executionItemLogs.executionId, executionId))
+      .groupBy(executionItemLogs.status)
+      .all();
+    for (const c of countRows) {
+      const n = Number(c.n) || 0;
+      statusCounts[c.status as ItemStatus] = n;
+      totalAll += n;
+    }
+    matchingTotal = 0;
+    compactItems = [];
+  } else if (explicitFilter === 'sample' || explicitFilter === 'all') {
+    const page = await listExecutionItemLogs(ctx, executionId, {
+      offset: itemOffset,
+      limit: itemLimit,
+    });
+    if (page) {
+      totalAll = page.totalAll;
+      matchingTotal = page.total;
+      statusCounts = page.statusCounts;
+      compactItems = page.items.map(compactExecutionItemLogForMcp);
+    }
+  } else if (explicitFilter === 'failed') {
+    const page = await listExecutionItemLogs(ctx, executionId, {
+      status: 'failed',
+      offset: itemOffset,
+      limit: itemLimit,
+    });
+    if (page) {
+      totalAll = page.totalAll;
+      matchingTotal = page.total;
+      statusCounts = page.statusCounts;
+      compactItems = page.items.map(compactExecutionItemLogForMcp);
+    }
+  } else {
+    // Default ("failed", or if 0 failed, up to itemLimit sample items)
+    const failedPage = await listExecutionItemLogs(ctx, executionId, {
+      status: 'failed',
+      offset: itemOffset,
+      limit: itemLimit,
+    });
+    if (failedPage) {
+      totalAll = failedPage.totalAll;
+      statusCounts = failedPage.statusCounts;
+      if ((failedPage.statusCounts.failed ?? 0) > 0) {
+        appliedFilter = 'failed';
+        matchingTotal = failedPage.total;
+        compactItems = failedPage.items.map(compactExecutionItemLogForMcp);
+      } else if (failedPage.totalAll > 0) {
+        const samplePage = await listExecutionItemLogs(ctx, executionId, {
+          offset: itemOffset,
+          limit: itemLimit,
+        });
+        appliedFilter = 'sample';
+        matchingTotal = samplePage?.total ?? 0;
+        compactItems = (samplePage?.items ?? []).map(compactExecutionItemLogForMcp);
+      } else {
+        appliedFilter = 'failed';
+        matchingTotal = 0;
+        compactItems = [];
+      }
+    }
+  }
+
+  const hasMoreItems =
+    appliedFilter === 'none'
+      ? false
+      : itemOffset + compactItems.length < matchingTotal;
+
+  const { itemLogsOmitted: _io, nodeOutputsOmitted: _no, ...execHeader } = base;
+  return {
+    ...execHeader,
+    nodeRuns: compactNodeRuns,
+    ...(singleNodeOnly ? { totalNodeRuns: base.nodeRuns.length } : {}),
+    itemLogs: compactItems,
+    nodeOutputsOmitted: !includeNodeOutputs && !singleNodeOnly,
+    ...(requestedNodeId ? { outputIncludedForNodeId: requestedNodeId } : {}),
+    ...(appliedFilter === 'none' ? { itemLogsOmitted: true } : {}),
+    itemFilter: appliedFilter,
+    itemOffset,
+    itemLimit,
+    totalItemLogs: totalAll,
+    filteredItemLogs: matchingTotal,
+    returnedItemLogs: compactItems.length,
+    hasMoreItems,
+    itemStatusCounts: statusCounts,
+  };
+}
+
 async function executeMcpTool(
   ctx: DbContext,
   toolName: string,
@@ -812,11 +1097,40 @@ async function executeMcpTool(
       const connectionId = String(args.connectionId ?? '').trim();
       if (!connectionId) throw new Error('connectionId is required');
       const { dbConfig } = await resolveDbConnectionForExecution(ctx, connectionId, env);
-      return await introspectDatabaseSchema(
-        dbConfig,
-        ctx.dataDir,
-        typeof args.table === 'string' && args.table.trim() ? args.table.trim() : undefined
-      );
+      const tableFilter =
+        typeof args.table === 'string' && args.table.trim() ? args.table.trim() : undefined;
+      const schemaRes = await introspectDatabaseSchema(dbConfig, ctx.dataDir, tableFilter);
+
+      if (!tableFilter && schemaRes.tables.length > MCP_DB_SCHEMA_COMPACT_THRESHOLD) {
+        return {
+          dialect: schemaRes.dialect,
+          durationMs: schemaRes.durationMs,
+          compactMode: true,
+          tableCount: schemaRes.tables.length,
+          tables: schemaRes.tables.map((t) => {
+            const dotIdx = t.name.indexOf('.');
+            const schema =
+              dotIdx > 0
+                ? t.name.slice(0, dotIdx)
+                : schemaRes.dialect === 'postgres'
+                  ? 'public'
+                  : schemaRes.dialect === 'mssql'
+                    ? 'dbo'
+                    : null;
+            return {
+              name: t.name,
+              schema,
+              columnCount: t.columns.length,
+              sampleColumns: t.columns.slice(0, MCP_DB_SCHEMA_SAMPLE_COLUMNS).map((c) => c.name),
+              ...(t.columns.length > MCP_DB_SCHEMA_SAMPLE_COLUMNS
+                ? { moreColumns: t.columns.length - MCP_DB_SCHEMA_SAMPLE_COLUMNS }
+                : {}),
+            };
+          }),
+          hint: `Returned compact summaries for ${schemaRes.tables.length} tables. Pass table="<table_name>" to inspect full column definitions for a specific table.`,
+        };
+      }
+      return schemaRes;
     }
 
     case 'fetch_schema_sample': {
@@ -830,6 +1144,7 @@ async function executeMcpTool(
         path: String(args.path ?? ''),
         dataPath: typeof args.dataPath === 'string' ? args.dataPath : undefined,
       });
+      const compactedSample = compactSchemaSampleResponse(res.sampleResponse);
       return {
         url: res.url,
         httpStatus: res.httpStatus,
@@ -837,7 +1152,8 @@ async function executeMcpTool(
         dataPath: res.dataPath,
         candidatePaths: res.candidatePaths,
         targetFields: res.targetFields,
-        sampleResponse: res.sampleResponse,
+        sampleResponse: compactedSample.value,
+        ...(compactedSample.truncated ? { sampleResponseTruncated: true } : {}),
       };
     }
 
@@ -846,8 +1162,37 @@ async function executeMcpTool(
         typeof args.status === 'string'
           ? (args.status as 'pending_review' | 'approved' | 'rejected')
           : undefined;
+      const includeDetails = args.includeDetails === true;
       const items = await listCustomNodes(ctx, status);
-      return { items };
+      if (includeDetails) {
+        return { items };
+      }
+      return {
+        items: items.map((n) => ({
+          id: n.id,
+          name: n.name,
+          description: n.description,
+          kind: n.kind,
+          category: n.category,
+          language: n.language,
+          mode: n.mode,
+          paramsSchema: n.paramsSchema,
+          inputPorts: n.inputPorts,
+          outputPorts: n.outputPorts,
+          reviewStatus: n.reviewStatus,
+          updatedAt: n.updatedAt,
+          codeLength: n.code ? n.code.length : 0,
+          subGraphNodeCount: n.subGraph?.nodes?.length ?? 0,
+        })),
+      };
+    }
+
+    case 'get_custom_node': {
+      const id = String(args.id ?? '').trim();
+      if (!id) throw new Error('id is required');
+      const item = await getCustomNodeById(ctx, id);
+      if (!item) throw new Error(`Custom node "${id}" not found`);
+      return { item };
     }
 
     case 'create_custom_node_draft': {
@@ -1039,25 +1384,145 @@ async function executeMcpTool(
     }
 
     case 'get_workflow': {
-      const id = String(args.id ?? '');
+      const id = String(args.id ?? '').trim();
+      if (!id) throw new Error('id is required');
       const row = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
       if (!row) throw new Error(`Workflow "${id}" not found`);
-      const comments = await listWorkflowNodeComments(ctx, id);
+
+      const requestedDraftId =
+        typeof args.draftId === 'string' && args.draftId.trim() ? args.draftId.trim() : undefined;
+      const summaryOnly = args.summaryOnly === true;
+      const requestedNodeId =
+        typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined;
+      const includeDataRows = args.includeDataRows === true;
+      const rawSampleLimit =
+        typeof args.sampleRowLimit === 'number' && Number.isFinite(args.sampleRowLimit)
+          ? Math.floor(args.sampleRowLimit)
+          : MCP_DEFAULT_SAMPLE_ROW_LIMIT;
+      const sampleRowLimit = Math.max(0, Math.min(MCP_MAX_SAMPLE_ROW_LIMIT, rawSampleLimit));
+
+      let wfName = row.name;
+      let wfDescription = row.description;
+      let wfDefaultEnv = row.defaultEnv;
+      let fullGraph = JSON.parse(row.graphJson) as WorkflowGraph;
+      let draftMeta: Record<string, unknown> = {};
+
+      if (requestedDraftId) {
+        const draftRow = await ctx.db
+          .select()
+          .from(workflowChangeDrafts)
+          .where(eq(workflowChangeDrafts.id, requestedDraftId))
+          .get();
+        if (!draftRow || draftRow.workflowId !== id) {
+          throw new Error(`Draft "${requestedDraftId}" not found for workflow "${id}"`);
+        }
+        const snap = JSON.parse(draftRow.draftSnapshotJson) as {
+          name?: string;
+          description?: string;
+          defaultEnv?: string;
+          graph: WorkflowGraph;
+        };
+        wfName = snap.name ?? row.name;
+        wfDescription = snap.description ?? row.description;
+        wfDefaultEnv = snap.defaultEnv ?? row.defaultEnv;
+        fullGraph = snap.graph;
+        draftMeta = {
+          draftId: draftRow.id,
+          draftRevision: draftRow.draftRevision,
+          draftStatus: draftRow.status,
+          aiSummary: draftRow.aiSummary,
+        };
+      }
+
+      const comments = await listWorkflowNodeComments(ctx, id, requestedNodeId);
       const nodeComments: Record<string, typeof comments> = {};
       for (const c of comments) {
         if (!nodeComments[c.nodeId]) nodeComments[c.nodeId] = [];
         nodeComments[c.nodeId].push(c);
       }
+
+      if (requestedNodeId) {
+        const targetNode = fullGraph.nodes.find((n) => n.id === requestedNodeId);
+        if (!targetNode) {
+          throw new Error(
+            requestedDraftId
+              ? `Node "${requestedNodeId}" not found in draft "${requestedDraftId}" of workflow "${id}"`
+              : `Node "${requestedNodeId}" not found in workflow "${id}"`
+          );
+        }
+        const sanitizedNode = sanitizeWorkflowNodeForMcp(targetNode, {
+          includeDataRows,
+          sampleRowLimit,
+        });
+        const incomingEdges = fullGraph.edges.filter((e) => e.target === requestedNodeId);
+        const outgoingEdges = fullGraph.edges.filter((e) => e.source === requestedNodeId);
+        return {
+          id: row.id,
+          name: wfName,
+          description: wfDescription,
+          projectId: row.projectId ?? null,
+          defaultEnv: wfDefaultEnv,
+          reviewStatus: row.reviewStatus,
+          reviewNote: row.reviewNote,
+          createdBy: row.createdBy,
+          ...draftMeta,
+          nodeId: requestedNodeId,
+          node: sanitizedNode,
+          incomingEdges,
+          outgoingEdges,
+          totalNodes: fullGraph.nodes.length,
+          totalEdges: fullGraph.edges.length,
+          nodeComments,
+        };
+      }
+
+      if (summaryOnly) {
+        const nodeCommentCounts: Record<string, number> = {};
+        for (const [nid, list] of Object.entries(nodeComments)) {
+          nodeCommentCounts[nid] = list.length;
+        }
+        return {
+          id: row.id,
+          name: wfName,
+          description: wfDescription,
+          projectId: row.projectId ?? null,
+          defaultEnv: wfDefaultEnv,
+          reviewStatus: row.reviewStatus,
+          reviewNote: row.reviewNote,
+          createdBy: row.createdBy,
+          ...draftMeta,
+          summaryOnly: true,
+          nodes: fullGraph.nodes.map((n) => ({
+            id: n.id,
+            type: n.type,
+            label: n.data.label,
+            note: n.data.note ? truncateStringWithNote(n.data.note, 300) : '',
+            disabled: Boolean(n.data.disabled),
+          })),
+          edges: fullGraph.edges,
+          nodeCommentCounts,
+          hint: requestedDraftId
+            ? `Pass nodeId="<id>" with draftId="${requestedDraftId}" to inspect a specific node config.`
+            : 'Pass nodeId="<id>" to inspect a specific node config in detail.',
+        };
+      }
+
+      const sanitizedGraph = sanitizeWorkflowGraphForMcp(fullGraph, {
+        includeDataRows,
+        sampleRowLimit,
+      });
+
       return {
         id: row.id,
-        name: row.name,
-        description: row.description,
+        name: wfName,
+        description: wfDescription,
         projectId: row.projectId ?? null,
-        defaultEnv: row.defaultEnv,
+        defaultEnv: wfDefaultEnv,
         reviewStatus: row.reviewStatus,
         reviewNote: row.reviewNote,
         createdBy: row.createdBy,
-        graph: JSON.parse(row.graphJson),
+        ...draftMeta,
+        graph: sanitizedGraph,
         nodeComments,
       };
     }
@@ -1098,13 +1563,19 @@ async function executeMcpTool(
           .get();
         if (!existing) throw new Error(`Workflow "${parsed.id}" not found`);
 
+        const activeGraph = JSON.parse(existing.graphJson) as WorkflowGraph;
+        const { graph: normalizedGraph, restoredExcelRowCounts } = restoreWorkflowGraphFromActive(
+          parsed.graph,
+          activeGraph
+        );
+
         const draft = await submitWorkflowChangeDraft(ctx, {
           workflowId: parsed.id,
           draftId: parsed.draftId,
           name: parsed.name,
           description: parsed.description,
           defaultEnv: parsed.defaultEnv,
-          graph: parsed.graph,
+          graph: normalizedGraph,
           aiSummary: aiSummary || 'Proposed changes by AI Agent via MCP',
           createdBy: 'mcp-agent',
           actorType: 'agent',
@@ -1123,11 +1594,15 @@ async function executeMcpTool(
           activeWorkflowModified: false,
           envChange: draft.diff?.envChange,
           riskAlerts: draft.diff?.riskAlerts ?? [],
+          ...(Object.keys(restoredExcelRowCounts).length > 0
+            ? { preservedExcelRowCounts: restoredExcelRowCounts }
+            : {}),
           message:
             'AI Change Draft saved separately for human review (active workflow was NOT modified). Open "Review AI Changes" in API Ops Flow UI to inspect visual diff, preview trace, and approve or request changes.',
         };
       }
 
+      const { graph: cleanNewGraph } = restoreWorkflowGraphFromActive(parsed.graph, null);
       const id = `wf_${nanoid(10)}`;
       const initialEnv: EnvType = parsed.defaultEnv ?? 'DEV';
       await ctx.db
@@ -1137,7 +1612,7 @@ async function executeMcpTool(
           name: parsed.name,
           description: parsed.description,
           projectId: parsed.projectId ?? null,
-          graphJson: JSON.stringify(parsed.graph),
+          graphJson: JSON.stringify(cleanNewGraph),
           isLocked: false,
           defaultEnv: initialEnv,
           reviewStatus: 'pending_review',
@@ -1153,7 +1628,7 @@ async function executeMcpTool(
         name: parsed.name,
         description: parsed.description,
         defaultEnv: initialEnv,
-        graph: parsed.graph,
+        graph: cleanNewGraph,
         aiSummary: aiSummary || 'Initial workflow created by AI Agent via MCP',
         createdBy: 'mcp-agent',
         actorType: 'agent',
@@ -1254,7 +1729,11 @@ async function executeMcpTool(
         cfg.arrayMappings.length > 0 ||
         Boolean(cfg.primaryKeyColumn?.trim());
 
-      const limit = Math.min(100, Math.max(1, Number(args.limit ?? 20)));
+      const rawLimit = Number(args.limit ?? MCP_DEFAULT_PREVIEW_LIMIT);
+      const limit = Math.min(
+        MCP_MAX_PREVIEW_LIMIT,
+        Math.max(1, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : MCP_DEFAULT_PREVIEW_LIMIT)
+      );
       const requestedRefId =
         typeof args.referenceId === 'string' && args.referenceId.trim() !== ''
           ? normalizeJoinKey(args.referenceId)
@@ -1301,6 +1780,18 @@ async function executeMcpTool(
           ? mapped.results.filter((r) => r.primaryKey === requestedRefId)
           : mapped.results.slice(0, limit);
 
+        const emptyPk = capDiagnosticArray(mapped.diagnostics.emptyPrimaryKeys, MCP_MAX_DIAGNOSTIC_ITEMS);
+        const dupPk = capDiagnosticArray(mapped.diagnostics.duplicatePrimaryKeys, MCP_MAX_DIAGNOSTIC_ITEMS);
+        const orphans = capDiagnosticArray(mapped.diagnostics.orphanChildRows, MCP_MAX_DIAGNOSTIC_ITEMS);
+        const parentsWithout = capDiagnosticArray(
+          mapped.diagnostics.parentsWithoutChildren,
+          MCP_MAX_DIAGNOSTIC_ITEMS
+        );
+        const valErrs = capDiagnosticArray(mapped.validationErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
+        const fatalErrs = capDiagnosticArray(mapped.fatalKeyErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
+        const anyDiagTruncated =
+          emptyPk.truncated || dupPk.truncated || orphans.truncated || parentsWithout.truncated;
+
         return {
           workflowId,
           nodeId: mapperNode.id,
@@ -1309,16 +1800,42 @@ async function executeMcpTool(
           referenceIdFilter: requestedRefId,
           totalPayloads: mapped.items.length,
           returnedCount: matchedEntries.length,
-          items: matchedEntries.map((r) => ({
-            rowIndex: r.rowIndex,
-            referenceId: r.primaryKey,
-            arrayCounts: r.arrayCounts,
-            validationErrors: r.validationErrors,
-            payload: r.payload,
-          })),
-          fatalKeyErrors: mapped.fatalKeyErrors,
-          validationErrors: mapped.validationErrors,
-          diagnostics: mapped.diagnostics,
+          items: matchedEntries.map((r) => {
+            const rowErrs = capDiagnosticArray(r.validationErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
+            return {
+              rowIndex: r.rowIndex,
+              referenceId: r.primaryKey,
+              arrayCounts: r.arrayCounts,
+              validationErrors: rowErrs.items,
+              ...(rowErrs.truncated
+                ? { validationErrorsTotal: rowErrs.total, validationErrorsTruncated: true }
+                : {}),
+              payload: r.payload,
+            };
+          }),
+          fatalKeyErrors: fatalErrs.items,
+          ...(fatalErrs.truncated
+            ? { fatalKeyErrorsTotal: fatalErrs.total, fatalKeyErrorsTruncated: true }
+            : {}),
+          validationErrors: valErrs.items,
+          validationErrorsTotal: valErrs.total,
+          ...(valErrs.truncated ? { validationErrorsTruncated: true } : {}),
+          diagnostics: {
+            ...mapped.diagnostics,
+            emptyPrimaryKeys: emptyPk.items,
+            duplicatePrimaryKeys: dupPk.items,
+            orphanChildRows: orphans.items,
+            parentsWithoutChildren: parentsWithout.items,
+            counts: {
+              emptyPrimaryKeys: emptyPk.total,
+              duplicatePrimaryKeys: dupPk.total,
+              orphanChildRows: orphans.total,
+              parentsWithoutChildren: parentsWithout.total,
+            },
+            ...(anyDiagTruncated
+              ? { truncated: true, maxEntriesPerArray: MCP_MAX_DIAGNOSTIC_ITEMS }
+              : {}),
+          },
           ...(dynamicSourcesSkipped.length > 0
             ? {
                 warning:
@@ -1333,6 +1850,7 @@ async function executeMcpTool(
       const { rows } = extractStaticTable(firstIncoming ? nodeById.get(firstIncoming.source) : undefined);
       const mapped = applyFieldMappings(rows, cfg);
       const sliced = mapped.results.slice(0, limit);
+      const valErrs = capDiagnosticArray(mapped.validationErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
       return {
         workflowId,
         nodeId: mapperNode.id,
@@ -1340,13 +1858,21 @@ async function executeMcpTool(
         mode: 'single_table',
         totalPayloads: mapped.items.length,
         returnedCount: sliced.length,
-        items: sliced.map((r) => ({
-          rowIndex: r.rowIndex,
-          validationErrors: r.validationErrors,
-          payload: r.payload,
-        })),
+        items: sliced.map((r) => {
+          const rowErrs = capDiagnosticArray(r.validationErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
+          return {
+            rowIndex: r.rowIndex,
+            validationErrors: rowErrs.items,
+            ...(rowErrs.truncated
+              ? { validationErrorsTotal: rowErrs.total, validationErrorsTruncated: true }
+              : {}),
+            payload: r.payload,
+          };
+        }),
         fatalKeyErrors: [],
-        validationErrors: mapped.validationErrors,
+        validationErrors: valErrs.items,
+        validationErrorsTotal: valErrs.total,
+        ...(valErrs.truncated ? { validationErrorsTruncated: true } : {}),
         ...(dynamicSourcesSkipped.length > 0 ? { dynamicSourcesSkipped } : {}),
       };
     }
@@ -1464,7 +1990,11 @@ async function executeMcpTool(
         }
       }
 
-      const limit = Math.min(100, Math.max(1, Number(args.limit ?? 20)));
+      const rawLimit = Number(args.limit ?? MCP_DEFAULT_PREVIEW_LIMIT);
+      const limit = Math.min(
+        MCP_MAX_PREVIEW_LIMIT,
+        Math.max(1, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : MCP_DEFAULT_PREVIEW_LIMIT)
+      );
       const requestedRefId =
         typeof args.referenceId === 'string' && args.referenceId.trim() !== ''
           ? normalizeJoinKey(args.referenceId)
@@ -1477,6 +2007,23 @@ async function executeMcpTool(
         limit,
       });
 
+      const availRefs = capDiagnosticArray(preview.availableReferenceIds, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const emptyPk = capDiagnosticArray(preview.diagnostics.emptyPrimaryKeys, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const dupPk = capDiagnosticArray(preview.diagnostics.duplicatePrimaryKeys, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const dupOut = capDiagnosticArray(preview.diagnostics.duplicateOutputKeys, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const orphans = capDiagnosticArray(preview.diagnostics.orphanChildRows, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const parentsWithout = capDiagnosticArray(
+        preview.diagnostics.parentsWithoutChildren,
+        MCP_MAX_DIAGNOSTIC_ITEMS
+      );
+      const fatalErrs = capDiagnosticArray(preview.fatalKeyErrors, MCP_MAX_DIAGNOSTIC_ITEMS);
+      const anyDiagTruncated =
+        emptyPk.truncated ||
+        dupPk.truncated ||
+        dupOut.truncated ||
+        orphans.truncated ||
+        parentsWithout.truncated;
+
       return {
         workflowId,
         nodeId: sqlNode.id,
@@ -1488,9 +2035,31 @@ async function executeMcpTool(
         returnedCount: preview.items.length,
         durationMs: preview.durationMs,
         items: preview.items,
-        availableReferenceIds: preview.availableReferenceIds,
-        fatalKeyErrors: preview.fatalKeyErrors,
-        diagnostics: preview.diagnostics,
+        availableReferenceIds: availRefs.items,
+        availableReferenceIdsTotal: availRefs.total,
+        ...(availRefs.truncated ? { availableReferenceIdsTruncated: true } : {}),
+        fatalKeyErrors: fatalErrs.items,
+        ...(fatalErrs.truncated
+          ? { fatalKeyErrorsTotal: fatalErrs.total, fatalKeyErrorsTruncated: true }
+          : {}),
+        diagnostics: {
+          ...preview.diagnostics,
+          emptyPrimaryKeys: emptyPk.items,
+          duplicatePrimaryKeys: dupPk.items,
+          duplicateOutputKeys: dupOut.items,
+          orphanChildRows: orphans.items,
+          parentsWithoutChildren: parentsWithout.items,
+          counts: {
+            emptyPrimaryKeys: emptyPk.total,
+            duplicatePrimaryKeys: dupPk.total,
+            duplicateOutputKeys: dupOut.total,
+            orphanChildRows: orphans.total,
+            parentsWithoutChildren: parentsWithout.total,
+          },
+          ...(anyDiagTruncated
+            ? { truncated: true, maxEntriesPerArray: MCP_MAX_DIAGNOSTIC_ITEMS }
+            : {}),
+        },
         ...(dynamicSourcesSkipped.length > 0
           ? {
               warning:
@@ -1582,12 +2151,27 @@ async function executeMcpTool(
         timeoutMs: 60_000,
         forbidProd: true,
       });
-      const detail = await getExecutionDetail(ctx, summary.id);
+      const hasGroupedFailureSummary = waited.failureSummary.totalFailedItems > 0;
+      const needsFallbackFailedItems =
+        !hasGroupedFailureSummary && (waited.paused || waited.status === 'failed');
+      const detail = await buildCompactExecutionForMcp(ctx, summary.id, {
+        nodeId:
+          mode === 'run_to_node' && typeof args.targetNodeId === 'string'
+            ? args.targetNodeId
+            : undefined,
+        includeNodeOutputs: false,
+        slimNodeRuns: true,
+        // Avoid duplicating failed items in BOTH execution.itemLogs and failureSummary.groups[].sampleItems
+        itemFilter: needsFallbackFailedItems ? 'failed' : 'none',
+        itemLimit: needsFallbackFailedItems ? 2 : 1,
+        itemOffset: 0,
+      });
+      const compactFailureSummary = compactFailureSummaryForMcp(waited.failureSummary);
       if (waited.paused) {
         return {
           execution: detail ?? summary,
           paused: true,
-          failureSummary: waited.failureSummary,
+          failureSummary: compactFailureSummary,
           liveSnapshot: waited.liveSnapshot,
         };
       }
@@ -1596,18 +2180,61 @@ async function executeMcpTool(
           execution: detail ?? summary,
           liveSnapshot: waited.liveSnapshot,
           timedOutWaiting: true,
+          ...(waited.failureSummary.totalFailedItems > 0
+            ? { failureSummary: compactFailureSummary }
+            : {}),
         };
       }
-      return { execution: detail ?? summary };
+      const failedCount =
+        typeof detail?.failedCount === 'number' ? detail.failedCount : summary.failedCount;
+      const status = typeof detail?.status === 'string' ? detail.status : summary.status;
+      const hasFailures =
+        failedCount > 0 || status === 'failed' || waited.failureSummary.totalFailedItems > 0;
+      return {
+        execution: detail ?? summary,
+        ...(hasFailures
+          ? { failureSummary: compactFailureSummary }
+          : {
+              hint: `Execution completed with 0 failures; node outputs and itemLogs omitted. Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect details.`,
+            }),
+      };
     }
 
     case 'get_execution_detail': {
-      const executionId = String(args.executionId ?? '');
-      const detail = await getExecutionDetail(ctx, executionId);
-      if (!detail) throw new Error(`Execution "${executionId}" not found`);
-      if (detail.env === 'PROD') {
-        throw new Error('MCP security guardrail: Cannot inspect PROD executions via MCP.');
+      const executionId = String(args.executionId ?? '').trim();
+      if (!executionId) throw new Error('executionId is required');
+      const rawFilter = typeof args.itemFilter === 'string' ? args.itemFilter.trim() : undefined;
+      const ALLOWED_FILTERS: readonly McpExecutionItemFilter[] = ['none', 'failed', 'sample', 'all'];
+      if (rawFilter !== undefined && !ALLOWED_FILTERS.includes(rawFilter as McpExecutionItemFilter)) {
+        throw new Error(`Invalid itemFilter "${rawFilter}". Allowed: ${ALLOWED_FILTERS.join(', ')}`);
       }
+      const itemLimit =
+        typeof args.itemLimit === 'number' && Number.isFinite(args.itemLimit)
+          ? Math.floor(args.itemLimit)
+          : undefined;
+      const itemOffset =
+        typeof args.itemOffset === 'number' && Number.isFinite(args.itemOffset)
+          ? Math.floor(args.itemOffset)
+          : undefined;
+      const requestedNodeId =
+        typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined;
+
+      const effectiveItemFilter: McpExecutionItemFilter | undefined =
+        rawFilter !== undefined
+          ? (rawFilter as McpExecutionItemFilter)
+          : requestedNodeId
+            ? 'none'
+            : undefined;
+
+      const detail = await buildCompactExecutionForMcp(ctx, executionId, {
+        nodeId: requestedNodeId,
+        includeNodeOutputs: args.includeNodeOutputs === true,
+        singleNodeOnly: Boolean(requestedNodeId),
+        itemFilter: effectiveItemFilter,
+        itemLimit,
+        itemOffset,
+      });
+      if (!detail) throw new Error(`Execution "${executionId}" not found`);
       return { execution: detail };
     }
 
@@ -2228,6 +2855,10 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
 
       try {
         const output = await executeMcpTool(ctx, toolName, toolArgs);
+        const { text } = capMcpPayload(output, {
+          maxChars: MCP_DEFAULT_MAX_RESPONSE_CHARS,
+          toolName,
+        });
         return {
           jsonrpc: '2.0',
           id,
@@ -2235,7 +2866,7 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
             content: [
               {
                 type: 'text',
-                text: JSON.stringify(output, null, 2),
+                text,
               },
             ],
             isError: false,

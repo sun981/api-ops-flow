@@ -830,6 +830,20 @@ function buildFallbackSuggestionsForNode(node: UpstreamGraphNode): VariableSugge
       );
 
     case 'code':
+      return tagSuggestions(
+        [
+          {
+            path: id,
+            fieldPath: '(returned output)',
+            expression: `{{${id}}}`,
+            samplePreview: 'Returned value from script (Run node to inspect fields)',
+            valueType: 'any',
+          },
+        ],
+        id,
+        label
+      );
+
     case 'custom_node':
       return tagSuggestions(
         [

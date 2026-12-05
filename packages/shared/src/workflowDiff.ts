@@ -739,18 +739,45 @@ function diffNodeConfigs(
         },
         secrets
       );
-      pushIfChanged(
-        fieldDiffs,
-        {
-          path: 'mode',
-          label: 'Execution Mode',
-          category: 'code',
-          before: b.mode ?? 'all_items',
-          after: d.mode ?? 'all_items',
-          severity: 'info',
-        },
-        secrets
-      );
+      if ((b.mode ?? 'all_items') !== (d.mode ?? 'all_items')) {
+        pushIfChanged(
+          fieldDiffs,
+          {
+            path: 'mode',
+            label: 'Execution Mode (Legacy)',
+            category: 'code',
+            before: b.mode ?? 'all_items',
+            after: d.mode ?? 'all_items',
+            severity: 'info',
+          },
+          secrets
+        );
+      }
+      const bInputs = new Map<string, string>();
+      for (const inp of b.inputs ?? []) {
+        const k = String(inp?.name ?? '').trim();
+        if (k) bInputs.set(k, String(inp?.value ?? ''));
+      }
+      const dInputs = new Map<string, string>();
+      for (const inp of d.inputs ?? []) {
+        const k = String(inp?.name ?? '').trim();
+        if (k) dInputs.set(k, String(inp?.value ?? ''));
+      }
+      const allInputKeys = Array.from(new Set([...bInputs.keys(), ...dInputs.keys()]));
+      for (const key of allInputKeys) {
+        pushIfChanged(
+          fieldDiffs,
+          {
+            path: `inputs.${key}`,
+            label: `Input: inputs.${key}`,
+            category: 'mapping',
+            before: bInputs.has(key) ? bInputs.get(key) : undefined,
+            after: dInputs.has(key) ? dInputs.get(key) : undefined,
+            severity: 'info',
+          },
+          secrets
+        );
+      }
       if ((b.code ?? '') !== (d.code ?? '')) {
         const cleanB = redactSecretsDeep(b.code ?? '', secrets);
         const cleanD = redactSecretsDeep(d.code ?? '', secrets);
