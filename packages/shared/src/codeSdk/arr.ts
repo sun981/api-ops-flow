@@ -65,7 +65,10 @@ function uniqBy(list: unknown, key: unknown): unknown[] {
 }
 
 const isNullish = (v: unknown) => v === null || v === undefined || v === '';
-const thaiCollator = new Intl.Collator('th', { numeric: true });
+// Created on first use: building a Collator costs ~5 ms, paid by every Code node spawn otherwise.
+let thaiCollator: Intl.Collator | null = null;
+const collate = (a: string, b: string) =>
+  (thaiCollator ??= new Intl.Collator('th', { numeric: true })).compare(a, b);
 
 function sortBy(list: unknown, key: unknown, dir: unknown = 'asc'): unknown[] {
   const read = keyReader('sortBy', key);
@@ -77,7 +80,7 @@ function sortBy(list: unknown, key: unknown, dir: unknown = 'asc'): unknown[] {
     if (an || bn) return an === bn ? a.i - b.i : an ? 1 : -1; // nulls last in both directions
     let c: number;
     if (typeof a.k === 'number' && typeof b.k === 'number') c = a.k - b.k;
-    else c = thaiCollator.compare(String(a.k), String(b.k));
+    else c = collate(String(a.k), String(b.k));
     return c !== 0 ? c * sign : a.i - b.i;
   });
   return decorated.map((d) => d.item);
