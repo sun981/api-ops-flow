@@ -25,7 +25,7 @@ export function ProdConfirmModal({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="w-full max-w-lg overflow-hidden rounded-2xl border-2 border-rose-500/70 bg-slate-900 shadow-2xl shadow-rose-950/50">
         <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/70 px-5 py-3.5">
           <div className="flex items-center gap-2.5 text-rose-200">

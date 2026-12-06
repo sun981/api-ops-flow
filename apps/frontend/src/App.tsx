@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   addEdge,
   Background,
+  BackgroundVariant,
   Controls,
   MarkerType,
   MiniMap,
@@ -145,6 +146,8 @@ interface DrawerItemsPagingState {
   error: string | null;
 }
 import { CurrentTasksMenu, formatTriggerBadge } from './components/CurrentTasksMenu';
+import { ThemeMenuAndDrawer } from './components/ThemeMenuAndDrawer';
+import { useTheme } from './theme/ThemeProvider';
 import { ProdConfirmModal } from './components/ProdConfirmModal';
 import { ExportWorkflowModal, ImportWorkflowModal } from './components/WorkflowJsonModals';
 import {
@@ -718,6 +721,13 @@ function reactFlowToGraph(nodes: Node<CanvasNodeData>[], edges: Edge[]): Workflo
 }
 
 export default function App() {
+  const { tokens: themeTokens } = useTheme();
+  const canvasBgVariant =
+    themeTokens.canvas.gridVariant === 'lines'
+      ? BackgroundVariant.Lines
+      : themeTokens.canvas.gridVariant === 'cross'
+        ? BackgroundVariant.Cross
+        : BackgroundVariant.Dots;
   const [pageTab, setPageTab] = useState<PageTab>('canvas');
   const [activeEnv, setActiveEnv] = useState<EnvType>('DEV');
 
@@ -4249,7 +4259,7 @@ export default function App() {
               A
             </div>
             <div className="whitespace-nowrap">
-              <div className="text-xs font-bold tracking-tight text-white">API Ops Flow</div>
+              <div className="text-xs font-bold tracking-tight text-slate-50">API Ops Flow</div>
               <div className="hidden text-[10px] text-slate-400 2xl:block">Production API Pipeline</div>
             </div>
           </div>
@@ -4347,6 +4357,9 @@ export default function App() {
             onWatchTask={(task) => void handleWatchTask(task)}
             onStopTask={(execId) => void handleStopTaskById(execId)}
           />
+
+          {/* Theme Quick Switcher & Studio Drawer */}
+          <ThemeMenuAndDrawer onNotify={showToast} />
 
           {/* Global Environment Switcher */}
           <div className="flex shrink-0 items-center gap-0.5 rounded-xl border border-slate-700 bg-slate-950 p-0.5 text-[11px] font-bold">
@@ -4483,7 +4496,7 @@ export default function App() {
                 <BadgeIcon className="h-3 w-3" />
                 {badge.label}
               </span>
-              <span className="truncate font-bold text-white">{ex.workflowName}</span>
+              <span className="truncate font-bold text-slate-50">{ex.workflowName}</span>
               <span className="rounded bg-slate-900/80 px-1.5 py-0.2 font-mono text-[10px] font-bold text-emerald-300">
                 {ex.env}
               </span>
@@ -4526,7 +4539,7 @@ export default function App() {
                 type="button"
                 onClick={() => setDismissedBannerIds((prev) => [...prev, ex.id])}
                 title="Dismiss banner (task remains visible in Current Tasks menu)"
-                className="rounded p-1 text-slate-300 hover:bg-slate-800/80 hover:text-white"
+                className="rounded p-1 text-slate-300 hover:bg-slate-800/80 hover:text-slate-50"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -4829,7 +4842,7 @@ export default function App() {
                         }
                       }}
                       placeholder="Workflow name..."
-                      className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] text-white outline-none"
+                      className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] text-slate-50 outline-none"
                     />
                     <button
                       type="button"
@@ -4841,7 +4854,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setCreatingWorkflowInline(false)}
-                      className="rounded p-0.5 text-slate-400 hover:text-white"
+                      className="rounded p-0.5 text-slate-400 hover:text-slate-50"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -4948,7 +4961,7 @@ export default function App() {
                                       e.stopPropagation();
                                       void handleDuplicateWorkflow(wf.id);
                                     }}
-                                    className="rounded p-0.5 text-slate-400 hover:text-white"
+                                    className="rounded p-0.5 text-slate-400 hover:text-slate-50"
                                   >
                                     <Copy className="h-3 w-3" />
                                   </button>
@@ -4995,7 +5008,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => setMovingWorkflowId(null)}
-                                className="rounded p-0.5 text-slate-400 hover:text-white"
+                                className="rounded p-0.5 text-slate-400 hover:text-slate-50"
                               >
                                 <X className="h-3 w-3" />
                               </button>
@@ -5199,7 +5212,7 @@ export default function App() {
                                         setInspectCustomNodeId(cn.id);
                                         setPageTab('custom_mcp');
                                       }}
-                                      className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"
+                                      className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-50"
                                     >
                                       <Settings className="h-3 w-3" />
                                     </button>
@@ -5356,7 +5369,7 @@ export default function App() {
                                       setInspectCustomNodeId(cn.id);
                                       setPageTab('custom_mcp');
                                     }}
-                                    className="hidden shrink-0 rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white group-hover:flex"
+                                    className="hidden shrink-0 rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-50 group-hover:flex"
                                   >
                                     <Settings className="h-3 w-3" />
                                   </button>
@@ -5384,7 +5397,7 @@ export default function App() {
                       type="button"
                       onClick={toggleSidebar}
                       title="Expand Sidebar"
-                      className="rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                      className="rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:border-slate-500 hover:text-slate-50"
                     >
                       <PanelLeftOpen className="h-3.5 w-3.5" />
                     </button>
@@ -5392,7 +5405,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleExitComponentSubgraph(componentStack.length)}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-500 hover:text-white"
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-500 hover:text-slate-50"
                   >
                     <ArrowLeft className="h-3 w-3" /> {workflowName || 'Workflow'}
                   </button>
@@ -5410,7 +5423,7 @@ export default function App() {
                           className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-bold ${
                             isLast
                               ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-                              : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                              : 'text-slate-300 hover:bg-slate-800 hover:text-slate-50'
                           }`}
                         >
                           <Blocks className="h-3 w-3 text-emerald-400" />
@@ -5472,7 +5485,7 @@ export default function App() {
                       type="button"
                       onClick={toggleSidebar}
                       title="Expand Sidebar"
-                      className="rounded-md border border-slate-700 bg-slate-800/90 p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                      className="rounded-md border border-slate-700 bg-slate-800/90 p-1 text-slate-300 hover:border-slate-500 hover:text-slate-50"
                     >
                       <PanelLeftOpen className="h-3.5 w-3.5" />
                     </button>
@@ -5487,7 +5500,7 @@ export default function App() {
                           setDirty(true);
                         }}
                         title="Click to rename workflow"
-                        className="min-w-[140px] max-w-sm flex-1 truncate rounded-md border border-transparent bg-transparent px-2 py-0.5 text-xs font-bold text-white outline-none transition hover:border-slate-700 hover:bg-slate-950/60 focus:border-indigo-500 focus:bg-slate-950 disabled:cursor-default disabled:hover:border-transparent"
+                        className="min-w-[140px] max-w-sm flex-1 truncate rounded-md border border-transparent bg-transparent px-2 py-0.5 text-xs font-bold text-slate-50 outline-none transition hover:border-slate-700 hover:bg-slate-950/60 focus:border-indigo-500 focus:bg-slate-950 disabled:cursor-default disabled:hover:border-transparent"
                       />
                       {(() => {
                         const wfProj = activeWorkflowObj?.projectId
@@ -5564,7 +5577,7 @@ export default function App() {
                       className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
                         showAllNotesOnCanvas
                           ? 'border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
-                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-50'
                       }`}
                     >
                       <MessageSquare className="h-3 w-3 text-sky-400" />
@@ -5603,7 +5616,7 @@ export default function App() {
                           className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
                             pendingCount > 0
                               ? 'border-amber-500/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                              : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                              : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-50'
                           }`}
                         >
                           <Bot className="h-3 w-3 text-amber-400" />
@@ -5624,7 +5637,7 @@ export default function App() {
                       type="button"
                       onClick={() => setShowHistoryModal(true)}
                       title="Version History, Diff & Rollback"
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-50"
                     >
                       <GitBranch className="h-3 w-3 text-indigo-400" />
                       Versions
@@ -5636,7 +5649,7 @@ export default function App() {
                       className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
                         activeWorkflowObj?.scheduleEnabled || activeWorkflowObj?.webhookEnabled
                           ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white'
+                          : 'border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-50'
                       }`}
                     >
                       <Clock className="h-3 w-3 text-amber-400" />
@@ -6028,9 +6041,16 @@ export default function App() {
                 maxZoom={1.75}
                 fitView
                 fitViewOptions={{ padding: 0.18 }}
-                colorMode="dark"
+                colorMode={themeTokens.mode}
               >
-                <Background gap={20} size={1} color="#1e293b" />
+                {themeTokens.canvas.gridVariant !== 'none' && (
+                  <Background
+                    variant={canvasBgVariant}
+                    gap={20}
+                    size={1}
+                    color={themeTokens.canvas.gridDot}
+                  />
+                )}
                 <LoopBoundaryLayer
                   scopes={loopScopes}
                   nodeRuntime={nodeRuntime}
@@ -6067,7 +6087,7 @@ export default function App() {
                     disabled={effectiveLocked || historyCounts.past === 0}
                     onClick={handleUndo}
                     title="Undo (Ctrl+Z)"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Undo2 className="h-3.5 w-3.5" />
                   </button>
@@ -6076,7 +6096,7 @@ export default function App() {
                     disabled={effectiveLocked || historyCounts.future === 0}
                     onClick={handleRedo}
                     title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Redo2 className="h-3.5 w-3.5" />
                   </button>
@@ -6094,7 +6114,7 @@ export default function App() {
                     type="button"
                     onClick={() => rfInstanceRef.current?.fitView({ padding: 0.16, duration: 300 })}
                     title="Fit all nodes into view"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-white"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-xs font-medium text-slate-300 shadow-lg backdrop-blur transition hover:border-slate-500 hover:text-slate-50"
                   >
                     <Maximize2 className="h-3.5 w-3.5 text-slate-400" />
                     Fit
@@ -6171,6 +6191,7 @@ export default function App() {
                   </Panel>
                 )}
                 <MiniMap
+                  maskColor={themeTokens.canvas.minimapMask}
                   nodeColor={(n) => {
                     const nd = n.data as CanvasNodeData;
                     const t = nd?.nodeType;

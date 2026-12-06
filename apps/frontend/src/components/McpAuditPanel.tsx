@@ -224,7 +224,7 @@ export function McpAuditPanel({ onStatsLoaded }: McpAuditPanelProps) {
               <Activity className="h-3.5 w-3.5 text-indigo-400" />
             </div>
             <div className="mt-1 flex items-baseline gap-1.5">
-              <span className="font-mono text-lg font-bold text-white">
+              <span className="font-mono text-lg font-bold text-slate-50">
                 {formatNumber(stats?.totalCalls ?? 0)}
               </span>
               <span className="text-[11px] text-slate-500">
@@ -316,7 +316,7 @@ export function McpAuditPanel({ onStatsLoaded }: McpAuditPanelProps) {
           <button
             type="button"
             onClick={() => setShowAnalytics((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-slate-50"
           >
             {showAnalytics ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             Context Breakdown by Tool &amp; Schema Overhead
@@ -747,7 +747,7 @@ export function McpAuditPanel({ onStatsLoaded }: McpAuditPanelProps) {
             <div className="flex shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-2.5">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="truncate font-mono text-sm font-bold text-white">
+                  <span className="truncate font-mono text-sm font-bold text-slate-50">
                     {detail?.toolName ?? detail?.rpcMethod ?? selectedId}
                   </span>
                   {detail && (

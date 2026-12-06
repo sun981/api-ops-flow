@@ -803,7 +803,7 @@ export function WikiPage({
             <button
               type="button"
               onClick={() => void handleExportWiki(Boolean(selectedShelfId))}
-              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-white"
+              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-slate-50"
               title="Export current shelf (or all) to secret-safe .wiki.json"
             >
               <Download className="h-3 w-3" /> JSON
@@ -811,7 +811,7 @@ export function WikiPage({
             <a
               href={api.getWikiMarkdownZipUrl(selectedShelfId || undefined)}
               download
-              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-sky-500 hover:text-white"
+              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-sky-500 hover:text-slate-50"
               title="Download clean Markdown (.md) files as .zip"
             >
               <Download className="h-3 w-3 text-sky-400" /> MD.zip
@@ -821,7 +821,7 @@ export function WikiPage({
                 <button
                   type="button"
                   onClick={() => importInputRef.current?.click()}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-white"
+                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-slate-50"
                   title="Import .wiki.json bundle"
                 >
                   <Upload className="h-3 w-3" />
@@ -1553,7 +1553,7 @@ export function WikiPage({
                   className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${
                     showRevisions
                       ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200'
-                      : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white'
+                      : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:text-slate-50'
                   }`}
                 >
                   <History className="h-3.5 w-3.5" /> Revisions ({activePage.revisionCount ?? 0})
@@ -1611,7 +1611,7 @@ export function WikiPage({
                         setCopiedPath(true);
                         setTimeout(() => setCopiedPath(false), 1500);
                       }}
-                      className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                      className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:text-slate-50"
                     >
                       {copiedPath ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                       {copiedPath ? 'Copied' : 'Copy Path'}
@@ -1656,7 +1656,7 @@ export function WikiPage({
                           key={`${u.workflowId}-${u.nodeId}-${idx}`}
                           type="button"
                           onClick={() => onJumpToWorkflowNode?.(u.workflowId, u.nodeId)}
-                          className="flex items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-slate-900/90 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-400 hover:text-white"
+                          className="flex items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-slate-900/90 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-400 hover:text-slate-50"
                         >
                           <span className="font-medium">{u.workflowName}</span>
                           <span className="text-slate-500">→</span>
@@ -1748,7 +1748,7 @@ export function WikiPage({
                 {(activePage.requestSampleJson || activePage.responseSampleJson) && (
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     {activePage.requestSampleJson && (
-                      <div className="rounded-xl border border-slate-800 bg-[#090f1d] overflow-hidden">
+                      <div className="rounded-xl border border-slate-800 bg-[var(--surface-code)] overflow-hidden">
                         <div className="border-b border-slate-800 bg-slate-900/80 px-3.5 py-2 text-[11px] font-semibold text-emerald-300">
                           Request Sample JSON
                         </div>
@@ -1758,7 +1758,7 @@ export function WikiPage({
                       </div>
                     )}
                     {activePage.responseSampleJson && (
-                      <div className="rounded-xl border border-slate-800 bg-[#090f1d] overflow-hidden">
+                      <div className="rounded-xl border border-slate-800 bg-[var(--surface-code)] overflow-hidden">
                         <div className="border-b border-slate-800 bg-slate-900/80 px-3.5 py-2 text-[11px] font-semibold text-sky-300">
                           Response Sample JSON
                         </div>
@@ -1782,7 +1782,7 @@ export function WikiPage({
                     <button
                       type="button"
                       onClick={() => setShowRevisions(false)}
-                      className="text-slate-400 hover:text-white"
+                      className="text-slate-400 hover:text-slate-50"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -1864,7 +1864,7 @@ export function WikiPage({
 
       {/* Markdown (.md) Folder Sync & Export Modal */}
       {showMdSyncModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
           <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2">
@@ -1881,7 +1881,7 @@ export function WikiPage({
               <button
                 type="button"
                 onClick={() => setShowMdSyncModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2043,7 +2043,7 @@ export function WikiPage({
                 <a
                   href={api.getWikiMarkdownZipUrl()}
                   download
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-indigo-500 hover:text-white"
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-indigo-500 hover:text-slate-50"
                 >
                   <Download className="h-3.5 w-3.5 text-indigo-400" />
                   Export .md ZIP
@@ -2056,7 +2056,7 @@ export function WikiPage({
 
       {/* Create / Edit Shelf Modal */}
       {shelfModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
           <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2">
@@ -2068,7 +2068,7 @@ export function WikiPage({
               <button
                 type="button"
                 onClick={() => setShelfModal(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
               >
                 <X className="h-4 w-4" />
               </button>

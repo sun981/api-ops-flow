@@ -1,9 +1,41 @@
 <!doctype html>
-<html lang="th" class="dark">
+<html lang="th" class="dark" data-theme-mode="dark" data-theme-id="slate-dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>API Ops Flow — Visual Production API Runner</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('api_ops_flow_theme_snapshot_v1');
+          if (!raw) return;
+          var snap = JSON.parse(raw);
+          if (!snap || typeof snap !== 'object') return;
+          var entry = snap.active;
+          if (snap.followSystem && typeof window.matchMedia === 'function') {
+            var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            entry = (prefersDark ? snap.systemDark : snap.systemLight) || entry;
+          }
+          if (!entry || (entry.mode !== 'dark' && entry.mode !== 'light')) return;
+          var root = document.documentElement;
+          root.dataset.themeMode = entry.mode;
+          if (typeof entry.themeId === 'string') root.dataset.themeId = entry.themeId;
+          root.classList.toggle('dark', entry.mode === 'dark');
+          root.classList.toggle('light', entry.mode === 'light');
+          root.style.colorScheme = entry.mode;
+          if (entry.cssVars && typeof entry.cssVars === 'object') {
+            var keys = Object.keys(entry.cssVars);
+            for (var i = 0; i < keys.length; i++) {
+              var k = keys[i];
+              var v = entry.cssVars[k];
+              if (k.indexOf('--') === 0 && typeof v === 'string' && v.indexOf(';') === -1 && v.indexOf('}') === -1) {
+                root.style.setProperty(k, v);
+              }
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
     <div id="root"></div>

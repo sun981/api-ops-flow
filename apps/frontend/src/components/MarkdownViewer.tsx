@@ -77,7 +77,7 @@ function CodeBlock({
   const [copied, setCopied] = useState(false);
   return (
     <div
-      className={`${compact ? 'my-1.5' : 'my-2.5'} overflow-hidden rounded-lg border border-slate-800 bg-[#090f1d]`}
+      className={`${compact ? 'my-1.5' : 'my-2.5'} overflow-hidden rounded-lg border border-slate-800 bg-[var(--surface-code)]`}
     >
       {!compact && (
         <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">

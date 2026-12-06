@@ -103,12 +103,12 @@ export function WorkflowAutomationModal({
   const curlSnippet = `curl -X POST "${webhookUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Webhook-Token: ${settings.webhookToken ?? '<TOKEN>'}" \\\n  -d '{"source":"external-trigger"}'`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-5 py-3.5">
           <div>
-            <h2 className="text-sm font-bold text-white">Triggers & Notifications</h2>
+            <h2 className="text-sm font-bold text-slate-50">Triggers & Notifications</h2>
             <p className="text-[11px] text-slate-400">
               {workflowName} — Automate via Cron schedule, incoming Webhook, and Slack/Teams/LINE alerts.
             </p>
@@ -116,7 +116,7 @@ export function WorkflowAutomationModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
           >
             <X className="h-4 w-4" />
           </button>

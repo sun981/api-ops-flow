@@ -14,8 +14,9 @@ import {
 import type { DiffOverlayGraph, NodeType, WorkflowChangeDraft } from '@api-ops/shared';
 import { Bot, Eye, GitCompare, X } from 'lucide-react';
 import type { CanvasNodeData } from './WorkflowNodeCard';
+import { useTheme } from '../theme/ThemeProvider';
 
-const EDGE_COLORS = { added: '#34d399', removed: '#fb7185', unchanged: '#475569' } as const;
+const EDGE_STATUS_COLORS = { added: '#34d399', removed: '#fb7185' } as const;
 
 interface WatchAiCanvasProps {
   overlay: DiffOverlayGraph;
@@ -57,6 +58,14 @@ export function WatchAiCanvas({
   onReview,
   onStop,
 }: WatchAiCanvasProps) {
+  const { tokens } = useTheme();
+  const bgVariant =
+    tokens.canvas.gridVariant === 'lines'
+      ? BackgroundVariant.Lines
+      : tokens.canvas.gridVariant === 'cross'
+        ? BackgroundVariant.Cross
+        : BackgroundVariant.Dots;
+
   const nodes = useMemo<Node<CanvasNodeData>[]>(
     () =>
       overlay.graph.nodes.map((n) => {
@@ -86,7 +95,12 @@ export function WatchAiCanvas({
     () =>
       overlay.graph.edges.map((e) => {
         const status = overlay.edgeStatus[e.id] ?? 'unchanged';
-        const color = EDGE_COLORS[status];
+        const color =
+          status === 'added'
+            ? EDGE_STATUS_COLORS.added
+            : status === 'removed'
+              ? EDGE_STATUS_COLORS.removed
+              : tokens.canvas.edgeDiffUnchanged;
         return {
           id: e.id,
           source: e.source,
@@ -104,7 +118,7 @@ export function WatchAiCanvas({
           },
         };
       }),
-    [overlay]
+    [overlay, tokens.canvas.edgeDiffUnchanged]
   );
 
   const stats = draft.diff?.stats;
@@ -173,9 +187,12 @@ export function WatchAiCanvas({
             minZoom={0.1}
             onNodeClick={(_e, node) => onNodeClick(node.id)}
             proOptions={{ hideAttribution: true }}
+            colorMode={tokens.mode}
           >
             <FitOnToken token={fitToken} />
-            <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#1e293b" />
+            {tokens.canvas.gridVariant !== 'none' && (
+              <Background variant={bgVariant} gap={18} size={1} color={tokens.canvas.gridDot} />
+            )}
             <Controls showInteractive={false} />
           </ReactFlow>
         </ReactFlowProvider>

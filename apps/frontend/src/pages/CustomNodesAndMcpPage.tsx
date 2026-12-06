@@ -499,7 +499,7 @@ export function CustomNodesAndMcpPage({
                   <Bot className="h-6 w-6" />
                 </div>
                 <div>
-                  <h1 className="text-base font-bold text-white">
+                  <h1 className="text-base font-bold text-slate-50">
                     Built-in MCP Server (Streamable HTTP)
                   </h1>
                   <p className="text-xs text-slate-400">
@@ -581,7 +581,7 @@ export function CustomNodesAndMcpPage({
                         <button
                           type="button"
                           onClick={() => setShowToken((v) => !v)}
-                          className="absolute right-2.5 top-2.5 text-slate-400 hover:text-white"
+                          className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-50"
                         >
                           {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                         </button>
@@ -634,7 +634,7 @@ export function CustomNodesAndMcpPage({
 
                 <div className="space-y-2 rounded-2xl border border-slate-800 bg-slate-900 p-5">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white">
+                    <span className="text-xs font-semibold text-slate-50">
                       MCP Client Config JSON (นำไปแปะใน Antigravity / Cursor / Claude Code)
                     </span>
                     <button
@@ -693,7 +693,7 @@ export function CustomNodesAndMcpPage({
                     key={wf.id}
                     className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-slate-900 px-3 py-1.5 text-xs"
                   >
-                    <span className="font-semibold text-white">{wf.name}</span>
+                    <span className="font-semibold text-slate-50">{wf.name}</span>
                     <span className="text-[10px] text-slate-400">
                       ({wf.graph.nodes.length} nodes)
                     </span>
@@ -813,7 +813,7 @@ export function CustomNodesAndMcpPage({
                             ) : (
                               <Code2 className="h-3.5 w-3.5 shrink-0 text-fuchsia-400" />
                             )}
-                            <span className="truncate text-xs font-semibold text-white">
+                            <span className="truncate text-xs font-semibold text-slate-50">
                               {cn.name}
                             </span>
                           </div>
@@ -856,7 +856,7 @@ export function CustomNodesAndMcpPage({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h1 className="text-base font-bold text-white">
+                      <h1 className="text-base font-bold text-slate-50">
                         {selectedId === 'new'
                           ? isComposite
                             ? 'Create Reusable Component Node (Subgraph)'
@@ -1006,7 +1006,7 @@ export function CustomNodesAndMcpPage({
                       placeholder={
                         isComposite ? 'e.g. DB: Add Customer (Safe)' : 'e.g. Thai User Normalizer'
                       }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-50"
                     />
                   </div>
                   <div>
@@ -1019,7 +1019,7 @@ export function CustomNodesAndMcpPage({
                           category: e.target.value as CustomNodeDefinition['category'],
                         })
                       }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-50"
                     >
                       <option value="Action">Action</option>
                       <option value="Transform">Transform</option>
@@ -1036,7 +1036,7 @@ export function CustomNodesAndMcpPage({
                         onChange={(e) =>
                           setDraft({ ...draft, language: e.target.value as CodeLanguage })
                         }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-50"
                       >
                         <option value="javascript">JavaScript (Node)</option>
                         <option value="python">Python 3</option>
@@ -1059,7 +1059,7 @@ export function CustomNodesAndMcpPage({
                         onChange={(e) =>
                           setDraft({ ...draft, mode: e.target.value as CodeExecutionMode })
                         }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-50"
                       >
                         <option value="all_items">All Items</option>
                         <option value="per_item">Per Item</option>
@@ -1073,7 +1073,7 @@ export function CustomNodesAndMcpPage({
                       value={draft.description}
                       onChange={(e) => setDraft({ ...draft, description: e.target.value })}
                       placeholder="What does this reusable node / component do?"
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-50"
                     />
                   </div>
                 </div>
@@ -1253,7 +1253,7 @@ export function CustomNodesAndMcpPage({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <Blocks className="h-4 w-4 text-emerald-400" />
-                          <span className="font-semibold text-white">
+                          <span className="font-semibold text-slate-50">
                             Internal Subgraph ({draft.subGraph?.nodes.length ?? 0} nodes ·{' '}
                             {draft.subGraph?.edges.length ?? 0} edges)
                           </span>

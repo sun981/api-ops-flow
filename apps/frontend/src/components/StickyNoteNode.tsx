@@ -377,7 +377,7 @@ function renderInlineMarkdown(
     } else if (match[5] !== undefined) {
       // **bold**
       nodes.push(
-        <strong key={k} className="font-bold text-white">
+        <strong key={k} className="font-bold text-slate-50">
           {match[5]}
         </strong>
       );
@@ -511,7 +511,7 @@ function StickyMarkdownView({
       const level = hMatch[1].length;
       const cls = level === 1 ? fs.h1 : level === 2 ? fs.h2 : fs.h3;
       blocks.push(
-        <div key={`h-${i}`} className={`mt-1 first:mt-0 text-white ${cls}`}>
+        <div key={`h-${i}`} className={`mt-1 first:mt-0 text-slate-50 ${cls}`}>
           {renderInlineMarkdown(hMatch[2], nodeLabelByNumber, onJumpToNodeNumber, `h-${i}`)}
         </div>
       );
@@ -537,7 +537,7 @@ function StickyMarkdownView({
             className={`nodrag mt-0.5 shrink-0 rounded transition ${
               isChecked
                 ? 'text-emerald-300 hover:text-emerald-200'
-                : 'text-white/60 hover:text-white'
+                : 'text-slate-50/60 hover:text-slate-50'
             } disabled:cursor-default`}
             title={isChecked ? 'Uncheck item' : 'Mark as done'}
           >
@@ -814,7 +814,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                 onClick={() => updateCfg({ badge: b })}
                 className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition ${
                   badge === b
-                    ? 'border-white/70 bg-slate-800 text-white'
+                    ? 'border-slate-50/70 bg-slate-800 text-slate-50'
                     : 'border-slate-700/80 bg-slate-900 text-slate-400 hover:text-slate-200'
                 } disabled:opacity-40`}
               >
@@ -864,7 +864,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                   setIsEditing(false);
                   setMenuOpen(false);
                 }}
-                className="truncate rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1 text-left text-[10px] text-slate-300 transition hover:border-indigo-500/60 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                className="truncate rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1 text-left text-[10px] text-slate-300 transition hover:border-indigo-500/60 hover:bg-slate-800 hover:text-slate-50 disabled:opacity-40"
               >
                 {tpl.name}
               </button>
@@ -1015,7 +1015,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
               disabled={readOnly}
               onChange={(e) => updateCfg({ title: e.target.value })}
               onMouseDown={(e) => e.stopPropagation()}
-              className="nodrag min-w-0 flex-1 bg-transparent text-[13px] font-bold tracking-tight text-white outline-none placeholder:text-white/40"
+              className="nodrag min-w-0 flex-1 bg-transparent text-[13px] font-bold tracking-tight text-slate-50 outline-none placeholder:text-slate-50/40"
               placeholder="Section title..."
             />
           </div>
@@ -1166,7 +1166,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
         {!collapsed && selected && !readOnly && (
           <div className="pointer-events-none mt-auto flex justify-end px-3 pb-1.5">
             <span className="rounded-full border border-white/10 bg-slate-950/75 px-2 py-0.5 text-[9.5px] text-slate-300">
-              Drag header to move {enclosedCount > 0 ? `${enclosedCount} node${enclosedCount > 1 ? 's' : ''}` : 'group'} · Hold <strong className="text-white">Alt</strong> for frame only
+              Drag header to move {enclosedCount > 0 ? `${enclosedCount} node${enclosedCount > 1 ? 's' : ''}` : 'group'} · Hold <strong className="text-slate-50">Alt</strong> for frame only
             </span>
           </div>
         )}
@@ -1233,7 +1233,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
             disabled={readOnly}
             onChange={(e) => updateCfg({ title: e.target.value })}
             onMouseDown={(e) => e.stopPropagation()}
-            className="nodrag min-w-0 flex-1 bg-transparent text-xs font-bold outline-none placeholder:text-white/40"
+            className="nodrag min-w-0 flex-1 bg-transparent text-xs font-bold outline-none placeholder:text-slate-50/40"
             placeholder="Note title..."
           />
         </div>
@@ -1325,7 +1325,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                 <button
                   type="button"
                   onClick={() => insertSnippet('\n- [ ] ')}
-                  className="rounded bg-white/10 px-1.5 py-0.5 font-semibold text-white/90 hover:bg-white/20"
+                  className="rounded bg-slate-50/10 px-1.5 py-0.5 font-semibold text-slate-50/90 hover:bg-slate-50/20"
                   title="Insert interactive checklist item"
                 >
                   + Checklist
@@ -1333,7 +1333,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                 <button
                   type="button"
                   onClick={() => insertSnippet('**bold**')}
-                  className="rounded bg-white/10 px-1.5 py-0.5 font-bold text-white/90 hover:bg-white/20"
+                  className="rounded bg-slate-50/10 px-1.5 py-0.5 font-bold text-slate-50/90 hover:bg-slate-50/20"
                   title="Insert bold text"
                 >
                   B
@@ -1341,7 +1341,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                 <button
                   type="button"
                   onClick={() => insertSnippet('`code`')}
-                  className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-white/90 hover:bg-white/20"
+                  className="rounded bg-slate-50/10 px-1.5 py-0.5 font-mono text-slate-50/90 hover:bg-slate-50/20"
                   title="Insert inline code"
                 >
                   {`</>`}
@@ -1349,7 +1349,7 @@ export function StickyNoteNode({ id, data, selected }: NodeProps) {
                 <button
                   type="button"
                   onClick={() => insertSnippet('\n### ')}
-                  className="rounded bg-white/10 px-1.5 py-0.5 font-semibold text-white/90 hover:bg-white/20"
+                  className="rounded bg-slate-50/10 px-1.5 py-0.5 font-semibold text-slate-50/90 hover:bg-slate-50/20"
                   title="Insert heading"
                 >
                   H

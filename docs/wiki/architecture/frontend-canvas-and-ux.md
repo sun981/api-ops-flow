@@ -1,9 +1,14 @@
 ---
 title: Frontend Canvas & UX
 type: architecture
-updated: 2026-12-01
+updated: 2026-12-07
 source_files:
   - apps/frontend/src/App.tsx
+  - apps/frontend/src/theme/ThemeProvider.tsx
+  - apps/frontend/src/theme/themeEngine.ts
+  - apps/frontend/src/components/ThemeMenuAndDrawer.tsx
+  - apps/frontend/src/index.css
+  - packages/shared/src/theme.ts
   - apps/frontend/src/components/ProjectManagerModal.tsx
   - apps/frontend/src/components/WorkflowNodeCard.tsx
   - apps/frontend/src/components/LoopBoundaryLayer.tsx
@@ -88,7 +93,11 @@ Frontend สร้างด้วย **React 19 + Vite 6 + Tailwind v4 + `@xyflo
 
 ## 4. Specialized Editors & Modals
 
-- **`SyntaxEditor.tsx` (CodeMirror 6 + One Dark):** ใช้แทน `<textarea>` เสมอสำหรับ JavaScript, Python และ JSON; รองรับ `Mod-Enter` shortcut, custom autocomplete (ทั้ง dot-identifier และ `{{...` template), และ imperative `insertAtCursor()`
+- **`SyntaxEditor.tsx` (CodeMirror 6 + Live Dark/Light Themes):** ใช้แทน `<textarea>` เสมอสำหรับ JavaScript, Python, SQL และ JSON; รองรับ `Mod-Enter` shortcut, custom autocomplete (ทั้ง dot-identifier และ `{{...` template), hover docs สำหรับ `sdk.*`, imperative `insertAtCursor()`, และสลับธีม Dark (`oneDark`) / Light (`HighlightStyle`) สดผ่าน `Compartment` โดยไม่รีเซ็ต cursor หรือ remount editor (ปรับแยกเป็น `Follow App` / `Always Dark` / `Always Light` ได้)
+- **Theme System & Customizer (`packages/shared/src/theme.ts`, `theme/ThemeProvider.tsx`, `theme/themeEngine.ts`, `components/ThemeMenuAndDrawer.tsx`, `index.css`, `index.html`):**
+  - รองรับ **Dark / Light / Auto (OS `prefers-color-scheme`)** + 6 Built-in Presets (4 Dark: *Slate Dark*, *Obsidian Zinc*, *Nord Frost*, *Midnight Violet* + 2 Light: *Clean Light*, *Warm Paper*) และสร้าง/บันทึก Custom Themes ได้หลายอัน (Create / Duplicate / Rename / Delete / Reset + Export/Import `.theme.json` ที่ validate ด้วย Zod + strict hex regex กัน CSS injection)
+  - **Hybrid Tailwind v4 Token Architecture:** `ThemeProvider` inject CSS custom properties (`--color-slate-50..950`, `--color-indigo-50..950`, `--rf-*`, `--editor-*`, `--surface-code`, `--modal-backdrop`, `--scrollbar-*`) ลง `document.documentElement` และเก็บ FOUC snapshot ไว้ใน `localStorage` เพื่อให้ inline script ใน `index.html` apply ธีมก่อน React mount; ใน Light Mode (`html[data-theme-mode="light"]`) `index.css` จะ calibrate เฉดสี semantic (`emerald`, `amber`, `rose`, `sky`, `cyan`, `violet`, `fuchsia` ฯลฯ) เพื่อล็อกความหมายด้านความปลอดภัย (`PROD` แดง, `UAT` เหลือง, `DEV` เขียว, สีแยกประเภทโหนด) ให้คงเดิมแต่คมชัดบนพื้นสว่าง
+  - **UI Entry Point:** ปุ่มไอคอน Palette บน Top Navbar ข้าง `CurrentTasksMenu` เปิด Quick Switcher Popover (สลับ Dark/Light/Auto + Presets ใน 1 คลิก) และปุ่ม **Customize Theme Studio** เปิด Slide-over Drawer ด้านขวาแบบไม่บังหน้าจอ (ปรับ Mode, Neutral Surface Tone/Custom Tint, Brand Accent, Canvas BG, Grid Style `Dots`/`Lines`/`Cross`/`None`, Editor Mode พร้อมเห็น React Flow Canvas ทั้ง 3 จุดเปลี่ยนแบบ Live)
 - **`FieldMapperModal.tsx`:** GET Schema Discovery + **Paste Sample JSON** (`SyntaxEditor`) + Data Path Picker + Multi-CSV Named Ports (ตารางหลัก + ตารางลูก 1:N, ขา `+ CSV` ลากปล่อยบนการ์ดโหนด) + Expandable `array[]` item mapping (`object[]` / `primitive[]`, child row filters, `[]` vs `Omit field`) + SVG Bezier Drag & Drop + Transforms/Lookup Table + **Reference ID Live Preview & Key/Orphan Diagnostics** (Zero HTTP calls) + Mapping Presets (ดึงคอลัมน์ต้นทางได้ทั้งจาก Excel/CSV, Manual Form, Code, HTTP และ Loop); Live Preview dry-run **ทุกแถวเสมอ** (diagnostics ต้องตรง) แต่เมื่อแถวต้นทางรวม >2,000 จะ debounce 300ms ตาม config (แสดง `กำลังอัปเดต preview…`), ตาราง source ถูก cache ต่อ output object (`mapperTableCache` ใน `App.tsx`) และ modal คง `normalizedTables` เดิมเมื่อ rows/columns/labels ไม่เปลี่ยน (เทียบ row pointer ทีละตัว จึงครอบคลุม multi-port ที่ต่อ array ใหม่ทุกครั้ง) เพื่อไม่ให้ dry-run วิ่งทุก keystroke (production build, 20k แถว: single-table ~197ms → ~35ms, 2 ports parent+child ~120ms → ~10ms ต่อ keystroke); dropdown Reference ID render สูงสุด 300 option (ที่เหลือใช้ Filter ID / Prev-Next)
 - **`CodeEditorModal.tsx`:** Dual JS/Python editor + Snippets + Test Run (`Ctrl+Enter`) + ปุ่ม **Insert Upstream Var** แปลงตัวแปรจากโหนดต้นน้ำเป็น JS (`nodes.id?.body?.data?.id`) หรือ Python (`nodes.get("id", {}).get("body")...`) ตรงตำแหน่งเคอร์เซอร์
 - **`ExecutionDrawer.tsx`:** แท็บ `Items` (Inspect Request/Response JSON, Inline Fix Payload + `Retry Failed`, Export `.xlsx`) และแท็บ `Live Node Trace` (chronological trace ทุกโหนด/ทุกแถว) พร้อมป้ายระบุแหล่งที่มา (`MCP Agent`, `Cron`, `Webhook`) — **Paged mode (prop `itemsPaging`):** เมื่อ Inspect งานที่จบแล้ว (Current Tasks → Recently Finished) `App.tsx` โหลด detail แบบ `items=none` แล้วดึง item logs ทีละ 500 แถวจาก `GET /api/executions/:id/items` พร้อมแถบ `All (N)` / `Failed (N)` (filter ฝั่ง server เพื่อให้แถวที่ fail แก้ & retry ได้เสมอ) และปุ่ม `โหลดเพิ่ม`; ตัวนับ OK/Failed, progress bar และ `Retry Failed (N)` ใช้ `statusCounts` จาก server; ระหว่างรันสด (SSE) ยังเป็นโหมดเดิม (`itemsPaging = null`, items สะสมจาก `item:logged`)

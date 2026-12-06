@@ -328,7 +328,7 @@ export function GroupToComponentModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-emerald-500/45 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/90 px-5 py-3.5">
@@ -337,7 +337,7 @@ export function GroupToComponentModal({
               <Blocks className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-white">
+              <h2 className="text-sm font-bold text-slate-50">
                 Group {selectedNodes.length} Nodes into Reusable Component
               </h2>
               <p className="text-[11px] text-slate-400">
@@ -348,7 +348,7 @@ export function GroupToComponentModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
           >
             <X className="h-4 w-4" />
           </button>
@@ -369,7 +369,7 @@ export function GroupToComponentModal({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. DB: Add Customer (Safe)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-50 outline-none focus:border-emerald-500"
               />
             </div>
             <div>
@@ -379,7 +379,7 @@ export function GroupToComponentModal({
                 onChange={(e) =>
                   setCategory(e.target.value as CustomNodeDefinition['category'])
                 }
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-50 outline-none focus:border-emerald-500"
               >
                 <option value="Action">Action</option>
                 <option value="Transform">Transform</option>
@@ -394,7 +394,7 @@ export function GroupToComponentModal({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="อธิบายหน้าที่ของ Component นี้..."
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-50 outline-none focus:border-emerald-500"
               />
             </div>
           </div>
@@ -444,7 +444,7 @@ export function GroupToComponentModal({
                       )
                     }
                     placeholder="Label"
-                    className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white"
+                    className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-50"
                   />
                   {inputPorts.length > 1 && (
                     <button
@@ -504,7 +504,7 @@ export function GroupToComponentModal({
                       )
                     }
                     placeholder="Label"
-                    className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white"
+                    className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-50"
                   />
                   <select
                     value={p.color}

@@ -690,7 +690,7 @@ export function NodeInspector({
                         <div className="flex min-w-0 flex-1 items-center gap-1.5">
                           <GripVertical className="h-3 w-3 shrink-0 text-slate-600 group-hover:text-cyan-400" />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate font-mono text-[11px] font-medium text-indigo-200 group-hover:text-white">
+                            <div className="truncate font-mono text-[11px] font-medium text-indigo-200 group-hover:text-slate-50">
                               {s.fieldPath || s.path}
                             </div>
                             <div className="truncate text-[10px] text-emerald-300/90">
@@ -921,7 +921,7 @@ export function NodeInspector({
                 type="button"
                 onClick={handleDownloadFullOutput}
                 title="Download the full output as JSON"
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-slate-50"
               >
                 <Download className="h-3 w-3" /> Full JSON
               </button>
@@ -2718,7 +2718,7 @@ export function NodeInspector({
                     onClick={() => onChangeConfig({ ...cfg, color: c })}
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] capitalize ${
                       color === c
-                        ? 'border-white bg-slate-800 font-bold text-white'
+                        ? 'border-slate-50 bg-slate-800 font-bold text-slate-50'
                         : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
                     } disabled:opacity-40`}
                   >
@@ -2740,7 +2740,7 @@ export function NodeInspector({
                     onClick={() => onChangeConfig({ ...cfg, badge: b })}
                     className={`rounded-lg border px-2 py-1 text-[10.5px] font-semibold ${
                       badge === b
-                        ? 'border-white/80 bg-slate-800 text-white'
+                        ? 'border-slate-50/80 bg-slate-800 text-slate-50'
                         : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
                     } disabled:opacity-40`}
                   >
@@ -4231,7 +4231,7 @@ export function NodeInspector({
                   value={cfg.portLabel ?? 'Out'}
                   disabled={configReadOnly}
                   onChange={(e) => onChangeConfig({ ...cfg, portLabel: e.target.value })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-50"
                 />
               </div>
             </div>
@@ -4703,7 +4703,7 @@ export function NodeInspector({
                     #{nodeNumber}
                   </span>
                 )}
-                <span className="truncate text-xs font-semibold text-white">{meta.title}</span>
+                <span className="truncate text-xs font-semibold text-slate-50">{meta.title}</span>
               </div>
               <button
                 type="button"
@@ -4797,7 +4797,7 @@ export function NodeInspector({
             onClick={() => setTab('config')}
             className={`border-b-2 px-2.5 py-2 font-medium transition ${
               tab === 'config'
-                ? 'border-indigo-500 text-white'
+                ? 'border-indigo-500 text-slate-50'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -4808,7 +4808,7 @@ export function NodeInspector({
             onClick={() => setTab('input')}
             className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
               tab === 'input'
-                ? 'border-cyan-400 text-white'
+                ? 'border-cyan-400 text-slate-50'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -4825,8 +4825,8 @@ export function NodeInspector({
             className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
               tab === 'output'
                 ? runtime?.status === 'failed'
-                  ? 'border-rose-500 text-white'
-                  : 'border-emerald-500 text-white'
+                  ? 'border-rose-500 text-slate-50'
+                  : 'border-emerald-500 text-slate-50'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -4845,7 +4845,7 @@ export function NodeInspector({
             onClick={() => setTab('notes')}
             className={`inline-flex items-center gap-1 border-b-2 px-2.5 py-2 font-medium transition ${
               tab === 'notes'
-                ? 'border-sky-400 text-white'
+                ? 'border-sky-400 text-slate-50'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -4898,7 +4898,7 @@ export function NodeInspector({
       {/* 3-Pane Full-Screen n8n-Style Expand Modal (Input | Configuration | Output) */}
       {expandedModal &&
         createPortal(
-          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
             <div className="flex h-[90vh] w-[95vw] max-w-[1600px] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
               {/* Modal Header */}
               <div className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-950/90 px-5 py-3">
@@ -4915,7 +4915,7 @@ export function NodeInspector({
                           #{nodeNumber}
                         </span>
                       )}
-                      <span className="truncate text-sm font-bold text-white">{label}</span>
+                      <span className="truncate text-sm font-bold text-slate-50">{label}</span>
                       <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                         {nodeId}
                       </span>

@@ -358,7 +358,7 @@ export function AuditLogsPage({
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-xs font-semibold text-white">
+                  <span className="truncate text-xs font-semibold text-slate-50">
                     {ex.workflowName}
                   </span>
                   <div className="flex shrink-0 items-center gap-1">
@@ -416,7 +416,7 @@ export function AuditLogsPage({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-5 py-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-sm font-bold text-white">{detail.workflowName}</h2>
+                  <h2 className="text-sm font-bold text-slate-50">{detail.workflowName}</h2>
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
                     {detail.id}
                   </span>
@@ -546,7 +546,7 @@ export function AuditLogsPage({
                         itemsMeta.statusFilter === f
                           ? f === 'failed'
                             ? 'bg-rose-600 text-white'
-                            : 'bg-slate-700 text-white'
+                            : 'bg-slate-700 text-slate-50'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -613,7 +613,7 @@ export function AuditLogsPage({
 
       {/* Inspect Modal with Multi-Step Timeline */}
       {inspectItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4">
           <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 text-xs font-semibold">
               <span>
@@ -822,7 +822,7 @@ export function AuditLogsPage({
 
       {/* Fix Failed Row Modal */}
       {editingItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4">
           <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-amber-500/50 bg-slate-900">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 text-xs font-semibold text-amber-200">
               <span>Edit Failed Row #{editingItem.itemIndex + 1} Payload</span>

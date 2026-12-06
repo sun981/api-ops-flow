@@ -331,7 +331,7 @@ export function CanvasQuickAddMenu({
           <button
             type="button"
             onClick={onClose}
-            className="shrink-0 rounded p-0.5 text-slate-400 hover:text-white"
+            className="shrink-0 rounded p-0.5 text-slate-400 hover:text-slate-50"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -347,7 +347,7 @@ export function CanvasQuickAddMenu({
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder="Search nodes, DB, HTTP, Components..."
-          className="w-full bg-transparent text-xs text-white outline-none placeholder:text-slate-500"
+          className="w-full bg-transparent text-xs text-slate-50 outline-none placeholder:text-slate-500"
         />
         <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
           ESC
@@ -405,7 +405,7 @@ export function CanvasQuickAddMenu({
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-semibold text-white">
+                      <span className="truncate text-xs font-semibold text-slate-50">
                         {entry.title}
                       </span>
                       <span className="shrink-0 rounded bg-emerald-500/20 px-1 py-0.2 font-mono text-[9px] font-bold uppercase text-emerald-300">
@@ -437,7 +437,7 @@ export function CanvasQuickAddMenu({
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-semibold text-white">
+                      <span className="truncate text-xs font-semibold text-slate-50">
                         {entry.title}
                       </span>
                       <span className="shrink-0 rounded bg-fuchsia-500/20 px-1 py-0.2 font-mono text-[9px] font-bold uppercase text-fuchsia-300">

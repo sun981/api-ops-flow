@@ -135,7 +135,7 @@ export function CanvasContextMenu({
   };
 
   const itemCls =
-    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
+    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-40';
 
   const isCompositeNode =
     node?.data.nodeType === 'custom_node' && customNodeDef?.kind === 'composite';

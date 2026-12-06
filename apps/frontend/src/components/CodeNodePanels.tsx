@@ -852,7 +852,7 @@ export function CodeOutputSection({ runner, compact = false }: CodeOutputSection
                     onClick={() => setViewMode('json')}
                     className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
                       effectiveView === 'json'
-                        ? 'bg-slate-800 font-semibold text-white'
+                        ? 'bg-slate-800 font-semibold text-slate-50'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -863,7 +863,7 @@ export function CodeOutputSection({ runner, compact = false }: CodeOutputSection
                     onClick={() => setViewMode('table')}
                     className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
                       effectiveView === 'table'
-                        ? 'bg-slate-800 font-semibold text-white'
+                        ? 'bg-slate-800 font-semibold text-slate-50'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >

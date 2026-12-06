@@ -141,7 +141,7 @@ export function NodeCommentsPanel({
               <button
                 type="button"
                 onClick={() => setNoteMode((m) => (m === 'preview' ? 'edit' : 'preview'))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-300 hover:border-indigo-500 hover:text-white"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-300 hover:border-indigo-500 hover:text-slate-50"
               >
                 {noteMode === 'preview' ? (
                   <>

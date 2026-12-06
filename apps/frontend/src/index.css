@@ -1,6 +1,230 @@
 @import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 
+:root {
+  --rf-bg: #020617;
+  --rf-edge-default: #64748b;
+  --rf-edge-glow-hover: rgba(129, 140, 248, 0.55);
+  --rf-edge-glow-selected: rgba(129, 140, 248, 0.85);
+  --rf-handle-glow: rgba(129, 140, 248, 0.45);
+  --rf-edge-text: #cbd5e1;
+  --rf-edge-textbg: #0f172a;
+  --rf-control-bg: #0f172a;
+  --rf-control-border: #1e293b;
+  --rf-control-hover: #1e293b;
+  --rf-control-icon: #cbd5e1;
+  --rf-minimap-bg: #0f172a;
+  --rf-minimap-border: #1e293b;
+  --scrollbar-thumb: #334155;
+  --scrollbar-thumb-hover: #475569;
+  --surface-code: #090f1d;
+  --modal-backdrop: rgba(2, 6, 23, 0.84);
+  --editor-bg: #090f1d;
+  --editor-gutter-bg: #0f172a;
+  --editor-border: #1e293b;
+  --editor-text: #e2e8f0;
+  --editor-muted: #64748b;
+  --editor-active-line: rgba(99, 102, 241, 0.08);
+  --editor-selection: rgba(99, 102, 241, 0.32);
+  --editor-caret: #818cf8;
+  --editor-tooltip-bg: #0f172a;
+  --editor-tooltip-border: #334155;
+  --editor-accent: #4f46e5;
+}
+
+/*
+ * Light-mode semantic palette calibration:
+ * Keeps safety/operational semantics locked (PROD=rose, UAT=amber, DEV=emerald,
+ * node category accents, status badges, sticky notes, expression pills) while
+ * ensuring crisp WCAG contrast on light surfaces:
+ *   950/900 -> soft pastel tinted containers (e.g. sticky notes, PROD alert boxes)
+ *   600/500 -> rich solid action buttons & borders (white button labels stay sharp)
+ *   400     -> crisp icons, borders & solid loop pills
+ *   300/200 -> deep readable badge/pill text
+ *   100/50  -> darkest text on pastel 950/900 containers
+ */
+html[data-theme-mode="light"] {
+  --color-emerald-50: #022c22;
+  --color-emerald-100: #064e3b;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-500: #059669;
+  --color-emerald-600: #047857;
+  --color-emerald-700: #047857;
+  --color-emerald-800: #a7f3d0;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: #ecfdf5;
+
+  --color-amber-50: #451a03;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-500: #d97706;
+  --color-amber-600: #b45309;
+  --color-amber-700: #92400e;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+
+  --color-rose-50: #4c0519;
+  --color-rose-100: #881337;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-rose-500: #f43f5e;
+  --color-rose-600: #e11d48;
+  --color-rose-700: #be123c;
+  --color-rose-800: #fecdd3;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: #fff1f2;
+
+  --color-red-50: #450a0a;
+  --color-red-100: #7f1d1d;
+  --color-red-200: #991b1b;
+  --color-red-300: #b91c1c;
+  --color-red-400: #dc2626;
+  --color-red-500: #ef4444;
+  --color-red-600: #dc2626;
+  --color-red-700: #b91c1c;
+  --color-red-800: #fecaca;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+
+  --color-sky-50: #082f49;
+  --color-sky-100: #0c4a6e;
+  --color-sky-200: #075985;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-sky-500: #0ea5e9;
+  --color-sky-600: #0284c7;
+  --color-sky-700: #0369a1;
+  --color-sky-800: #bae6fd;
+  --color-sky-900: #e0f2fe;
+  --color-sky-950: #f0f9ff;
+
+  --color-cyan-50: #083344;
+  --color-cyan-100: #164e63;
+  --color-cyan-200: #155e75;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+  --color-cyan-500: #06b6d4;
+  --color-cyan-600: #0891b2;
+  --color-cyan-700: #0e7490;
+  --color-cyan-800: #a5f3fc;
+  --color-cyan-900: #cffafe;
+  --color-cyan-950: #ecfeff;
+
+  --color-violet-50: #2e1065;
+  --color-violet-100: #4c1d95;
+  --color-violet-200: #5b21b6;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+  --color-violet-500: #8b5cf6;
+  --color-violet-600: #7c3aed;
+  --color-violet-700: #6d28d9;
+  --color-violet-800: #ddd6fe;
+  --color-violet-900: #ede9fe;
+  --color-violet-950: #f5f3ff;
+
+  --color-fuchsia-50: #4a044e;
+  --color-fuchsia-100: #701a75;
+  --color-fuchsia-200: #86198f;
+  --color-fuchsia-300: #a21caf;
+  --color-fuchsia-400: #c026d3;
+  --color-fuchsia-500: #d946ef;
+  --color-fuchsia-600: #c026d3;
+  --color-fuchsia-700: #a21caf;
+  --color-fuchsia-800: #f5d0fe;
+  --color-fuchsia-900: #fae8ff;
+  --color-fuchsia-950: #fdf4ff;
+
+  --color-teal-50: #042f2e;
+  --color-teal-100: #134e4a;
+  --color-teal-200: #115e59;
+  --color-teal-300: #0f766e;
+  --color-teal-400: #0d9488;
+  --color-teal-500: #14b8a6;
+  --color-teal-600: #0d9488;
+  --color-teal-700: #0f766e;
+  --color-teal-800: #99f6e4;
+  --color-teal-900: #ccfbf1;
+  --color-teal-950: #f0fdfa;
+
+  --color-orange-50: #431407;
+  --color-orange-100: #7c2d12;
+  --color-orange-200: #9a3412;
+  --color-orange-300: #c2410c;
+  --color-orange-400: #ea580c;
+  --color-orange-500: #f97316;
+  --color-orange-600: #ea580c;
+  --color-orange-700: #c2410c;
+  --color-orange-800: #fed7aa;
+  --color-orange-900: #ffedd5;
+  --color-orange-950: #fff7ed;
+
+  --color-yellow-50: #422006;
+  --color-yellow-100: #713f12;
+  --color-yellow-200: #854d0e;
+  --color-yellow-300: #a16207;
+  --color-yellow-400: #ca8a04;
+  --color-yellow-500: #ca8a04;
+  --color-yellow-600: #a16207;
+  --color-yellow-700: #854d0e;
+  --color-yellow-800: #fef08a;
+  --color-yellow-900: #fef9c3;
+  --color-yellow-950: #fefce8;
+
+  --color-pink-50: #500724;
+  --color-pink-100: #831843;
+  --color-pink-200: #9d174d;
+  --color-pink-300: #be185d;
+  --color-pink-400: #db2777;
+  --color-pink-500: #ec4899;
+  --color-pink-600: #db2777;
+  --color-pink-700: #be185d;
+  --color-pink-800: #fbcfe8;
+  --color-pink-900: #fce7f3;
+  --color-pink-950: #fdf2f8;
+
+  --color-purple-50: #3b0764;
+  --color-purple-100: #581c87;
+  --color-purple-200: #6b21a8;
+  --color-purple-300: #7e22ce;
+  --color-purple-400: #9333ea;
+  --color-purple-500: #a855f7;
+  --color-purple-600: #9333ea;
+  --color-purple-700: #7e22ce;
+  --color-purple-800: #e9d5ff;
+  --color-purple-900: #f3e8ff;
+  --color-purple-950: #faf5ff;
+
+  --color-blue-50: #172554;
+  --color-blue-100: #1e3a8a;
+  --color-blue-200: #1e40af;
+  --color-blue-300: #1d4ed8;
+  --color-blue-400: #2563eb;
+  --color-blue-500: #3b82f6;
+  --color-blue-600: #2563eb;
+  --color-blue-700: #1d4ed8;
+  --color-blue-800: #bfdbfe;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: #eff6ff;
+
+  --color-green-50: #052e16;
+  --color-green-100: #14532d;
+  --color-green-200: #166534;
+  --color-green-300: #15803d;
+  --color-green-400: #16a34a;
+  --color-green-500: #22c55e;
+  --color-green-600: #16a34a;
+  --color-green-700: #15803d;
+  --color-green-800: #bbf7d0;
+  --color-green-900: #dcfce7;
+  --color-green-950: #f0fdf4;
+}
+
 @layer base {
   html,
   body,
@@ -12,25 +236,26 @@
   }
 }
 
-/* React Flow dark mode styling */
+/* React Flow theme-aware styling */
+.react-flow,
 .react-flow__background {
-  background-color: #020617;
+  background-color: var(--rf-bg);
 }
 
 .react-flow__edge-path {
-  stroke: #64748b;
+  stroke: var(--rf-edge-default);
   stroke-width: 2;
   transition: stroke-width 120ms ease, filter 120ms ease;
 }
 
 .react-flow__edge:hover .react-flow__edge-path {
   stroke-width: 3 !important;
-  filter: drop-shadow(0 0 5px rgba(129, 140, 248, 0.55));
+  filter: drop-shadow(0 0 5px var(--rf-edge-glow-hover));
 }
 
 .react-flow__edge.selected .react-flow__edge-path {
   stroke-width: 3 !important;
-  filter: drop-shadow(0 0 6px rgba(129, 140, 248, 0.85));
+  filter: drop-shadow(0 0 6px var(--rf-edge-glow-selected));
 }
 
 .react-flow__handle {
@@ -39,43 +264,46 @@
 
 .react-flow__handle:hover {
   transform: scale(1.28);
-  box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.45);
+  box-shadow: 0 0 0 3px var(--rf-handle-glow);
 }
 
 .react-flow__edge-text {
-  fill: #cbd5e1;
+  fill: var(--rf-edge-text);
   font-size: 11px;
   font-weight: 500;
 }
 
 .react-flow__edge-textbg {
-  fill: #0f172a;
+  fill: var(--rf-edge-textbg);
 }
 
 .react-flow__controls {
-  background: #0f172a;
-  border: 1px solid #1e293b;
+  background: var(--rf-control-bg);
+  border: 1px solid var(--rf-control-border);
   border-radius: 0.5rem;
   overflow: hidden;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
 }
 
 .react-flow__controls-button {
-  background: #0f172a !important;
-  border-bottom: 1px solid #1e293b !important;
-  fill: #cbd5e1 !important;
+  background: var(--rf-control-bg) !important;
+  border-bottom: 1px solid var(--rf-control-border) !important;
+  fill: var(--rf-control-icon) !important;
+  color: var(--rf-control-icon) !important;
 }
 
 .react-flow__controls-button:hover {
-  background: #1e293b !important;
+  background: var(--rf-control-hover) !important;
 }
 
 .react-flow__minimap {
-  background: #0f172a !important;
-  border: 1px solid #1e293b;
+  background: var(--rf-minimap-bg) !important;
+  border: 1px solid var(--rf-minimap-border);
   border-radius: 0.5rem;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
 }
 
-/* Subtle custom scrollbars */
+/* Subtle theme-aware scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -86,10 +314,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: var(--scrollbar-thumb-hover);
 }

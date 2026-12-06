@@ -168,7 +168,7 @@ export function ProjectManagerModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
@@ -177,7 +177,7 @@ export function ProjectManagerModal({
               <FolderKanban className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-white">Manage Projects</h2>
+              <h2 className="text-sm font-bold text-slate-50">Manage Projects</h2>
               <p className="text-[11px] text-slate-400">
                 จัดกลุ่ม Workflow เป็นโปรเจกต์เพื่อกรองและดูแลง่ายขึ้น (Connections / Custom Nodes ยังแชร์ใช้ร่วมกันได้)
               </p>
@@ -186,7 +186,7 @@ export function ProjectManagerModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
           >
             <X className="h-4 w-4" />
           </button>
@@ -215,7 +215,7 @@ export function ProjectManagerModal({
                   }
                 }}
                 placeholder="Project name (e.g. HR Migration, ERP Sync)"
-                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-500"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-50 outline-none focus:border-indigo-500"
               />
               <input
                 value={description}
@@ -294,7 +294,7 @@ export function ProjectManagerModal({
                             autoFocus
                             value={editName}
                             onChange={(e) => setEditName(e.target.value)}
-                            className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white outline-none focus:border-indigo-500"
+                            className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-50 outline-none focus:border-indigo-500"
                           />
                           <input
                             value={editDescription}
@@ -391,7 +391,7 @@ export function ProjectManagerModal({
                               type="button"
                               title="Edit Project"
                               onClick={() => startEdit(proj)}
-                              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                             </button>

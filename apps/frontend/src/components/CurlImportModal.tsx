@@ -33,7 +33,7 @@ export function CurlImportModal({ onClose, onApply }: CurlImportModalProps) {
   const canApply = Boolean(parsed && parsed.detectedFormat !== 'unknown' && parsed.path);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -74,7 +74,7 @@ export function CurlImportModal({ onClose, onApply }: CurlImportModalProps) {
                     // clipboard denied
                   }
                 }}
-                className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-white"
+                className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-slate-50"
               >
                 <ClipboardPaste className="h-3 w-3" /> Paste Clipboard
               </button>

@@ -128,7 +128,7 @@ export function UsersAndRbacPage({
               <Users className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-bold text-white">Team & Role-Based Access Control (RBAC)</h1>
+              <h1 className="text-base font-bold text-slate-50">Team & Role-Based Access Control (RBAC)</h1>
               <p className="text-xs text-slate-400">
                 Manage operator, builder, and admin accounts. All executions record <code>triggeredBy</code> in permanent Audit Logs.
               </p>
@@ -280,7 +280,7 @@ export function UsersAndRbacPage({
               ) : (
                 users.map((u) => (
                   <tr key={u.id} className="hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-mono font-semibold text-white">
+                    <td className="px-4 py-2.5 font-mono font-semibold text-slate-50">
                       {u.username}
                       {currentUser?.id === u.id && (
                         <span className="ml-1.5 rounded bg-indigo-500/20 px-1.5 py-0.5 text-[9px] text-indigo-300">

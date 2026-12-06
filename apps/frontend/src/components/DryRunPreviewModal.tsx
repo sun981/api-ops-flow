@@ -41,7 +41,7 @@ export function DryRunPreviewModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-cyan-500/40 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/90 px-5 py-3.5">
@@ -50,7 +50,7 @@ export function DryRunPreviewModal({
               <Eye className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-50">
                 <span>Dry-Run Request Preview</span>
                 <span
                   className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
@@ -72,7 +72,7 @@ export function DryRunPreviewModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
           >
             <X className="h-4 w-4" />
           </button>

@@ -68,13 +68,13 @@ export function ExportWorkflowModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <FileJson className="h-5 w-5 text-indigo-400" />
             <div>
-              <h2 className="text-sm font-bold text-white">Export Workflow JSON</h2>
+              <h2 className="text-sm font-bold text-slate-50">Export Workflow JSON</h2>
               <p className="text-xs text-slate-400">{workflowName}</p>
             </div>
           </div>
@@ -249,13 +249,13 @@ export function ImportWorkflowModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4 backdrop-blur-sm">
       <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <FileUp className="h-5 w-5 text-emerald-400" />
             <div>
-              <h2 className="text-sm font-bold text-white">Import Workflow JSON</h2>
+              <h2 className="text-sm font-bold text-slate-50">Import Workflow JSON</h2>
               <p className="text-xs text-slate-400">
                 อัปโหลดไฟล์ `.workflow.json` หรือวาง JSON จากเครื่องอื่น / AI Agent
               </p>
@@ -307,7 +307,7 @@ export function ImportWorkflowModal({
                   <input
                     value={nameOverride}
                     onChange={(e) => setNameOverride(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-50"
                   />
                 </div>
                 <div>

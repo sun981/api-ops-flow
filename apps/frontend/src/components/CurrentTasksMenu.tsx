@@ -138,8 +138,8 @@ export function CurrentTasksMenu({
               ? 'border-fuchsia-400/60 bg-fuchsia-500/20 text-fuchsia-100 shadow-lg shadow-fuchsia-500/20 hover:bg-fuchsia-500/30'
               : 'border-sky-400/60 bg-sky-500/20 text-sky-100 shadow-lg shadow-sky-500/20 hover:bg-sky-500/30'
             : open
-              ? 'border-indigo-500/60 bg-slate-800 text-white'
-              : 'border-slate-700 bg-slate-800/90 text-slate-300 hover:bg-slate-700 hover:text-white'
+              ? 'border-indigo-500/60 bg-slate-800 text-slate-50'
+              : 'border-slate-700 bg-slate-800/90 text-slate-300 hover:bg-slate-700 hover:text-slate-50'
         }`}
       >
         {activeTasks.length > 0 ? (
@@ -190,7 +190,7 @@ export function CurrentTasksMenu({
               <div className="flex items-center gap-2">
                 <Activity className="h-4 w-4 text-sky-400" />
                 <div>
-                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-50">
                     Current Tasks
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
@@ -215,7 +215,7 @@ export function CurrentTasksMenu({
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -274,7 +274,7 @@ export function CurrentTasksMenu({
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5">
                                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
-                                <span className="truncate text-xs font-bold text-white">
+                                <span className="truncate text-xs font-bold text-slate-50">
                                   {ex.workflowName}
                                 </span>
                               </div>

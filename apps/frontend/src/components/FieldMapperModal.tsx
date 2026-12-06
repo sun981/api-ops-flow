@@ -1409,7 +1409,7 @@ export function FieldMapperModal({
   const totalKeyErrors = diag.emptyPrimaryKeys.length + diag.duplicatePrimaryKeys.length;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-3 backdrop-blur-sm">
       <div className="flex h-[94vh] w-[97vw] max-w-[1580px] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/85 px-5 py-2.5">
@@ -1418,7 +1418,7 @@ export function FieldMapperModal({
               <ArrowRightLeft className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-slate-50">
                 Visual Field Mapper {isMultiTableUi ? '· Multi-CSV Payload Builder' : '& GET Schema Discovery'}
               </h2>
               <p className="text-[11px] text-slate-400">
@@ -1703,7 +1703,7 @@ export function FieldMapperModal({
                 <button
                   type="button"
                   onClick={() => setShowPasteJson(false)}
-                  className="rounded p-1 text-slate-400 hover:text-white"
+                  className="rounded p-1 text-slate-400 hover:text-slate-50"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1735,7 +1735,7 @@ export function FieldMapperModal({
                 setFetchError(null);
                 setFetchMeta(null);
               }}
-              className="text-slate-400 hover:text-white"
+              className="text-slate-400 hover:text-slate-50"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1817,7 +1817,7 @@ export function FieldMapperModal({
                 <button
                   type="button"
                   onClick={() => setArmedSource(null)}
-                  className="text-indigo-300 hover:text-white"
+                  className="text-indigo-300 hover:text-slate-50"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -2173,7 +2173,7 @@ export function FieldMapperModal({
                                 [field.path]: !prev[field.path],
                               }));
                             }}
-                            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
                           >
                             {isExpanded ? (
                               <ChevronDown className="h-3.5 w-3.5" />
@@ -2507,7 +2507,7 @@ export function FieldMapperModal({
                                   else if (e.key === 'Escape') setAddingItemForArray(null);
                                 }}
                                 placeholder="e.g. email or contact.phone"
-                                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-white outline-none"
+                                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-50 outline-none"
                               />
                               <select
                                 value={newItemType}
@@ -2529,7 +2529,7 @@ export function FieldMapperModal({
                               <button
                                 type="button"
                                 onClick={() => setAddingItemForArray(null)}
-                                className="rounded p-0.5 text-slate-400 hover:text-white"
+                                className="rounded p-0.5 text-slate-400 hover:text-slate-50"
                               >
                                 <X className="h-3 w-3" />
                               </button>
@@ -2590,7 +2590,7 @@ export function FieldMapperModal({
                           {selectedArrayForItem.path}[]
                         </button>
                         <span className="text-slate-500">→</span>
-                        <span className="font-mono text-xs font-bold text-white">
+                        <span className="font-mono text-xs font-bold text-slate-50">
                           {selectedItemField.path}
                         </span>
                         <label className="ml-2 inline-flex items-center gap-1.5 text-xs text-slate-300">
@@ -2674,7 +2674,7 @@ export function FieldMapperModal({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Layers className="h-4 w-4 text-sky-400" />
-                        <span className="font-mono text-xs font-bold text-white">
+                        <span className="font-mono text-xs font-bold text-slate-50">
                           {selectedField.path}[]
                         </span>
                         <label className="ml-1 inline-flex items-center gap-1 text-xs text-slate-300">
@@ -3077,7 +3077,7 @@ export function FieldMapperModal({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Link2 className="h-4 w-4 text-violet-400" />
-                        <span className="font-mono text-xs font-bold text-white">
+                        <span className="font-mono text-xs font-bold text-slate-50">
                           {selectedField.path}
                         </span>
                         <label className="ml-2 inline-flex items-center gap-1.5 text-xs text-slate-300">
@@ -3223,7 +3223,7 @@ export function FieldMapperModal({
                   <button
                     type="button"
                     onClick={() => setShowDiagPanel('none')}
-                    className="text-slate-400 hover:text-white"
+                    className="text-slate-400 hover:text-slate-50"
                   >
                     <X className="h-3 w-3" />
                   </button>

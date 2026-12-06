@@ -305,7 +305,7 @@ export function CodeEditorModal({
   const matchingSnippets = CODE_SNIPPETS.filter((s) => s.language === normalizedConfig.language);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-3 backdrop-blur-sm">
       <div className="flex h-[92vh] w-[96vw] max-w-[1600px] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/80 px-5 py-3">
@@ -314,7 +314,7 @@ export function CodeEditorModal({
               <Code2 className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-slate-50">
                 {nodeLabel ? `${nodeLabel} — Code Workbench` : 'Code Node Workbench'}
               </h2>
               <p className="text-xs text-slate-400">
@@ -438,7 +438,7 @@ export function CodeEditorModal({
           </div>
 
           {/* Column 2: Code Editor (4/12) */}
-          <div className="col-span-4 flex min-h-0 flex-col gap-2 border-r border-slate-800 bg-[#090f1d] p-3">
+          <div className="col-span-4 flex min-h-0 flex-col gap-2 border-r border-slate-800 bg-[var(--surface-code)] p-3">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-[11px] font-semibold text-slate-200">
                 2. โค้ด ({normalizedConfig.language === 'python' ? 'Python 3' : 'JavaScript'})

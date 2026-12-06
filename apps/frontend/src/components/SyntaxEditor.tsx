@@ -4,11 +4,15 @@ import { Compartment, EditorState, Prec, type Extension } from '@codemirror/stat
 import { EditorView, hoverTooltip, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
 import { type Completion, type CompletionContext } from '@codemirror/autocomplete';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { json } from '@codemirror/lang-json';
 import { sql } from '@codemirror/lang-sql';
 import { oneDark } from '@codemirror/theme-one-dark';
+import type { ResolvedThemeTokens } from '@api-ops/shared';
+import { useTheme } from '../theme/ThemeProvider';
 
 export type EditorLanguage = 'javascript' | 'python' | 'json' | 'sql';
 
@@ -46,12 +50,38 @@ function getLanguageExtension(lang: EditorLanguage): Extension {
   }
 }
 
-function buildCustomTheme(height?: string, minHeight?: string): Extension {
+const lightHighlightStyle = HighlightStyle.define([
+  { tag: [t.keyword, t.modifier, t.controlKeyword, t.moduleKeyword], color: '#7c3aed', fontWeight: '500' },
+  { tag: [t.name, t.deleted, t.character, t.macroName], color: '#0f172a' },
+  { tag: [t.propertyName], color: '#0369a1' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.labelName], color: '#2563eb' },
+  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#b45309' },
+  { tag: [t.definition(t.name), t.separator], color: '#0f172a' },
+  { tag: [t.typeName, t.className, t.changed, t.annotation, t.self, t.namespace], color: '#0f766e' },
+  { tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom], color: '#b45309' },
+  { tag: [t.operator, t.operatorKeyword, t.url, t.escape, t.regexp, t.link, t.special(t.string)], color: '#0e7490' },
+  { tag: [t.meta, t.comment], color: '#64748b', fontStyle: 'italic' },
+  { tag: [t.strong], fontWeight: 'bold' },
+  { tag: [t.emphasis], fontStyle: 'italic' },
+  { tag: [t.strikethrough], textDecoration: 'line-through' },
+  { tag: [t.string, t.inserted], color: '#047857' },
+  { tag: [t.invalid], color: '#dc2626' },
+]);
+
+function getSyntaxExtension(dark: boolean): Extension {
+  return dark ? oneDark : syntaxHighlighting(lightHighlightStyle);
+}
+
+function buildCustomTheme(
+  editor: ResolvedThemeTokens['editor'],
+  height?: string,
+  minHeight?: string
+): Extension {
   return EditorView.theme(
     {
       '&': {
-        backgroundColor: '#090f1d',
-        color: '#e2e8f0',
+        backgroundColor: editor.bg,
+        color: editor.text,
         fontSize: '12.5px',
         height: height ?? '100%',
         minHeight: minHeight ?? '140px',
@@ -64,32 +94,40 @@ function buildCustomTheme(height?: string, minHeight?: string): Extension {
       },
       '.cm-content': {
         padding: '10px 0',
-        caretColor: '#818cf8',
+        caretColor: editor.caret,
+      },
+      '.cm-cursor, .cm-dropCursor': {
+        borderLeftColor: editor.caret,
       },
       '.cm-gutters': {
-        backgroundColor: '#0f172a',
-        color: '#64748b',
-        borderRight: '1px solid #1e293b',
+        backgroundColor: editor.gutterBg,
+        color: editor.mutedText,
+        borderRight: `1px solid ${editor.border}`,
         minWidth: '38px',
       },
       '.cm-activeLineGutter': {
-        backgroundColor: '#1e293b',
-        color: '#cbd5e1',
+        backgroundColor: editor.border,
+        color: editor.text,
       },
       '.cm-activeLine': {
-        backgroundColor: 'rgba(99, 102, 241, 0.08)',
+        backgroundColor: editor.activeLine,
       },
       '&.cm-focused .cm-selectionBackground, ::selection': {
-        backgroundColor: 'rgba(99, 102, 241, 0.32)',
+        backgroundColor: editor.selection,
+      },
+      '.cm-tooltip': {
+        backgroundColor: editor.tooltipBg,
+        border: `1px solid ${editor.tooltipBorder}`,
+        color: editor.text,
       },
       '.cm-tooltip-autocomplete': {
-        backgroundColor: '#0f172a',
-        border: '1px solid #334155',
+        backgroundColor: editor.tooltipBg,
+        border: `1px solid ${editor.tooltipBorder}`,
         borderRadius: '8px',
         overflow: 'hidden',
       },
       '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-        backgroundColor: '#4f46e5',
+        backgroundColor: editor.accent,
         color: '#ffffff',
       },
       '.cm-sdk-hover': {
@@ -98,13 +136,13 @@ function buildCustomTheme(height?: string, minHeight?: string): Extension {
         padding: '8px 10px',
         fontSize: '11.5px',
         lineHeight: '1.5',
-        color: '#e2e8f0',
-        backgroundColor: '#0f172a',
-        border: '1px solid #334155',
+        color: editor.text,
+        backgroundColor: editor.tooltipBg,
+        border: `1px solid ${editor.tooltipBorder}`,
         borderRadius: '8px',
       },
     },
-    { dark: true }
+    { dark: editor.dark }
   );
 }
 
@@ -124,6 +162,7 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
   },
   ref
 ) {
+  const { tokens } = useTheme();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
@@ -138,6 +177,7 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
 
   const langCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
+  const syntaxCompartment = useRef(new Compartment());
   const themeCompartment = useRef(new Compartment());
 
   useImperativeHandle(ref, () => ({
@@ -239,7 +279,6 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
       doc: value,
       extensions: [
         basicSetup,
-        oneDark,
         runKeymap,
         keymap.of([indentWithTab]),
         langCompartment.current.of(getLanguageExtension(language)),
@@ -247,7 +286,8 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
-        themeCompartment.current.of(buildCustomTheme(height, minHeight)),
+        syntaxCompartment.current.of(getSyntaxExtension(tokens.editor.dark)),
+        themeCompartment.current.of(buildCustomTheme(tokens.editor, height, minHeight)),
         EditorState.languageData.of(() => [{ autocomplete: workflowCompletionSource }]),
         docsHover,
         ...(placeholder ? [cmPlaceholder(placeholder)] : []),
@@ -303,19 +343,22 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
     });
   }, [readOnly]);
 
-  // Reconfigure sizing dynamically
+  // Reconfigure theme & syntax highlighting live without remounting editor
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: themeCompartment.current.reconfigure(buildCustomTheme(height, minHeight)),
+      effects: [
+        syntaxCompartment.current.reconfigure(getSyntaxExtension(tokens.editor.dark)),
+        themeCompartment.current.reconfigure(buildCustomTheme(tokens.editor, height, minHeight)),
+      ],
     });
-  }, [height, minHeight]);
+  }, [tokens.editor, height, minHeight]);
 
   return (
     <div
       ref={hostRef}
-      className={`overflow-hidden rounded-xl border border-slate-700/80 bg-[#090f1d] focus-within:border-indigo-500/80 ${className}`}
+      className={`overflow-hidden rounded-xl border border-slate-700/80 bg-[var(--editor-bg)] focus-within:border-indigo-500/80 ${className}`}
     />
   );
 });

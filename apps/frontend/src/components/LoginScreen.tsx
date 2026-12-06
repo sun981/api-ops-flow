@@ -35,7 +35,7 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps) {
             A
           </div>
           <div>
-            <h1 className="text-base font-bold text-white">API Ops Flow</h1>
+            <h1 className="text-base font-bold text-slate-50">API Ops Flow</h1>
             <p className="text-xs text-slate-400">Sign in to access operational pipelines</p>
           </div>
         </div>

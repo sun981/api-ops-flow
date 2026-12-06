@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
+  BackgroundVariant,
   Controls,
   Handle,
   MarkerType,
@@ -41,6 +42,7 @@ import type {
   WorkflowDraftStatus,
 } from '@api-ops/shared';
 import { api } from '../api/client';
+import { useTheme } from '../theme/ThemeProvider';
 import { NODE_META } from './WorkflowNodeCard';
 
 interface ReviewChangesModalProps {
@@ -139,7 +141,7 @@ function DiffNodeCard({ data }: NodeProps) {
           <Icon className="h-3.5 w-3.5" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className={`truncate text-xs font-bold ${nodeDiff.status === 'removed' ? 'line-through text-rose-200' : 'text-white'}`}>
+          <div className={`truncate text-xs font-bold ${nodeDiff.status === 'removed' ? 'line-through text-rose-200' : 'text-slate-50'}`}>
             {label}
           </div>
           <div className="text-[10px] uppercase tracking-wider text-slate-400">{meta.title}</div>
@@ -248,7 +250,7 @@ function FieldDiffCard({ entry }: { entry: FieldDiffEntry }) {
       }`}
     >
       <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="text-xs font-bold text-white">{entry.label}</span>
+        <span className="text-xs font-bold text-slate-50">{entry.label}</span>
         <span className={`rounded border px-1.5 py-0.5 text-[9.5px] font-bold uppercase ${catColors[entry.category]}`}>
           {entry.category.replace('_', ' ')}
         </span>
@@ -294,6 +296,13 @@ export function ReviewChangesModal({
   onClose,
   diffOnly,
 }: ReviewChangesModalProps) {
+  const { tokens } = useTheme();
+  const bgVariant =
+    tokens.canvas.gridVariant === 'lines'
+      ? BackgroundVariant.Lines
+      : tokens.canvas.gridVariant === 'cross'
+        ? BackgroundVariant.Cross
+        : BackgroundVariant.Dots;
   const [selectedDraftId, setSelectedDraftId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'diff' | 'evidence' | 'approve'>('diff');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -411,7 +420,7 @@ export function ReviewChangesModal({
           ? '#34d399'
           : ed.status === 'removed'
             ? '#fb7185'
-            : '#475569';
+            : tokens.canvas.edgeDiffUnchanged;
       return {
         id: ed.id,
         source: ed.source,
@@ -419,7 +428,7 @@ export function ReviewChangesModal({
         animated: ed.status === 'added',
         label: ed.status === 'added' ? '+ added' : ed.status === 'removed' ? '- removed' : ed.label,
         labelStyle: { fill: color, fontSize: 10, fontWeight: 700 },
-        labelBgStyle: { fill: '#020617', fillOpacity: 0.85 },
+        labelBgStyle: { fill: tokens.canvas.edgeLabelBg, fillOpacity: 0.9 },
         markerEnd: { type: MarkerType.ArrowClosed, color },
         style: {
           stroke: color,
@@ -428,7 +437,7 @@ export function ReviewChangesModal({
         },
       };
     });
-  }, [diff]);
+  }, [diff, tokens.canvas.edgeDiffUnchanged, tokens.canvas.edgeLabelBg]);
 
   const handleDecision = async (decision: 'approved' | 'changes_requested') => {
     if (!workflowId || !activeDraft) return;
@@ -471,7 +480,7 @@ export function ReviewChangesModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-3 backdrop-blur-sm">
       <div className="flex h-[94vh] w-full max-w-[1540px] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Top Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/95 px-4 py-2.5">
@@ -481,7 +490,7 @@ export function ReviewChangesModal({
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-bold text-white">
+                <h2 className="text-sm font-bold text-slate-50">
                   {diffOnly ? diffOnly.title : `Review AI Changes — ${workflowName}`}
                 </h2>
                 {activeDraft && !diffOnly && <DraftStatusBadge status={activeDraft.status} />}
@@ -519,7 +528,7 @@ export function ReviewChangesModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-50"
             >
               <X className="h-4 w-4" />
             </button>
@@ -703,8 +712,11 @@ export function ReviewChangesModal({
                         nodesConnectable={false}
                         elementsSelectable={true}
                         onNodeClick={(_e, n) => setSelectedNodeId(n.id)}
+                        colorMode={tokens.mode}
                       >
-                        <Background color="#1e293b" gap={20} />
+                        {tokens.canvas.gridVariant !== 'none' && (
+                          <Background variant={bgVariant} color={tokens.canvas.gridDot} gap={20} />
+                        )}
                         <Controls showInteractive={false} />
                       </ReactFlow>
                     </ReactFlowProvider>
@@ -764,7 +776,7 @@ export function ReviewChangesModal({
                       <div className="space-y-2.5">
                         <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900 px-3 py-2">
                           <div>
-                            <div className="text-xs font-bold text-white">
+                            <div className="text-xs font-bold text-slate-50">
                               {selectedNodeDiff.draftLabel ?? selectedNodeDiff.baseLabel}
                             </div>
                             <div className="text-[10.5px] text-slate-400">
@@ -894,7 +906,7 @@ export function ReviewChangesModal({
                                 className="rounded-xl border border-slate-800 bg-slate-900/90 p-2.5 text-xs"
                               >
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className="font-bold text-white">{tbl.nodeLabel}</span>
+                                  <span className="font-bold text-slate-50">{tbl.nodeLabel}</span>
                                   <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
                                     {tbl.matchedRowCount} / {tbl.totalRows} rows
                                   </span>
@@ -932,7 +944,7 @@ export function ReviewChangesModal({
                                       #{st.nodeNumber}
                                     </span>
                                   )}
-                                  <span className="font-bold text-white">{st.nodeLabel}</span>
+                                  <span className="font-bold text-slate-50">{st.nodeLabel}</span>
                                   <span className="text-[10px] uppercase text-slate-500">
                                     {st.nodeType}
                                   </span>
@@ -1029,7 +1041,7 @@ export function ReviewChangesModal({
                             </div>
                             {trace.untestedNodes.map((un, i) => (
                               <div key={i} className="text-[10.5px] text-slate-300">
-                                • <strong className="text-white">{un.nodeLabel}</strong>: {un.reason}
+                                • <strong className="text-slate-50">{un.nodeLabel}</strong>: {un.reason}
                               </div>
                             ))}
                           </div>
@@ -1053,7 +1065,7 @@ export function ReviewChangesModal({
                             >
                               <div className="space-y-1 border-b border-slate-800 bg-slate-950/90 px-3 py-2 text-xs">
                                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <span className="font-bold text-white">{fp.nodeLabel}</span>
+                                  <span className="font-bold text-slate-50">{fp.nodeLabel}</span>
                                   <span
                                     className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
                                       fp.env === 'PROD'
@@ -1150,7 +1162,7 @@ export function ReviewChangesModal({
                             <tbody className="divide-y divide-slate-800">
                               {diff.destinations.map((dest) => (
                                 <tr key={dest.nodeId} className={dest.isProd ? 'bg-rose-950/30' : ''}>
-                                  <td className="px-2.5 py-1.5 font-semibold text-white">
+                                  <td className="px-2.5 py-1.5 font-semibold text-slate-50">
                                     {dest.nodeLabel}
                                   </td>
                                   <td className="px-2.5 py-1.5 font-mono font-bold text-amber-300">
@@ -1317,7 +1329,7 @@ export function ReviewChangesModal({
                               <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-300">
                                 rev #{rec.draftRevision}
                               </span>
-                              <span className="font-bold uppercase text-white">
+                              <span className="font-bold uppercase text-slate-50">
                                 {rec.decision.replace('_', ' ')}
                               </span>
                             </div>

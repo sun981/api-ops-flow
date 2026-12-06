@@ -267,7 +267,7 @@ export function ExecutionDrawer({
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-white"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-slate-50"
           >
             {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
             Execution Monitor
@@ -555,7 +555,7 @@ export function ExecutionDrawer({
                         itemsPaging.statusFilter === f
                           ? f === 'failed'
                             ? 'bg-rose-600 text-white'
-                            : 'bg-slate-700 text-white'
+                            : 'bg-slate-700 text-slate-50'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -640,10 +640,10 @@ export function ExecutionDrawer({
 
       {/* Inspect Modal with Multi-Step Timeline */}
       {inspectItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4">
           <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-              <div className="text-xs font-semibold text-white">
+              <div className="text-xs font-semibold text-slate-50">
                 Row #{inspectItem.itemIndex + 1} ·{' '}
                 {activeInspectStep
                   ? `${activeInspectStep.nodeLabel} (${activeInspectStep.httpMethod} ${activeInspectStep.requestUrl})`
@@ -862,7 +862,7 @@ export function ExecutionDrawer({
 
       {/* Inline Fix Failed Payload Modal */}
       {editingItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modal-backdrop)] p-4">
           <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-amber-500/50 bg-slate-900 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <div className="text-xs font-semibold text-amber-200">

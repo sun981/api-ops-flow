@@ -391,7 +391,7 @@ export function VariablePickerPopover({
                         : group.title.slice(0, 8)}
                 </span>
               )}
-              <span className="truncate font-mono text-[11px] font-semibold text-indigo-200 group-hover:text-white">
+              <span className="truncate font-mono text-[11px] font-semibold text-indigo-200 group-hover:text-slate-50">
                 {opts?.emphasizeLeaf ? leaf : fullField}
               </span>
               {showSubPath && (
@@ -624,7 +624,7 @@ export function VariablePickerPopover({
                                     #{activeGroup.nodeNumber}
                                   </span>
                                 )}
-                                <span className="truncate text-xs font-semibold text-white">
+                                <span className="truncate text-xs font-semibold text-slate-50">
                                   {activeGroup.title}
                                 </span>
                               </div>
