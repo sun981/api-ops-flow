@@ -1,4 +1,6 @@
 import { parseBooleanValue, setByPath } from './expression.js';
+import { normalizeJoinKey } from './codeSdk/core/keys.js';
+import { parseNumberText } from './codeSdk/core/numbers.js';
 import type {
   ArrayChildFilter,
   ArrayFieldMappingRule,
@@ -41,14 +43,7 @@ function findSynonymGroup(normalized: string): number {
   return -1;
 }
 
-/**
- * Strictly normalizes a join key as trimmed text without numeric coercion
- * so leading zeros (e.g. "00127") are always preserved.
- */
-export function normalizeJoinKey(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  return String(value).trim();
-}
+export { normalizeJoinKey };
 
 export function autoMatchColumns(
   sourceColumns: string[],
@@ -173,10 +168,9 @@ function applyTransforms(rawValue: unknown, transforms?: FieldTransformConfig): 
       return val === undefined || val === null ? '' : String(val);
     case 'number': {
       if (typeof val === 'number') return val;
-      const str = String(val).replace(/,/g, '').trim();
-      if (str === '') return undefined;
-      const num = Number(str);
-      return Number.isNaN(num) ? val : num;
+      const parsed = parseNumberText(String(val));
+      if (parsed.kind === 'empty') return undefined;
+      return parsed.kind === 'ok' ? parsed.value : val;
     }
     case 'boolean':
       return parseBooleanValue(val);

@@ -1,4 +1,9 @@
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+import { FORBIDDEN_KEYS, getBySegments, setBySegments, splitPathSegments } from './codeSdk/core/paths.js';
+import { parseBooleanValue } from './codeSdk/core/booleans.js';
+import { formatDatePattern } from './codeSdk/core/dates.js';
+import { parseNumberText } from './codeSdk/core/numbers.js';
+
+export { parseBooleanValue };
 
 /**
  * Normalizes friendly expression shorthands into canonical `$node[...]` paths:
@@ -30,30 +35,7 @@ function normalizeExpressionSyntax(rawPath: string): string {
  */
 export function parsePathSegments(path: string): Array<string | number> {
   if (!path || path === '$') return [];
-  const normalized = normalizeExpressionSyntax(path);
-  const cleaned = normalized.startsWith('$.')
-    ? normalized.slice(2)
-    : normalized.startsWith('$[')
-      ? normalized.slice(1)
-      : normalized;
-
-  const segments: Array<string | number> = [];
-  const regex =
-    /\[\s*"((?:\\.|[^"\\])*)"\s*\]|\[\s*'((?:\\.|[^'\\])*)'\s*\]|\[\s*(\d+)\s*\]|([^.[\]]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(cleaned)) !== null) {
-    if (match[1] !== undefined) {
-      segments.push(match[1].replace(/\\(["\\])/g, '$1'));
-    } else if (match[2] !== undefined) {
-      segments.push(match[2].replace(/\\(['\\])/g, '$1'));
-    } else if (match[3] !== undefined) {
-      segments.push(Number(match[3]));
-    } else if (match[4] !== undefined) {
-      const key = match[4].trim();
-      if (key) segments.push(key);
-    }
-  }
-  return segments;
+  return splitPathSegments(normalizeExpressionSyntax(path));
 }
 
 /**
@@ -70,54 +52,11 @@ export function appendPathSegment(prefix: string, key: string): string {
 
 export function getByPath(obj: unknown, path: string): unknown {
   if (!path || path === '$') return obj;
-  const segments = parsePathSegments(path);
-  let current: unknown = obj;
-  for (const seg of segments) {
-    if (current === null || current === undefined) return undefined;
-    if (typeof seg === 'number') {
-      if (!Array.isArray(current)) return undefined;
-      current = current[seg];
-    } else {
-      if (FORBIDDEN_KEYS.has(seg)) return undefined;
-      if (typeof current === 'string') {
-        if (seg === 'length') {
-          current = current.length;
-          continue;
-        }
-        return undefined;
-      }
-      if (typeof current !== 'object') return undefined;
-      if (Array.isArray(current) && seg === 'length') {
-        current = current.length;
-        continue;
-      }
-      if (!Object.prototype.hasOwnProperty.call(current, seg)) return undefined;
-      current = (current as Record<string, unknown>)[seg];
-    }
-  }
-  return current;
+  return getBySegments(obj, parsePathSegments(path));
 }
 
 export function setByPath(target: Record<string, unknown>, path: string, value: unknown): void {
-  const segments = parsePathSegments(path);
-  if (segments.length === 0) return;
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let current: any = target;
-  for (let i = 0; i < segments.length - 1; i++) {
-    const seg = segments[i];
-    const nextSeg = segments[i + 1];
-    if (typeof seg === 'string' && FORBIDDEN_KEYS.has(seg)) return;
-
-    if (current[seg] === undefined || current[seg] === null || typeof current[seg] !== 'object') {
-      current[seg] = typeof nextSeg === 'number' ? [] : {};
-    }
-    current = current[seg];
-  }
-
-  const last = segments[segments.length - 1];
-  if (typeof last === 'string' && FORBIDDEN_KEYS.has(last)) return;
-  current[last] = value;
+  setBySegments(target, parsePathSegments(path), value);
 }
 
 /**
@@ -303,112 +242,6 @@ function parsePipeArgs(rawArgs: string): string[] {
   return args;
 }
 
-const TRUTHY_BOOL_STRINGS = new Set([
-  'true',
-  '1',
-  'yes',
-  'y',
-  't',
-  'on',
-  'active',
-  'enabled',
-  'ใช่',
-]);
-
-/**
- * Shared strict boolean parser used by both `| bool` pipe filter and Field Mapper boolean cast.
- * Never treats unrecognized non-empty strings like `"off"`, `"f"`, `"-"` as `true`.
- */
-export function parseBooleanValue(value: unknown): boolean {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
-  if (value === null || value === undefined) return false;
-  if (typeof value === 'string') {
-    const s = value.trim().toLowerCase();
-    return TRUTHY_BOOL_STRINGS.has(s);
-  }
-  return Boolean(value);
-}
-
-/**
- * Formats a Date deterministically in UTC by default so browser preview (e.g. UTC+7)
- * and backend Docker containers (UTC) always produce the exact same result.
- * Optional `timeZone` supports `'UTC'`, fixed offsets (`'+07:00'`, `'-05:00'`, `'UTC+7'`),
- * or IANA names (`'Asia/Bangkok'`, `'America/New_York'`).
- */
-function formatDatePattern(date: Date, pattern: string, timeZone = 'UTC'): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const tz = (timeZone || 'UTC').trim();
-
-  const applyParts = (
-    year: string,
-    month: string,
-    day: string,
-    hour: string,
-    minute: string,
-    second: string
-  ) =>
-    pattern
-      .replace(/YYYY/g, year)
-      .replace(/MM/g, month)
-      .replace(/DD/g, day)
-      .replace(/HH/g, hour)
-      .replace(/mm/g, minute)
-      .replace(/ss/g, second);
-
-  const formatUtcDate = (d: Date) =>
-    applyParts(
-      String(d.getUTCFullYear()),
-      pad(d.getUTCMonth() + 1),
-      pad(d.getUTCDate()),
-      pad(d.getUTCHours()),
-      pad(d.getUTCMinutes()),
-      pad(d.getUTCSeconds())
-    );
-
-  if (!tz || tz.toUpperCase() === 'UTC' || tz.toUpperCase() === 'Z') {
-    return formatUtcDate(date);
-  }
-
-  // Fixed offset like "+07:00", "-05:30", "+7", "UTC+7", "GMT-4"
-  const offsetMatch = /^(?:(?:UTC|GMT))?([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(tz);
-  if (offsetMatch) {
-    const sign = offsetMatch[1] === '-' ? -1 : 1;
-    const hours = Number(offsetMatch[2]);
-    const mins = offsetMatch[3] ? Number(offsetMatch[3]) : 0;
-    if (hours <= 14 && mins < 60) {
-      const shifted = new Date(date.getTime() + sign * (hours * 60 + mins) * 60_000);
-      return formatUtcDate(shifted);
-    }
-  }
-
-  // IANA timezone name via Intl.DateTimeFormat
-  try {
-    const dtf = new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    });
-    const parts = dtf.formatToParts(date);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00';
-    return applyParts(
-      get('year'),
-      get('month'),
-      get('day'),
-      get('hour') === '24' ? '00' : get('hour'),
-      get('minute'),
-      get('second')
-    );
-  } catch {
-    return formatUtcDate(date);
-  }
-}
-
 function applySinglePipe(value: unknown, pipeSpec: string): unknown {
   const match = pipeSpec.match(/^([a-zA-Z_][\w]*)(?:\((.*)\))?$/);
   if (!match) return value;
@@ -438,10 +271,9 @@ function applySinglePipe(value: unknown, pipeSpec: string): unknown {
     case 'number':
     case 'num': {
       if (typeof value === 'number') return value;
-      const cleaned = String(value ?? '').replace(/,/g, '').trim();
-      if (!cleaned) return 0;
-      const n = Number(cleaned);
-      return Number.isNaN(n) ? value : n;
+      const parsed = parseNumberText(String(value ?? ''));
+      if (parsed.kind === 'empty') return 0;
+      return parsed.kind === 'ok' ? parsed.value : value;
     }
     case 'boolean':
     case 'bool':
