@@ -1543,6 +1543,7 @@ export interface ExecutionNodeRun {
   itemCount: number;
   outputPreview: unknown;
   output: unknown;
+  logs?: string[];
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
@@ -1760,3 +1761,103 @@ export const HandbookPageSchema = HandbookPageSummarySchema.extend({
   markdown: z.string(),
 });
 export type HandbookPage = z.infer<typeof HandbookPageSchema>;
+
+// ---- MCP Audit & Context Telemetry ----
+export const McpAuditStatusSchema = z.enum(['ok', 'tool_error', 'rpc_error', 'auth_error']);
+export type McpAuditStatus = z.infer<typeof McpAuditStatusSchema>;
+
+export const McpCapStageSchema = z.enum([
+  'none',
+  'pass_1',
+  'pass_2',
+  'pass_3',
+  'pass_4',
+  'hard_fallback',
+]);
+export type McpCapStage = z.infer<typeof McpCapStageSchema>;
+
+export const McpAuditLogSummarySchema = z.object({
+  id: z.string(),
+  rpcId: z.string().nullable(),
+  rpcMethod: z.string(),
+  toolName: z.string().nullable(),
+  clientInfo: z.string(),
+  status: McpAuditStatusSchema,
+  httpStatus: z.number(),
+  durationMs: z.number(),
+  requestChars: z.number(),
+  rawResponseChars: z.number(),
+  responseChars: z.number(),
+  estResponseTokens: z.number(),
+  wasTruncated: z.boolean(),
+  innerTruncated: z.boolean(),
+  capStage: McpCapStageSchema,
+  workflowId: z.string().nullable(),
+  executionId: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type McpAuditLogSummary = z.infer<typeof McpAuditLogSummarySchema>;
+
+export const McpAuditLogDetailSchema = McpAuditLogSummarySchema.extend({
+  requestArgsJson: z.string().nullable(),
+  responseBody: z.string().nullable(),
+});
+export type McpAuditLogDetail = z.infer<typeof McpAuditLogDetailSchema>;
+
+export const McpAuditToolStatsSchema = z.object({
+  toolName: z.string(),
+  callCount: z.number(),
+  errorCount: z.number(),
+  truncatedCount: z.number(),
+  innerTruncatedCount: z.number(),
+  avgRequestChars: z.number(),
+  avgRawResponseChars: z.number(),
+  avgResponseChars: z.number(),
+  maxRawResponseChars: z.number(),
+  maxResponseChars: z.number(),
+  p95ResponseChars: z.number(),
+  totalResponseChars: z.number(),
+  totalEstTokens: z.number(),
+  avgDurationMs: z.number(),
+  maxDurationMs: z.number(),
+});
+export type McpAuditToolStats = z.infer<typeof McpAuditToolStatsSchema>;
+
+export const McpAuditStatsSchema = z.object({
+  totalCalls: z.number(),
+  toolCallCount: z.number(),
+  errorCount: z.number(),
+  truncatedCount: z.number(),
+  innerTruncatedCount: z.number(),
+  avgResponseChars: z.number(),
+  maxResponseChars: z.number(),
+  maxRawResponseChars: z.number(),
+  totalResponseChars: z.number(),
+  totalEstTokens: z.number(),
+  avgDurationMs: z.number(),
+  retentionMaxRows: z.number(),
+  catalogStats: z.object({
+    toolsCount: z.number(),
+    totalSchemaChars: z.number(),
+    estSchemaTokens: z.number(),
+    topLargestTools: z.array(
+      z.object({
+        name: z.string(),
+        schemaChars: z.number(),
+        estTokens: z.number(),
+      })
+    ),
+  }),
+  byMethod: z.array(
+    z.object({
+      rpcMethod: z.string(),
+      callCount: z.number(),
+      avgResponseChars: z.number(),
+      totalEstTokens: z.number(),
+    })
+  ),
+  byTool: z.array(McpAuditToolStatsSchema),
+  recentTruncations: z.array(McpAuditLogSummarySchema),
+});
+export type McpAuditStats = z.infer<typeof McpAuditStatsSchema>;

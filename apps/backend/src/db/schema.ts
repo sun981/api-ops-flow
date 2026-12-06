@@ -143,6 +143,7 @@ export const executionNodeRuns = sqliteTable('execution_node_runs', {
   itemCount: integer('item_count').notNull().default(0),
   outputPreviewJson: text('output_preview_json'),
   outputJson: text('output_json'),
+  logsJson: text('logs_json'),
   error: text('error'),
   startedAt: text('started_at').notNull(),
   finishedAt: text('finished_at'),
@@ -329,5 +330,29 @@ export const workflowReviewDecisions = sqliteTable('workflow_review_decisions', 
   note: text('note').notNull().default(''),
   approvalFingerprint: text('approval_fingerprint').notNull().default(''),
   targetEnv: text('target_env').notNull().default('DEV'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const mcpAuditLogs = sqliteTable('mcp_audit_logs', {
+  id: text('id').primaryKey(),
+  rpcId: text('rpc_id'),
+  rpcMethod: text('rpc_method').notNull(),
+  toolName: text('tool_name'),
+  clientInfo: text('client_info').notNull().default(''),
+  status: text('status').notNull(), // 'ok' | 'tool_error' | 'rpc_error' | 'auth_error'
+  httpStatus: integer('http_status').notNull().default(200),
+  durationMs: integer('duration_ms').notNull().default(0),
+  requestChars: integer('request_chars').notNull().default(0),
+  rawResponseChars: integer('raw_response_chars').notNull().default(0),
+  responseChars: integer('response_chars').notNull().default(0),
+  estResponseTokens: integer('est_response_tokens').notNull().default(0),
+  wasTruncated: integer('was_truncated', { mode: 'boolean' }).notNull().default(false),
+  innerTruncated: integer('inner_truncated', { mode: 'boolean' }).notNull().default(false),
+  capStage: text('cap_stage').notNull().default('none'), // 'none' | 'pass_1'..'pass_4' | 'hard_fallback'
+  workflowId: text('workflow_id'),
+  executionId: text('execution_id'),
+  requestArgsJson: text('request_args_json'),
+  responseBody: text('response_body'),
+  errorMessage: text('error_message'),
   createdAt: text('created_at').notNull(),
 });

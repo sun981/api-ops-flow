@@ -1,7 +1,7 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-12-06
+updated: 2026-12-07
 source_files:
   - apps/backend/src/server.ts
   - apps/backend/src/routes/projects.ts
@@ -15,6 +15,7 @@ source_files:
   - apps/backend/src/routes/presets.ts
   - apps/backend/src/routes/excel.ts
   - apps/backend/src/routes/mcp.ts
+  - apps/backend/src/services/mcpAuditService.ts
   - apps/backend/src/routes/handbook.ts
   - apps/backend/src/services/handbookService.ts
 ---
@@ -133,11 +134,16 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `POST` | `/api/custom-nodes/:id/test` | ทดสอบ Custom Node กับ `sampleInput` และ `params` |
 | `POST` | `/api/custom-nodes/:id/review` | Human review (`approved` / `rejected`) |
 
-### MCP Settings & Server
+### MCP Settings, Audit Telemetry & Server
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET / PUT` | `/api/mcp/settings` | ดู/เปิด-ปิด MCP Server และอ่าน token |
 | `POST` | `/api/mcp/settings/rotate-token` | หมุนสร้าง `mcp_...` Bearer token ใหม่ |
+| `GET` | `/api/mcp/audit` | รายการ MCP Audit Logs พร้อมตัวกรอง (`toolName`, `rpcMethod`, `status`, `truncatedOnly`, `wasTruncated`, `innerTruncated`, `minChars`, `workflowId`, `executionId`, `search`, `from`, `to`, `limit`, `offset`) |
+| `GET` | `/api/mcp/audit/stats` | สรุป Context Analytics: ปริมาณ chars/tokens, อัตรา truncation (`capMcpPayload` + inner compactor), Per-Tool P95/Avg/Max, และขนาด upfront schema ของ `tools/list` (`catalogStats`) |
+| `GET` | `/api/mcp/audit/export` | ส่งออก MCP Audit Logs เป็น `.jsonl` (NDJSON พร้อม args/responseBody สำหรับวิเคราะห์ต่อ) หรือ `?format=csv` |
+| `GET` | `/api/mcp/audit/:id` | รายละเอียดเต็มของ MCP call รวม `requestArgsJson` (redacted) และ `responseBody` ที่ส่งกลับเข้า context จริง |
+| `DELETE` | `/api/mcp/audit` | ล้าง MCP Audit Logs ทั้งหมด หรือ `?olderThanDays=N` (Admin-only เมื่อเปิด Auth/RBAC) |
 | `GET / POST` | `/mcp` | Streamable HTTP JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) |
 
 ---

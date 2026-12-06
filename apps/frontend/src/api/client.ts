@@ -30,6 +30,10 @@ import type {
   HeaderEntry,
   LocalFileRootsConfig,
   MappingPreset,
+  McpAuditLogDetail,
+  McpAuditLogSummary,
+  McpAuditStats,
+  McpAuditStatus,
   NodeCommentSummary,
   NotifyOn,
   ParsedDevToolsSnippet,
@@ -1046,6 +1050,88 @@ export const api = {
 
   async rotateMcpToken(): Promise<{ enabled: boolean; token: string }> {
     return apiFetch('/api/mcp/settings/rotate-token', { method: 'POST' });
+  },
+
+  // MCP Audit & Context Telemetry
+  async listMcpAuditLogs(query?: {
+    toolName?: string;
+    rpcMethod?: string;
+    status?: McpAuditStatus;
+    truncatedOnly?: boolean;
+    minChars?: number;
+    workflowId?: string;
+    executionId?: string;
+    search?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ items: McpAuditLogSummary[]; total: number; limit: number; offset: number }> {
+    const params = new URLSearchParams();
+    if (query?.toolName) params.set('toolName', query.toolName);
+    if (query?.rpcMethod) params.set('rpcMethod', query.rpcMethod);
+    if (query?.status) params.set('status', query.status);
+    if (query?.truncatedOnly) params.set('truncatedOnly', 'true');
+    if (query?.minChars !== undefined && query.minChars > 0) params.set('minChars', String(query.minChars));
+    if (query?.workflowId) params.set('workflowId', query.workflowId);
+    if (query?.executionId) params.set('executionId', query.executionId);
+    if (query?.search) params.set('search', query.search);
+    if (query?.from) params.set('from', query.from);
+    if (query?.to) params.set('to', query.to);
+    if (query?.limit !== undefined) params.set('limit', String(query.limit));
+    if (query?.offset !== undefined) params.set('offset', String(query.offset));
+    const qs = params.toString();
+    return apiFetch(`/api/mcp/audit${qs ? `?${qs}` : ''}`);
+  },
+
+  async getMcpAuditStats(query?: {
+    from?: string;
+    to?: string;
+    toolName?: string;
+  }): Promise<McpAuditStats> {
+    const params = new URLSearchParams();
+    if (query?.from) params.set('from', query.from);
+    if (query?.to) params.set('to', query.to);
+    if (query?.toolName) params.set('toolName', query.toolName);
+    const qs = params.toString();
+    return apiFetch(`/api/mcp/audit/stats${qs ? `?${qs}` : ''}`);
+  },
+
+  async getMcpAuditLogDetail(id: string): Promise<McpAuditLogDetail> {
+    const res = await apiFetch<{ item: McpAuditLogDetail }>(
+      `/api/mcp/audit/${encodeURIComponent(id)}`
+    );
+    return res.item;
+  },
+
+  getMcpAuditExportUrl(
+    query?: {
+      toolName?: string;
+      rpcMethod?: string;
+      status?: McpAuditStatus;
+      truncatedOnly?: boolean;
+      search?: string;
+      from?: string;
+      to?: string;
+    },
+    format: 'jsonl' | 'csv' = 'jsonl'
+  ): string {
+    const params = new URLSearchParams();
+    params.set('format', format);
+    if (query?.toolName) params.set('toolName', query.toolName);
+    if (query?.rpcMethod) params.set('rpcMethod', query.rpcMethod);
+    if (query?.status) params.set('status', query.status);
+    if (query?.truncatedOnly) params.set('truncatedOnly', 'true');
+    if (query?.search) params.set('search', query.search);
+    if (query?.from) params.set('from', query.from);
+    if (query?.to) params.set('to', query.to);
+    return `/api/mcp/audit/export?${params.toString()}`;
+  },
+
+  async clearMcpAuditLogs(olderThanDays?: number): Promise<{ deleted: number }> {
+    const qs =
+      olderThanDays !== undefined ? `?olderThanDays=${encodeURIComponent(String(olderThanDays))}` : '';
+    return apiFetch(`/api/mcp/audit${qs}`, { method: 'DELETE' });
   },
 
   // Workflow Versioning, Diff & Rollback

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   Blocks,
   Bot,
   Check,
@@ -39,6 +40,7 @@ import {
   type Workflow,
 } from '@api-ops/shared';
 import { api } from '../api/client';
+import { McpAuditPanel } from '../components/McpAuditPanel';
 import { SyntaxEditor } from '../components/SyntaxEditor';
 
 interface CustomNodesAndMcpPageProps {
@@ -138,7 +140,8 @@ export function CustomNodesAndMcpPage({
   onOpenWorkflowOnCanvas,
   onOpenComponentOnCanvas,
 }: CustomNodesAndMcpPageProps) {
-  const [subTab, setSubTab] = useState<'nodes' | 'mcp'>('nodes');
+  const [subTab, setSubTab] = useState<'nodes' | 'mcp' | 'audit'>('nodes');
+  const [mcpAuditTruncatedCount, setMcpAuditTruncatedCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState<'all' | ReviewStatus>('all');
   const [kindFilter, setKindFilter] = useState<'all' | CustomNodeKind>('all');
   const [selectedId, setSelectedId] = useState<string | 'new'>(
@@ -453,6 +456,24 @@ export function CustomNodesAndMcpPage({
             <PlugZap className="h-3.5 w-3.5" />
             MCP Server (AI Agent Bridge)
           </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('audit')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              subTab === 'audit'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            MCP Audit &amp; Context Analytics
+            {mcpAuditTruncatedCount > 0 && (
+              <span className="rounded-full bg-amber-400 px-1.5 py-0.2 text-[10px] font-bold text-slate-950">
+                {mcpAuditTruncatedCount}
+              </span>
+            )}
+          </button>
         </div>
 
         <button
@@ -464,7 +485,11 @@ export function CustomNodesAndMcpPage({
         </button>
       </div>
 
-      {subTab === 'mcp' ? (
+      {subTab === 'audit' ? (
+        <McpAuditPanel
+          onStatsLoaded={(s) => setMcpAuditTruncatedCount(s.truncatedCount)}
+        />
+      ) : subTab === 'mcp' ? (
         /* MCP SERVER SETUP SUB-TAB */
         <div className="flex-1 overflow-y-auto p-6">
           <div className="mx-auto max-w-4xl space-y-5">

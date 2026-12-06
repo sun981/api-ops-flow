@@ -213,6 +213,7 @@ function initTables(sqlite: DatabaseSync): void {
       item_count INTEGER NOT NULL DEFAULT 0,
       output_preview_json TEXT,
       output_json TEXT,
+      logs_json TEXT,
       error TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT
@@ -382,6 +383,30 @@ function initTables(sqlite: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+      id TEXT PRIMARY KEY,
+      rpc_id TEXT,
+      rpc_method TEXT NOT NULL,
+      tool_name TEXT,
+      client_info TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,
+      http_status INTEGER NOT NULL DEFAULT 200,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      request_chars INTEGER NOT NULL DEFAULT 0,
+      raw_response_chars INTEGER NOT NULL DEFAULT 0,
+      response_chars INTEGER NOT NULL DEFAULT 0,
+      est_response_tokens INTEGER NOT NULL DEFAULT 0,
+      was_truncated INTEGER NOT NULL DEFAULT 0,
+      inner_truncated INTEGER NOT NULL DEFAULT 0,
+      cap_stage TEXT NOT NULL DEFAULT 'none',
+      workflow_id TEXT,
+      execution_id TEXT,
+      request_args_json TEXT,
+      response_body TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
     CREATE INDEX IF NOT EXISTS idx_item_patches_execution ON execution_item_patches(execution_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_item_patches_item ON execution_item_patches(item_log_id, created_at ASC);
@@ -396,6 +421,10 @@ function initTables(sqlite: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_node_comments_wf_node ON workflow_node_comments(workflow_id, node_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_workflow_drafts_wf ON workflow_change_drafts(workflow_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_workflow_review_decisions_draft ON workflow_review_decisions(draft_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool ON mcp_audit_logs(tool_name, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_mcp_audit_status ON mcp_audit_logs(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_mcp_audit_truncated ON mcp_audit_logs(was_truncated, created_at DESC);
   `);
 
   // Safe idempotent migrations for existing SQLite databases
@@ -425,6 +454,7 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'custom_nodes', 'sub_graph_json', 'TEXT');
 
   ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
+  ensureColumn(sqlite, 'execution_node_runs', 'logs_json', 'TEXT');
   ensureColumn(sqlite, 'mapping_presets', 'array_mappings_json', "TEXT NOT NULL DEFAULT '[]'");
 }
 
@@ -735,6 +765,60 @@ export async function seedStarterData(ctx: DbContext): Promise<void> {
       .insert(schema.appSettings)
       .values({
         key: 'starter_wiki_seeded',
+        value: '1',
+        updatedAt: now,
+      })
+      .onConflictDoNothing();
+  }
+
+  // One-time safe sync of system-owned starter Demo Wiki pages to match Mock Enterprise API (:4100)
+  // (only updates pages still owned by updated_by='system', never overwrites human edits)
+  const wikiV2Flag = await ctx.db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, 'starter_wiki_mock_schema_v2'))
+    .get();
+
+  if (!wikiV2Flag) {
+    const starterWiki = buildStarterWikiData();
+    const existingShelf = await ctx.db
+      .select()
+      .from(schema.wikiShelves)
+      .where(eq(schema.wikiShelves.id, starterWiki.shelf.id))
+      .get();
+    if (existingShelf && existingShelf.createdBy === 'system') {
+      await ctx.db
+        .update(schema.wikiShelves)
+        .set({
+          overviewNotes: starterWiki.shelf.overviewNotes,
+          updatedAt: now,
+        })
+        .where(eq(schema.wikiShelves.id, starterWiki.shelf.id));
+    }
+    for (const page of starterWiki.pages) {
+      const existingPage = await ctx.db
+        .select()
+        .from(schema.wikiPages)
+        .where(eq(schema.wikiPages.id, page.id))
+        .get();
+      if (existingPage && existingPage.updatedBy === 'system') {
+        await ctx.db
+          .update(schema.wikiPages)
+          .set({
+            queryParamsJson: JSON.stringify(page.queryParams),
+            requiredHeadersJson: JSON.stringify(page.requiredHeaders),
+            requestSampleJson: page.requestSampleJson,
+            responseSampleJson: page.responseSampleJson,
+            content: page.content,
+            updatedAt: now,
+          })
+          .where(eq(schema.wikiPages.id, page.id));
+      }
+    }
+    await ctx.db
+      .insert(schema.appSettings)
+      .values({
+        key: 'starter_wiki_mock_schema_v2',
         value: '1',
         updatedAt: now,
       })

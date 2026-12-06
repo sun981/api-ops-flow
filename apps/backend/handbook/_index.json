@@ -16,6 +16,17 @@
           "tags": ["code", "sdk", "recipes", "dates", "excel"]
         }
       ]
+    },
+    {
+      "name": "Workflow Nodes",
+      "pages": [
+        {
+          "id": "nodes/reference",
+          "file": "nodes/reference.md",
+          "order": 1,
+          "tags": ["nodes", "schema", "http_request", "db_operation", "loop", "excel_input", "field_mapper", "sql_query", "export_excel"]
+        }
+      ]
     }
   ]
 }

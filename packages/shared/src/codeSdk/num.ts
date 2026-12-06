@@ -11,7 +11,7 @@ export function parseNumberLike(v: unknown, opts: { currency: boolean }): number
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v !== 'string') return null;
   let s = normalizeDigits(v).replace(/\s+/g, '');
-  if (opts.currency) s = s.replace(/฿/g, '').replace(/THB/gi, '');
+  if (opts.currency) s = s.replace(/฿/g, '').replace(/THB/gi, '').replace(/บาท/g, '');
   let negative = false;
   const paren = /^\((.*)\)$/.exec(s);
   if (paren) {
@@ -43,10 +43,11 @@ export const NUM_DEFS: SdkFnDef[] = [
     name: 'parse',
     signature: 'parse(value) → number | null',
     description:
-      'Lenient number parsing: Thai digits ๐–๙, thousands commas, any whitespace (incl. NBSP), ฿/THB, and (1,200) as -1200. Empty or invalid → null.',
+      'Lenient number parsing: Thai digits ๐–๙, thousands commas, any whitespace (incl. NBSP), ฿/THB/บาท, and (1,200) as -1200. Empty or invalid → null.',
     examples: [
       { call: ['(1,200)'], returns: -1200 },
       { call: ['฿ 1,234.50'], returns: 1234.5 },
+      { call: ['120,000 บาท'], returns: 120000, note: 'Thai Baht suffix' },
       { call: ['๑,๒๐๐'], returns: 1200, note: 'Thai digits' },
       { call: ['1 200'], returns: 1200, note: 'NBSP thousands separator' },
       { call: [''], returns: null },

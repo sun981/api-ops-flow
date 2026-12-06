@@ -335,7 +335,8 @@ export function checkRbacPermission(
   if (
     cleanPath.startsWith('/api/users') ||
     cleanPath === '/api/auth/settings' ||
-    cleanPath.startsWith('/api/mcp/settings')
+    cleanPath.startsWith('/api/mcp/settings') ||
+    (m === 'DELETE' && cleanPath.startsWith('/api/mcp/audit'))
   ) {
     return 'Admin role required for user, auth, or MCP settings management';
   }

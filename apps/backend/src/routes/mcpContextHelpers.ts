@@ -3,6 +3,7 @@ import type {
   ExecutionItemLog,
   ExecutionNodeRun,
   ExecutionStepLog,
+  McpCapStage,
   WorkflowGraph,
   WorkflowNode,
 } from '@api-ops/shared';
@@ -785,6 +786,43 @@ export function compactOutputPreviewForMcp(outputPreview: unknown, nodeType?: st
   }).value;
 }
 
+function compactLoopOutputForMcp(output: unknown): unknown {
+  if (!isPlainObject(output) || !Array.isArray(output.items)) return output;
+  const compactItems = output.items.map((raw) => {
+    if (!isPlainObject(raw)) return raw;
+    const deduped = dedupePreviewRecord(raw) as Record<string, unknown>;
+    // Slim repetitive step fields inside loop items (steps are also in itemLogs)
+    if (Array.isArray(deduped.steps)) {
+      deduped.steps = deduped.steps.slice(0, MCP_ITEM_MAX_STEPS).map((s) => {
+        if (!isPlainObject(s)) return s;
+        const copy: Record<string, unknown> = { ...s };
+        delete copy.maskedHeaders;
+        if (
+          copy.requestBody !== undefined &&
+          raw.requestBody !== undefined &&
+          jsonDeepEqual(copy.requestBody, raw.requestBody)
+        ) {
+          copy.requestBody = '(same as item.requestBody)';
+        }
+        if (
+          copy.responseBody !== undefined &&
+          raw.responseBody !== undefined &&
+          jsonDeepEqual(copy.responseBody, raw.responseBody)
+        ) {
+          copy.responseBody = '(same as item.responseBody)';
+        }
+        return copy;
+      });
+    }
+    delete deduped.maskedHeaders;
+    return deduped;
+  });
+  return {
+    ...output,
+    items: compactItems,
+  };
+}
+
 export function compactExecutionNodeRunForMcp(
   nr: ExecutionNodeRun,
   options: { includeOutput: boolean; maxOutputChars: number; slim?: boolean }
@@ -797,6 +835,7 @@ export function compactExecutionNodeRunForMcp(
       : null;
 
   const errorText = nr.error ? truncateStringWithNote(nr.error, MCP_ITEM_FIELD_MAX_CHARS) : null;
+  const hasLogs = Array.isArray(nr.logs) && nr.logs.length > 0;
 
   // Ultra-lightweight summary for run_workflow_dev non-target nodes (no outputPreview bloat)
   if (options.slim && !options.includeOutput) {
@@ -807,6 +846,7 @@ export function compactExecutionNodeRunForMcp(
       status: nr.status,
       itemCount: nr.itemCount,
       durationMs,
+      ...(hasLogs ? { logCount: nr.logs!.length } : {}),
       error: errorText,
       outputOmitted: true,
     };
@@ -815,6 +855,8 @@ export function compactExecutionNodeRunForMcp(
   // When full capped output IS included (nodeId drill-down, includeNodeOutputs, or run_to_node target),
   // omit outputPreview so we never duplicate the same data twice!
   if (options.includeOutput) {
+    const preparedOutput =
+      nr.nodeType === 'loop' ? compactLoopOutputForMcp(nr.output) : nr.output;
     return {
       id: nr.id,
       nodeId: nr.nodeId,
@@ -822,7 +864,8 @@ export function compactExecutionNodeRunForMcp(
       nodeLabel: nr.nodeLabel,
       status: nr.status,
       itemCount: nr.itemCount,
-      output: capFieldValue(nr.output, options.maxOutputChars),
+      output: capFieldValue(preparedOutput, options.maxOutputChars),
+      ...(hasLogs ? { logs: nr.logs } : {}),
       error: errorText,
       startedAt: nr.startedAt,
       finishedAt: nr.finishedAt,
@@ -839,6 +882,7 @@ export function compactExecutionNodeRunForMcp(
     itemCount: nr.itemCount,
     outputPreview: compactOutputPreviewForMcp(nr.outputPreview, nr.nodeType),
     outputOmitted: true,
+    ...(hasLogs ? { logCount: nr.logs!.length } : {}),
     error: errorText,
     startedAt: nr.startedAt,
     finishedAt: nr.finishedAt,
@@ -910,16 +954,18 @@ const CAP_PASSES: CompactJsonOptions[] = [
 export function capMcpPayload(
   output: unknown,
   options: { maxChars?: number; toolName?: string } = {}
-): { text: string; truncated: boolean; originalChars: number } {
+): { text: string; truncated: boolean; originalChars: number; capStage: McpCapStage } {
   const maxChars = Math.max(1_000, Math.floor(options.maxChars ?? MCP_DEFAULT_MAX_RESPONSE_CHARS));
   const raw = JSON.stringify(output) ?? 'null';
   if (raw.length <= maxChars) {
-    return { text: raw, truncated: false, originalChars: raw.length };
+    return { text: raw, truncated: false, originalChars: raw.length, capStage: 'none' };
   }
 
   const hint = buildTruncationHint(options.toolName);
+  const passStages: McpCapStage[] = ['pass_1', 'pass_2', 'pass_3', 'pass_4'];
 
-  for (const pass of CAP_PASSES) {
+  for (let i = 0; i < CAP_PASSES.length; i += 1) {
+    const pass = CAP_PASSES[i];
     const { value: shrunk } = compactJsonValue(output, pass);
     const candidate = isPlainObject(shrunk)
       ? {
@@ -938,7 +984,12 @@ export function capMcpPayload(
         };
     const serialized = JSON.stringify(candidate);
     if (serialized && serialized.length <= maxChars) {
-      return { text: serialized, truncated: true, originalChars: raw.length };
+      return {
+        text: serialized,
+        truncated: true,
+        originalChars: raw.length,
+        capStage: passStages[i] ?? 'pass_4',
+      };
     }
   }
 
@@ -974,5 +1025,5 @@ export function capMcpPayload(
     });
   }
 
-  return { text: finalText, truncated: true, originalChars: raw.length };
+  return { text: finalText, truncated: true, originalChars: raw.length, capStage: 'hard_fallback' };
 }

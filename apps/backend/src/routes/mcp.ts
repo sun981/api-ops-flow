@@ -14,6 +14,7 @@ import {
   ExcelInputConfigSchema,
   FieldMapperConfigSchema,
   ManualFormConfigSchema,
+  McpAuditStatusSchema,
   normalizeJoinKey,
   parseDevToolsSnippet,
   ProjectColorSchema,
@@ -115,6 +116,19 @@ import {
   listWorkflowNodeComments,
 } from '../services/nodeCommentService.js';
 import { getHandbookPage, listHandbookPages } from '../services/handbookService.js';
+import {
+  clearMcpAuditLogs,
+  detectInnerTruncation,
+  estimateMcpTokens,
+  exportMcpAuditLogs,
+  extractMcpTraceIds,
+  getMcpAuditLogDetail,
+  getMcpAuditStats,
+  listMcpAuditLogs,
+  recordMcpAuditLog,
+  sanitizeMcpArgsForAudit,
+  type McpAuditListFilter,
+} from '../services/mcpAuditService.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -359,7 +373,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. When updating (id provided), existing excel_input rows are automatically preserved if _rowsOmitted=true or rows is empty (unless clearRows=true is explicitly set on the excel_input config). BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Code nodes (type="code"): declare explicit config.inputs: [{ name, value: "{{...}}" }] for every upstream value (e.g. inside a loop bind [{ name: "id", value: "{{loop.item.id}}" }, { name: "name", value: "{{loop.item.name}}" }]; for top-level batch/aggregate bind [{ name: "rows", value: "{{excel_1.rows}}" }]), read them via inputs.<name> (JS) or inputs.get("<name>") (Python), and return a plain JSON object or array directly (no n8n { json: ... } wrappers or redundant loops; leave inputs: [] only for self-contained generators). Always write a short node.data.note stating fields read and returned. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet. For Loop/If/Merge nodes: wire loop-body edges with sourceHandle="item" and post-loop edges with sourceHandle="done"; if_condition uses sourceHandle="true"|"false" and conditions[].operator in eq|neq|gt|gte|lt|lte|contains|not_contains|is_empty|is_not_empty|in_range; to pass per-iteration code/transform outputs to a post-loop node, end the loop body with a merge node (config: { mode: "collect", includeOriginalRow: false, extraFields: [{ key: "...", expression: "{{code_id.field}}" }] }) and read {{loop_id.items}} after "done" (each entry has .extra; iterations skipped by if_condition have extra: {}, so filter non-empty .extra). For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
+      'Create a new workflow or submit/update an AI Change Draft (reviewStatus=pending_review, defaultEnv=DEV; PROD blocked until human approval). Updating with id auto-preserves existing excel_input rows when _rowsOmitted=true or rows is empty (unless clearRows=true). BEFORE AUTHORING: call get_handbook_page(\'nodes/reference\') for exact config & output schemas of all node types (http_request, db_operation, excel_input, field_mapper, sql_query, export_excel, etc.) instead of reverse-engineering old workflows; check API Wiki (search_wiki_pages/get_wiki_page) and set config.wikiPageId on http_request; call get_handbook_page(\'sdk/overview\') before writing JS Code nodes (prefer sdk.*). Key rules: Code nodes declare explicit config.inputs: [{ name, value: "{{...}}" }], read inputs.<name> (JS) / inputs.get("<name>") (Python), return plain JSON object/array, and document fields in node.data.note. Loop uses sourceHandle="item" (body) and sourceHandle="done" (post-loop); if_condition uses sourceHandle="true"|"false"; collect per-iteration outputs via merge ({ mode: "collect", includeOriginalRow: false, extraFields: [{ key, expression }] }) and read {{loop_id.items}} (each entry has .extra; filter empty {}).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -495,7 +509,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_execution_detail',
     description:
-      'Inspect a compact result of a DEV/UAT workflow execution (PROD is blocked). Returns compact nodeRuns (outputPreview; omit huge outputs by default) and bounded, deduplicated itemLogs (default: up to 5 failed items, or up to 5 sample items if 0 failed; huge bodies truncated; API headers masked). Pass nodeId to return ONLY that single node with its capped output (no sibling previews), or itemFilter/itemLimit/itemOffset to paginate itemLogs. For grouped error analysis on large runs, prefer get_failure_summary.',
+      'Inspect a compact result of a DEV/UAT workflow execution (PROD is blocked). Pass nodeId to return ONLY that single node with its capped output (plus Code console.log lines if any) and no sibling previews. When paginating itemLogs via itemFilter ("failed"|"sample"|"all"), nodeRuns are automatically slimmed (no outputPreview bloat), or pass omitNodeRuns=true to skip nodeRuns completely. For grouped error analysis on large runs, prefer get_failure_summary.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -503,12 +517,17 @@ export const MCP_TOOLS_CATALOG = [
         nodeId: {
           type: 'string',
           description:
-            'Optional node ID to return ONLY that single node in nodeRuns with its capped output (omitting sibling previews; also defaults itemFilter to "none" unless explicitly set)',
+            'Optional node ID to return ONLY that single node in nodeRuns with its capped output & logs (omitting sibling previews; defaults itemFilter to "none" unless explicitly set)',
         },
         includeNodeOutputs: {
           type: 'boolean',
           default: false,
           description: 'If true, include capped outputs for all nodeRuns (default false)',
+        },
+        omitNodeRuns: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, omit nodeRuns completely (useful when paginating itemLogs to minimize context)',
         },
         itemFilter: {
           type: 'string',
@@ -797,11 +816,16 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_wiki_page',
     description:
-      'Read the full API Wiki page including Markdown notes/gotchas, HTTP method, path, queryParams, requiredHeaders (secret-masked), requestSampleJson, responseSampleJson, and workflows using this endpoint.',
+      'Read the full API Wiki page including Markdown notes/gotchas, HTTP method, path, queryParams, requiredHeaders (secret-masked), requestSampleJson, and responseSampleJson. Omits usages[] by default for context efficiency (pass includeUsages=true if you need referencing workflows).',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Wiki page ID from search_wiki_pages' },
+        includeUsages: {
+          type: 'boolean',
+          default: false,
+          description: 'If true, include up to 15 workflows referencing this Wiki page (default false)',
+        },
       },
       required: ['id'],
     },
@@ -809,11 +833,14 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'list_handbook_pages',
     description:
-      'List the built-in, read-only Handbook: generated Code SDK reference (sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj) and Code node guides (code-node/getting-started, code-node/sdk-recipes). Returns summaries (id, group, title, tags, order, generated). Read pages with get_handbook_page.',
+      'List the built-in, read-only Handbook: Workflow Nodes config/output reference (nodes/reference), generated Code SDK reference (sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj), and Code node guides (code-node/getting-started, code-node/sdk-recipes). Read pages with get_handbook_page.',
     inputSchema: {
       type: 'object',
       properties: {
-        group: { type: 'string', description: 'Optional group filter, e.g. "Code SDK" or "Code Node"' },
+        group: {
+          type: 'string',
+          description: 'Optional group filter, e.g. "Workflow Nodes", "Code SDK", or "Code Node"',
+        },
       },
     },
   },
@@ -901,8 +928,10 @@ async function buildCompactExecutionForMcp(
   options: {
     nodeId?: string;
     includeNodeOutputs?: boolean;
-    /** When true (run_workflow_dev), omit outputPreview on non-target nodeRuns. */
+    /** When true (run_workflow_dev or itemLogs pagination), omit outputPreview on non-target nodeRuns. */
     slimNodeRuns?: boolean;
+    /** When true (get_execution_detail with omitNodeRuns=true), return empty nodeRuns[]. */
+    omitNodeRuns?: boolean;
     /** When true (get_execution_detail with nodeId), return ONLY the target node in nodeRuns. */
     singleNodeOnly?: boolean;
     itemFilter?: McpExecutionItemFilter;
@@ -919,11 +948,12 @@ async function buildCompactExecutionForMcp(
   const requestedNodeId = options.nodeId?.trim() || undefined;
   const includeNodeOutputs = options.includeNodeOutputs === true;
   const slimNodeRuns = options.slimNodeRuns === true;
+  const omitNodeRuns = options.omitNodeRuns === true && !requestedNodeId && !includeNodeOutputs;
   const singleNodeOnly = options.singleNodeOnly === true && Boolean(requestedNodeId);
 
   // Targeted node output query ONLY when requested (never load unused huge output blobs)
   const outputByNodeId = new Map<string, unknown>();
-  if (includeNodeOutputs || requestedNodeId) {
+  if (!omitNodeRuns && (includeNodeOutputs || requestedNodeId)) {
     const outRows = includeNodeOutputs
       ? await ctx.db
           .select({
@@ -954,9 +984,11 @@ async function buildCompactExecutionForMcp(
   const maxOutputChars = includeNodeOutputs
     ? MCP_NODE_OUTPUT_ALL_MAX_CHARS
     : MCP_NODE_OUTPUT_SINGLE_MAX_CHARS;
-  const sourceNodeRuns = singleNodeOnly
-    ? base.nodeRuns.filter((nr) => nr.nodeId === requestedNodeId)
-    : base.nodeRuns;
+  const sourceNodeRuns = omitNodeRuns
+    ? []
+    : singleNodeOnly
+      ? base.nodeRuns.filter((nr) => nr.nodeId === requestedNodeId)
+      : base.nodeRuns;
   const compactNodeRuns = sourceNodeRuns.map((nr) => {
     const includeThis =
       includeNodeOutputs || (Boolean(requestedNodeId) && nr.nodeId === requestedNodeId);
@@ -1060,7 +1092,8 @@ async function buildCompactExecutionForMcp(
   return {
     ...execHeader,
     nodeRuns: compactNodeRuns,
-    ...(singleNodeOnly ? { totalNodeRuns: base.nodeRuns.length } : {}),
+    ...(singleNodeOnly || omitNodeRuns ? { totalNodeRuns: base.nodeRuns.length } : {}),
+    ...(omitNodeRuns ? { nodeRunsOmitted: true } : {}),
     itemLogs: compactItems,
     nodeOutputsOmitted: !includeNodeOutputs && !singleNodeOnly,
     ...(requestedNodeId ? { outputIncludedForNodeId: requestedNodeId } : {}),
@@ -2214,12 +2247,18 @@ async function executeMcpTool(
       const status = typeof detail?.status === 'string' ? detail.status : summary.status;
       const hasFailures =
         failedCount > 0 || status === 'failed' || waited.failureSummary.totalFailedItems > 0;
+      const targetNodeForHint =
+        mode === 'run_to_node' && typeof args.targetNodeId === 'string' && args.targetNodeId.trim()
+          ? args.targetNodeId.trim()
+          : null;
       return {
         execution: detail ?? summary,
         ...(hasFailures
           ? { failureSummary: compactFailureSummary }
           : {
-              hint: `Execution completed with 0 failures; node outputs and itemLogs omitted. Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect details.`,
+              hint: targetNodeForHint
+                ? `Execution completed with 0 failures; target node "${targetNodeForHint}" output is included above (other node outputs and itemLogs omitted). Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect other nodes.`
+                : `Execution completed with 0 failures; node outputs and itemLogs omitted. Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect details.`,
             }),
       };
     }
@@ -2250,9 +2289,16 @@ async function executeMcpTool(
             ? 'none'
             : undefined;
 
+      const isItemPaginationMode =
+        !requestedNodeId &&
+        args.includeNodeOutputs !== true &&
+        (rawFilter === 'all' || rawFilter === 'failed' || rawFilter === 'sample');
+
       const detail = await buildCompactExecutionForMcp(ctx, executionId, {
         nodeId: requestedNodeId,
         includeNodeOutputs: args.includeNodeOutputs === true,
+        omitNodeRuns: args.omitNodeRuns === true,
+        slimNodeRuns: isItemPaginationMode,
         singleNodeOnly: Boolean(requestedNodeId),
         itemFilter: effectiveItemFilter,
         itemLimit,
@@ -2591,8 +2637,19 @@ async function executeMcpTool(
     case 'get_wiki_page': {
       const id = String(args.id ?? '').trim();
       if (!id) throw new Error('id is required');
-      const page = await getWikiPageById(ctx, id, { includeUsages: true });
+      const includeUsages = args.includeUsages === true;
+      const page = await getWikiPageById(ctx, id, { includeUsages });
       if (!page) throw new Error(`Wiki page "${id}" not found`);
+      if (includeUsages && Array.isArray(page.usages) && page.usages.length > 15) {
+        return {
+          page: {
+            ...page,
+            usages: page.usages.slice(0, 15),
+            totalUsages: page.usages.length,
+            usagesTruncated: true,
+          },
+        };
+      }
       return { page };
     }
 
@@ -2811,6 +2868,88 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
     return rotateMcpToken(ctx);
   });
 
+  // ---- MCP Audit & Context Telemetry APIs ----
+  const parseAuditFilterQuery = (raw: Record<string, unknown>): McpAuditListFilter => {
+    const asBool = (v: unknown): boolean | undefined => {
+      if (v === 'true' || v === '1' || v === true) return true;
+      if (v === 'false' || v === '0' || v === false) return false;
+      return undefined;
+    };
+    const asNum = (v: unknown): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const asStr = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+
+    const statusParsed = McpAuditStatusSchema.safeParse(raw.status);
+    return {
+      toolName: asStr(raw.toolName),
+      rpcMethod: asStr(raw.rpcMethod),
+      status: statusParsed.success ? statusParsed.data : undefined,
+      truncatedOnly: asBool(raw.truncatedOnly),
+      wasTruncated: asBool(raw.wasTruncated),
+      innerTruncated: asBool(raw.innerTruncated),
+      minChars: asNum(raw.minChars),
+      workflowId: asStr(raw.workflowId),
+      executionId: asStr(raw.executionId),
+      search: asStr(raw.search),
+      from: asStr(raw.from),
+      to: asStr(raw.to),
+      limit: asNum(raw.limit),
+      offset: asNum(raw.offset),
+    };
+  };
+
+  app.get('/api/mcp/audit', async (req) => {
+    const query = parseAuditFilterQuery((req.query ?? {}) as Record<string, unknown>);
+    return listMcpAuditLogs(ctx, query);
+  });
+
+  app.get('/api/mcp/audit/stats', async (req) => {
+    const raw = (req.query ?? {}) as Record<string, unknown>;
+    const query = parseAuditFilterQuery(raw);
+    return getMcpAuditStats(ctx, MCP_TOOLS_CATALOG, {
+      from: query.from,
+      to: query.to,
+      toolName: query.toolName,
+    });
+  });
+
+  app.get('/api/mcp/audit/export', async (req, reply) => {
+    const raw = (req.query ?? {}) as Record<string, unknown>;
+    const query = parseAuditFilterQuery(raw);
+    const format = raw.format === 'csv' ? 'csv' : 'jsonl';
+    const exported = exportMcpAuditLogs(ctx, query, format);
+    reply
+      .header('Content-Type', exported.contentType)
+      .header('Content-Disposition', `attachment; filename="${exported.fileName}"`)
+      .header('X-Export-Row-Count', String(exported.rowCount));
+    return exported.content;
+  });
+
+  app.get('/api/mcp/audit/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const item = getMcpAuditLogDetail(ctx, id);
+    if (!item) return reply.code(404).send({ error: 'MCP audit log not found' });
+    return { item };
+  });
+
+  app.delete('/api/mcp/audit', async (req) => {
+    const raw = (req.query ?? {}) as Record<string, unknown>;
+    const olderThanDays =
+      raw.olderThanDays !== undefined && raw.olderThanDays !== ''
+        ? Number(raw.olderThanDays)
+        : undefined;
+    return clearMcpAuditLogs(
+      ctx,
+      olderThanDays !== undefined && Number.isFinite(olderThanDays)
+        ? { olderThanDays }
+        : undefined
+    );
+  });
+
   // MCP Discovery GET
   app.get('/mcp', async () => ({
     name: 'api-ops-flow',
@@ -2822,12 +2961,28 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
 
   // MCP Streamable HTTP JSON-RPC 2.0 Endpoint
   app.post('/mcp', async (req, reply) => {
+    const startedAt = Date.now();
+    const userAgent = String(req.headers['user-agent'] ?? '').slice(0, 160);
+    const body = (req.body ?? {}) as JsonRpcRequest;
+    const id = body.id ?? null;
+    const method = body.method ?? '';
+
     const settings = await getMcpSettings(ctx);
     if (!settings.enabled) {
+      const errMsg = 'MCP server is currently disabled in API Ops Flow settings.';
+      recordMcpAuditLog(ctx, {
+        rpcId: id,
+        rpcMethod: method || 'unknown',
+        clientInfo: userAgent,
+        status: 'rpc_error',
+        httpStatus: 503,
+        durationMs: Date.now() - startedAt,
+        errorMessage: errMsg,
+      });
       return reply.code(503).send({
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32000, message: 'MCP server is currently disabled in API Ops Flow settings.' },
+        error: { code: -32000, message: errMsg },
       });
     }
 
@@ -2838,37 +2993,70 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
       : altToken.trim();
 
     if (!providedToken || providedToken !== settings.token) {
+      const errMsg = 'Unauthorized: Missing or invalid MCP Bearer Token.';
+      recordMcpAuditLog(ctx, {
+        rpcId: id,
+        rpcMethod: method || 'auth_check',
+        clientInfo: userAgent,
+        status: 'auth_error',
+        httpStatus: 401,
+        durationMs: Date.now() - startedAt,
+        errorMessage: errMsg,
+      });
       return reply.code(401).send({
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32001, message: 'Unauthorized: Missing or invalid MCP Bearer Token.' },
+        error: { code: -32001, message: errMsg },
       });
     }
-
-    const body = (req.body ?? {}) as JsonRpcRequest;
-    const id = body.id ?? null;
-    const method = body.method ?? '';
 
     if (method === 'notifications/initialized') {
       return reply.code(202).send({});
     }
 
     if (method === 'initialize') {
+      const clientObj =
+        body.params?.clientInfo && typeof body.params.clientInfo === 'object'
+          ? (body.params.clientInfo as Record<string, unknown>)
+          : null;
+      const clientLabel = clientObj
+        ? [clientObj.name, clientObj.version].filter(Boolean).join('/') || userAgent
+        : userAgent;
+
+      const initResult = {
+        protocolVersion: '2024-11-05',
+        capabilities: {
+          tools: { listChanged: false },
+        },
+        serverInfo: {
+          name: 'api-ops-flow',
+          version: '1.0.0',
+        },
+        instructions:
+          'API Ops Flow MCP Server: 1) Call get_handbook_page(\'nodes/reference\') for exact node config & output schemas instead of inspecting old workflows. 2) Browse API Wiki (list_wiki_shelves, search_wiki_pages, get_wiki_page) and discover DEV/UAT API & DB schemas BEFORE building workflows; contribute discoveries via create_or_update_wiki_page. 3) Call get_handbook_page(\'sdk/overview\') before writing JS Code nodes and prefer global sdk.* over hand-written helpers (Python has no sdk yet). 4) Author reusable Custom Nodes & Workflow drafts with node.data.note and self-test on DEV/UAT (all drafts require human approval before PROD).',
+      };
+      const initText = JSON.stringify(initResult);
+      const { sanitizedJson: reqJson, originalChars: reqChars } = sanitizeMcpArgsForAudit(
+        body.params ?? null
+      );
+      recordMcpAuditLog(ctx, {
+        rpcId: id,
+        rpcMethod: 'initialize',
+        clientInfo: clientLabel,
+        status: 'ok',
+        httpStatus: 200,
+        durationMs: Date.now() - startedAt,
+        requestChars: reqChars,
+        rawResponseChars: initText.length,
+        responseChars: initText.length,
+        estResponseTokens: estimateMcpTokens(initText),
+        requestArgsJson: reqJson,
+        responseBody: initText,
+      });
       return {
         jsonrpc: '2.0',
         id,
-        result: {
-          protocolVersion: '2024-11-05',
-          capabilities: {
-            tools: { listChanged: false },
-          },
-          serverInfo: {
-            name: 'api-ops-flow',
-            version: '1.0.0',
-          },
-          instructions:
-            'API Ops Flow MCP Server: Browse the API Wiki bookshelves (list_wiki_shelves, search_wiki_pages, get_wiki_page) BEFORE building workflows so undocumented/network-capture endpoints are accurate; contribute new discoveries with create_or_update_wiki_page; read/annotate workflow nodes with data.note and add_node_comment; discover DEV/UAT API & DB schemas; author reusable JS/Python Custom Nodes and Workflow drafts; and self-test on DEV/UAT. All created nodes and workflows require human approval in the UI before PROD use. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
-        },
+        result: initResult,
       };
     }
 
@@ -2877,6 +3065,28 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
     }
 
     if (method === 'tools/list') {
+      const fullCatalogJson = JSON.stringify({ tools: MCP_TOOLS_CATALOG });
+      const catalogSummaryBody = JSON.stringify({
+        toolsCount: MCP_TOOLS_CATALOG.length,
+        totalSchemaChars: fullCatalogJson.length,
+        estSchemaTokens: estimateMcpTokens(fullCatalogJson),
+        tools: MCP_TOOLS_CATALOG.map((t) => ({
+          name: t.name,
+          schemaChars: JSON.stringify(t).length,
+        })),
+      });
+      recordMcpAuditLog(ctx, {
+        rpcId: id,
+        rpcMethod: 'tools/list',
+        clientInfo: userAgent,
+        status: 'ok',
+        httpStatus: 200,
+        durationMs: Date.now() - startedAt,
+        rawResponseChars: fullCatalogJson.length,
+        responseChars: fullCatalogJson.length,
+        estResponseTokens: estimateMcpTokens(fullCatalogJson),
+        responseBody: catalogSummaryBody,
+      });
       return {
         jsonrpc: '2.0',
         id,
@@ -2892,13 +3102,39 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
         body.params?.arguments && typeof body.params.arguments === 'object'
           ? (body.params.arguments as Record<string, unknown>)
           : {};
+      const { sanitizedJson: sanitizedArgsJson, originalChars: requestChars } =
+        sanitizeMcpArgsForAudit(toolArgs);
 
       try {
         const output = await executeMcpTool(ctx, toolName, toolArgs);
-        const { text } = capMcpPayload(output, {
+        const innerTruncated = detectInnerTruncation(output);
+        const { text, truncated, originalChars, capStage } = capMcpPayload(output, {
           maxChars: MCP_DEFAULT_MAX_RESPONSE_CHARS,
           toolName,
         });
+        const { workflowId, executionId } = extractMcpTraceIds(toolArgs, output);
+
+        recordMcpAuditLog(ctx, {
+          rpcId: id,
+          rpcMethod: 'tools/call',
+          toolName,
+          clientInfo: userAgent,
+          status: 'ok',
+          httpStatus: 200,
+          durationMs: Date.now() - startedAt,
+          requestChars,
+          rawResponseChars: originalChars,
+          responseChars: text.length,
+          estResponseTokens: estimateMcpTokens(text),
+          wasTruncated: truncated,
+          innerTruncated,
+          capStage,
+          workflowId,
+          executionId,
+          requestArgsJson: sanitizedArgsJson,
+          responseBody: text,
+        });
+
         return {
           jsonrpc: '2.0',
           id,
@@ -2913,6 +3149,26 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
           },
         };
       } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        const { workflowId, executionId } = extractMcpTraceIds(toolArgs, undefined);
+        recordMcpAuditLog(ctx, {
+          rpcId: id,
+          rpcMethod: 'tools/call',
+          toolName,
+          clientInfo: userAgent,
+          status: 'tool_error',
+          httpStatus: 200,
+          durationMs: Date.now() - startedAt,
+          requestChars,
+          rawResponseChars: errText.length,
+          responseChars: errText.length,
+          estResponseTokens: estimateMcpTokens(errText),
+          workflowId,
+          executionId,
+          requestArgsJson: sanitizedArgsJson,
+          responseBody: errText,
+          errorMessage: errText,
+        });
         return {
           jsonrpc: '2.0',
           id,
@@ -2920,7 +3176,7 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
             content: [
               {
                 type: 'text',
-                text: err instanceof Error ? err.message : String(err),
+                text: errText,
               },
             ],
             isError: true,
@@ -2929,10 +3185,21 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
       }
     }
 
+    const notFoundMsg = `Method not found: ${method}`;
+    recordMcpAuditLog(ctx, {
+      rpcId: id,
+      rpcMethod: method || 'unknown',
+      clientInfo: userAgent,
+      status: 'rpc_error',
+      httpStatus: 400,
+      durationMs: Date.now() - startedAt,
+      errorMessage: notFoundMsg,
+    });
+
     return reply.code(400).send({
       jsonrpc: '2.0',
       id,
-      error: { code: -32601, message: `Method not found: ${method}` },
+      error: { code: -32601, message: notFoundMsg },
     });
   });
 }

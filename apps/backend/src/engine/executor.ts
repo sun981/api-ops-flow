@@ -4293,6 +4293,7 @@ async function executeGraphAsync(
       try {
         let output: unknown = null;
         let itemCount = 0;
+        let nodeLogs: string[] | null = null;
 
         const incomingEdges = executableEdges.filter(
           (e) =>
@@ -4871,6 +4872,10 @@ async function executeGraphAsync(
               signal,
             });
 
+            if (Array.isArray(codeRes.logs) && codeRes.logs.length > 0) {
+              nodeLogs = codeRes.logs.slice(0, 50).map((line) => String(line).slice(0, 400));
+            }
+
             if (Array.isArray(codeRes.result)) {
               const arr = codeRes.result;
               output = arr;
@@ -5032,6 +5037,10 @@ async function executeGraphAsync(
               context: nodeContext,
               signal,
             });
+
+            if (Array.isArray(codeRes.logs) && codeRes.logs.length > 0) {
+              nodeLogs = codeRes.logs.slice(0, 50).map((line) => String(line).slice(0, 400));
+            }
 
             if (Array.isArray(codeRes.result)) {
               const arr = codeRes.result;
@@ -5511,6 +5520,7 @@ async function executeGraphAsync(
             itemCount,
             outputPreviewJson: safeJsonStringify(preview),
             outputJson: safeJsonStringify(output),
+            logsJson: nodeLogs ? safeJsonStringify(nodeLogs) : null,
             finishedAt: nodeFinishedAt,
           })
           .where(eq(executionNodeRuns.id, nodeRunId))
@@ -5749,6 +5759,7 @@ export async function getExecutionDetail(
             itemCount: executionNodeRuns.itemCount,
             outputPreviewJson: executionNodeRuns.outputPreviewJson,
             outputJson: drizzleSql<string | null>`NULL`,
+            logsJson: executionNodeRuns.logsJson,
             error: executionNodeRuns.error,
             startedAt: executionNodeRuns.startedAt,
             finishedAt: executionNodeRuns.finishedAt,
@@ -5778,6 +5789,7 @@ export async function getExecutionDetail(
     itemCount: n.itemCount,
     outputPreview: n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null,
     output: n.outputJson ? JSON.parse(n.outputJson) : null,
+    ...(n.logsJson ? { logs: JSON.parse(n.logsJson) as string[] } : {}),
     error: n.error,
     startedAt: n.startedAt,
     finishedAt: n.finishedAt,
