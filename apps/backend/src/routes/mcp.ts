@@ -114,6 +114,7 @@ import {
   createWorkflowNodeComment,
   listWorkflowNodeComments,
 } from '../services/nodeCommentService.js';
+import { getHandbookPage, listHandbookPages } from '../services/handbookService.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -189,7 +190,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_custom_node_draft',
     description:
-      'Create a new reusable Custom Node — either kind="code" (JS/Python sandbox script) OR kind="composite" (ComfyUI-style multi-node Component with inputPorts, outputPorts, paramsSchema, and internal subGraph containing DB/HTTP/If/Code nodes). Always created as pending_review for human approval.',
+      'Create a new reusable Custom Node — either kind="code" (JS/Python sandbox script) OR kind="composite" (ComfyUI-style multi-node Component with inputPorts, outputPorts, paramsSchema, and internal subGraph containing DB/HTTP/If/Code nodes). Always created as pending_review for human approval. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -245,7 +246,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'update_custom_node_draft',
     description:
-      'Update an existing Custom Node or Composite Component (code, subGraph, ports, description, or paramsSchema). Automatically resets reviewStatus to pending_review for human verification.',
+      'Update an existing Custom Node or Composite Component (code, subGraph, ports, description, or paramsSchema). Automatically resets reviewStatus to pending_review for human verification. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -358,7 +359,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. When updating (id provided), existing excel_input rows are automatically preserved if _rowsOmitted=true or rows is empty (unless clearRows=true is explicitly set on the excel_input config). BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Code nodes (type="code"): declare explicit config.inputs: [{ name, value: "{{...}}" }] for every upstream value (e.g. inside a loop bind [{ name: "id", value: "{{loop.item.id}}" }, { name: "name", value: "{{loop.item.name}}" }]; for top-level batch/aggregate bind [{ name: "rows", value: "{{excel_1.rows}}" }]), read them via inputs.<name> (JS) or inputs.get("<name>") (Python), and return a plain JSON object or array directly (no n8n { json: ... } wrappers or redundant loops; leave inputs: [] only for self-contained generators). Always write a short node.data.note stating fields read and returned. For Loop/If/Merge nodes: wire loop-body edges with sourceHandle="item" and post-loop edges with sourceHandle="done"; if_condition uses sourceHandle="true"|"false" and conditions[].operator in eq|neq|gt|gte|lt|lte|contains|not_contains|is_empty|is_not_empty|in_range; to pass per-iteration code/transform outputs to a post-loop node, end the loop body with a merge node (config: { mode: "collect", includeOriginalRow: false, extraFields: [{ key: "...", expression: "{{code_id.field}}" }] }) and read {{loop_id.items}} after "done" (each entry has .extra; iterations skipped by if_condition have extra: {}, so filter non-empty .extra). For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
+      'Create a new workflow or update an existing workflow graph as an AI Draft (reviewStatus=pending_review, defaultEnv=DEV). Cannot execute on PROD until a human approves it in the UI. When updating (id provided), existing excel_input rows are automatically preserved if _rowsOmitted=true or rows is empty (unless clearRows=true is explicitly set on the excel_input config). BEST PRACTICE: Before creating HTTP nodes, check list_wiki_shelves / search_wiki_pages / get_wiki_page for verified or network-captured endpoint specs, link http_request config.wikiPageId to the Wiki page when available, and fill in node.data.note on every key node explaining what it does and any gotchas. For Code nodes (type="code"): declare explicit config.inputs: [{ name, value: "{{...}}" }] for every upstream value (e.g. inside a loop bind [{ name: "id", value: "{{loop.item.id}}" }, { name: "name", value: "{{loop.item.name}}" }]; for top-level batch/aggregate bind [{ name: "rows", value: "{{excel_1.rows}}" }]), read them via inputs.<name> (JS) or inputs.get("<name>") (Python), and return a plain JSON object or array directly (no n8n { json: ... } wrappers or redundant loops; leave inputs: [] only for self-contained generators). Always write a short node.data.note stating fields read and returned. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet. For Loop/If/Merge nodes: wire loop-body edges with sourceHandle="item" and post-loop edges with sourceHandle="done"; if_condition uses sourceHandle="true"|"false" and conditions[].operator in eq|neq|gt|gte|lt|lte|contains|not_contains|is_empty|is_not_empty|in_range; to pass per-iteration code/transform outputs to a post-loop node, end the loop body with a merge node (config: { mode: "collect", includeOriginalRow: false, extraFields: [{ key: "...", expression: "{{code_id.field}}" }] }) and read {{loop_id.items}} after "done" (each entry has .extra; iterations skipped by if_condition have extra: {}, so filter non-empty .extra). For Multi-CSV Field Mapper nodes: wire multiple excel_input nodes via edges[].targetHandle matching field_mapper config.inputPorts[].id, set primaryPortId & primaryKeyColumn (text-normalized, preserves leading zeros like "00127"), define array TargetFields with itemType ("object"|"primitive") & itemFields[], and configure arrayMappings[] ({ targetPath, childPortId, parentKeyColumn?, childKeyColumn, emptyBehavior: "empty_array"|"omit", itemMode: "object"|"primitive", itemMappings[], primitiveRule?, filters[] }). For Multi-CSV SQL Query nodes (type="sql_query"): wire multiple excel_input nodes via edges[].targetHandle matching config.inputPorts[].id ({ id, alias, label, joinKeyColumn? }), set primaryPortId & primaryKeyColumn, write a read-only SQLite SELECT/WITH query aggregating each child table with json_group_array(json_object(...)) in CTEs BEFORE LEFT JOINing onto the primary table, and keep parseJsonColumns=true so JSON arrays/objects stay real JSON downstream (to field_mapper, loop, http_request, or export_excel). For pure mapping-to-file workflows (no API calls): wire field_mapper/sql_query/code directly into export_excel with dataSource="upstream_items" (or "auto"), format="xlsx"|"csv"|"csv_zip", and arrayMode="multi_sheet"|"delimiter"|"json"|"explode" (supports multiple export_excel nodes in one flow).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -801,6 +802,29 @@ export const MCP_TOOLS_CATALOG = [
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Wiki page ID from search_wiki_pages' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_handbook_pages',
+    description:
+      'List the built-in, read-only Handbook: generated Code SDK reference (sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj) and Code node guides (code-node/getting-started, code-node/sdk-recipes). Returns summaries (id, group, title, tags, order, generated). Read pages with get_handbook_page.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: 'Optional group filter, e.g. "Code SDK" or "Code Node"' },
+      },
+    },
+  },
+  {
+    name: 'get_handbook_page',
+    description:
+      'Read one built-in Handbook page as Markdown. Common ids: sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj, code-node/getting-started, code-node/sdk-recipes. Every SDK example shown is executed as a test, so it is safe to copy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Handbook page id, e.g. "sdk/date"' },
       },
       required: ['id'],
     },
@@ -2572,6 +2596,22 @@ async function executeMcpTool(
       return { page };
     }
 
+    case 'list_handbook_pages': {
+      const group = typeof args.group === 'string' ? args.group.trim() : '';
+      const items = listHandbookPages().filter((p) => !group || p.group === group);
+      return { items, count: items.length };
+    }
+
+    case 'get_handbook_page': {
+      const id = String(args.id ?? '').trim();
+      const page = id ? getHandbookPage(id) : null;
+      if (!page) {
+        const valid = listHandbookPages().map((p) => p.id).join(', ');
+        throw new Error(`Handbook page "${id}" not found. Valid ids: ${valid}`);
+      }
+      return { id: page.id, title: page.title, markdown: page.markdown };
+    }
+
     case 'create_or_update_wiki_page': {
       const rawSnippet =
         typeof args.rawDevToolsSnippet === 'string' && args.rawDevToolsSnippet.trim()
@@ -2827,7 +2867,7 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
             version: '1.0.0',
           },
           instructions:
-            'API Ops Flow MCP Server: Browse the API Wiki bookshelves (list_wiki_shelves, search_wiki_pages, get_wiki_page) BEFORE building workflows so undocumented/network-capture endpoints are accurate; contribute new discoveries with create_or_update_wiki_page; read/annotate workflow nodes with data.note and add_node_comment; discover DEV/UAT API & DB schemas; author reusable JS/Python Custom Nodes and Workflow drafts; and self-test on DEV/UAT. All created nodes and workflows require human approval in the UI before PROD use.',
+            'API Ops Flow MCP Server: Browse the API Wiki bookshelves (list_wiki_shelves, search_wiki_pages, get_wiki_page) BEFORE building workflows so undocumented/network-capture endpoints are accurate; contribute new discoveries with create_or_update_wiki_page; read/annotate workflow nodes with data.note and add_node_comment; discover DEV/UAT API & DB schemas; author reusable JS/Python Custom Nodes and Workflow drafts; and self-test on DEV/UAT. All created nodes and workflows require human approval in the UI before PROD use. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
         },
       };
     }
