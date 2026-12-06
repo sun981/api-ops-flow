@@ -1,7 +1,7 @@
 ---
 title: REST API & MCP Reference
 type: architecture
-updated: 2026-12-01
+updated: 2026-12-06
 source_files:
   - apps/backend/src/server.ts
   - apps/backend/src/routes/projects.ts
@@ -15,6 +15,8 @@ source_files:
   - apps/backend/src/routes/presets.ts
   - apps/backend/src/routes/excel.ts
   - apps/backend/src/routes/mcp.ts
+  - apps/backend/src/routes/handbook.ts
+  - apps/backend/src/services/handbookService.ts
 ---
 
 # REST API & MCP Reference
@@ -86,6 +88,12 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `POST` | `/api/wiki/md-sync/push` · `/api/wiki/md-sync/pull` | สั่ง Mirror DB → `.md` ทันที / Pull การแก้ไขและไฟล์ `.md` ใหม่จากดิสก์กลับเข้า SQLite (พร้อม auto-mask secrets และเก็บ revision) |
 | `GET` | `/api/wiki/export-md` | ดาวน์โหลดไฟล์ `.md` ทั้งหมด (หรือ `?shelfId=`) เป็นไฟล์ `.zip` (PKZIP) |
 
+### Built-in Handbook (read-only, Code SDK reference)
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/handbook` | Lists Handbook page summaries (`id`, `title`, `group`, `order`, `tags`). Includes the generated `Code SDK` group (`sdk/overview`, `sdk/<ns>`) and the hand-written pages from `apps/backend/handbook/_index.json`. |
+| `GET` | `/api/handbook/*` | Returns one page (`markdown` with `<!-- sdk:ns.fn -->` directives expanded), e.g. `/api/handbook/sdk/date`. An unknown id returns `404 { error: 'Handbook page not found' }`. There are no write routes. See [Code SDK](../concepts/code-sdk.md). |
+
 ### Multi-User Auth & RBAC (Opt-In)
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
@@ -134,7 +142,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (33 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (35 Tools at `POST /mcp`)
 
 ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)) ทุกผลลัพธ์ของ `tools/call` ถูก serialize แบบ compact JSON (`JSON.stringify` ไม่มี indent) และมี response size guard (`capMcpPayload`, default cap `36,000` chars พร้อม `_truncated` + `_truncationHint`):
 
@@ -173,3 +181,5 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `create_or_update_wiki_page` | สร้างหรืออัปเดตหน้า Guide/Endpoint (รองรับ `rawDevToolsSnippet` cURL/fetch ด้วย) | **ห้ามลบผ่าน MCP**, auto-mask secrets, บังคับ `ai_draft` / `updated_by_ai` + เก็บ revision เดิมอัตโนมัติ |
 | `list_node_comments` | อ่าน Comment Thread ของโหนดใน Workflow | Read-only |
 | `add_node_comment` | โพสต์คอมเมนต์ของ AI Agent (`authorType: 'agent'`) ลงบนโหนดใน Workflow | เขียนเฉพาะ `workflow_node_comments` (**ไม่แก้ `graphJson` และไม่ทำให้สถานะ `approved` ของ PROD หลุด**) |
+| `list_handbook_pages` | Lists Built-in Handbook pages (`id`, `title`, `group`, `tags`); optional `group` filter, e.g. `"Code SDK"` | Read-only |
+| `get_handbook_page` | Reads one Handbook page by `id` (e.g. `sdk/overview`, `sdk/date`, `code-node/sdk-recipes`). An unknown id returns an error listing valid ids. The draft-authoring tools tell agents to read `sdk/overview` before writing JS Code nodes. | Read-only |

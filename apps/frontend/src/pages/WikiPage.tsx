@@ -14,6 +14,7 @@ import {
   History,
   Library,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -29,6 +30,8 @@ import {
 } from 'lucide-react';
 import type {
   Connection,
+  HandbookPage,
+  HandbookPageSummary,
   ParsedDevToolsSnippet,
   ProjectColor,
   WikiExportBundle,
@@ -46,6 +49,7 @@ import { api } from '../api/client';
 import { MarkdownViewer } from '../components/MarkdownViewer';
 import { CurlImportModal } from '../components/CurlImportModal';
 import { SyntaxEditor } from '../components/SyntaxEditor';
+import { HandbookSidebarGroup } from '../components/HandbookSidebarGroup';
 
 const SHELF_COLORS: Array<{ key: ProjectColor; dot: string; activeBg: string; border: string }> = [
   { key: 'indigo', dot: 'bg-indigo-400', activeBg: 'bg-indigo-500/15 text-indigo-200', border: 'border-indigo-500/40' },
@@ -118,7 +122,7 @@ interface PageDraft {
 interface WikiPageProps {
   connections: Connection[];
   canEdit: boolean;
-  initialTarget?: { shelfId?: string; pageId?: string } | null;
+  initialTarget?: { shelfId?: string; pageId?: string; handbookId?: string } | null;
   onConsumeInitialTarget?: () => void;
   onUseEndpointInWorkflow?: (page: WikiPage, shelf?: WikiShelf) => void;
   onJumpToWorkflowNode?: (workflowId: string, nodeId: string) => void;
@@ -139,6 +143,11 @@ export function WikiPage({
   const [selectedShelfId, setSelectedShelfId] = useState<string>('');
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<WikiPage | null>(null);
+  // Built-in Handbook (read-only, served from the backend, never part of the user's shelves)
+  const [handbookPages, setHandbookPages] = useState<HandbookPageSummary[]>([]);
+  const [selectedHandbookId, setSelectedHandbookId] = useState<string | null>(null);
+  const [handbookPage, setHandbookPage] = useState<HandbookPage | null>(null);
+  const [loadingHandbook, setLoadingHandbook] = useState(false);
   const [loadingPage, setLoadingPage] = useState(false);
 
   // Filters
@@ -224,10 +233,60 @@ export function WikiPage({
     if (initialTarget.shelfId) setSelectedShelfId(initialTarget.shelfId);
     if (initialTarget.pageId) {
       setSelectedPageId(initialTarget.pageId);
+      setSelectedHandbookId(null);
+      setEditingDraft(null);
+    }
+    if (initialTarget.handbookId) {
+      setSelectedHandbookId(initialTarget.handbookId);
       setEditingDraft(null);
     }
     onConsumeInitialTarget?.();
   }, [initialTarget, onConsumeInitialTarget]);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .listHandbookPages()
+      .then((items) => {
+        if (alive) setHandbookPages(items);
+      })
+      .catch(() => {
+        if (alive) setHandbookPages([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedHandbookId) {
+      setHandbookPage(null);
+      return;
+    }
+    let alive = true;
+    setLoadingHandbook(true);
+    api
+      .getHandbookPage(selectedHandbookId)
+      .then((p) => {
+        if (alive) setHandbookPage(p);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setHandbookPage(null);
+        onNotify(err instanceof Error ? err.message : 'Failed to load Handbook page');
+      })
+      .finally(() => {
+        if (alive) setLoadingHandbook(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedHandbookId, onNotify]);
+
+  // Starting an edit always leaves the read-only Handbook view.
+  useEffect(() => {
+    if (editingDraft) setSelectedHandbookId(null);
+  }, [editingDraft]);
 
   const loadPageDetail = useCallback(async (pageId: string) => {
     setLoadingPage(true);
@@ -605,10 +664,21 @@ export function WikiPage({
         </div>
 
         <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
+          <HandbookSidebarGroup
+            pages={handbookPages}
+            selectedId={selectedHandbookId}
+            searchQuery={searchQuery}
+            onSelect={(id) => {
+              setEditingDraft(null);
+              setSelectedHandbookId(id);
+            }}
+          />
+
           <button
             type="button"
             onClick={() => {
               setSelectedShelfId('');
+              setSelectedHandbookId(null);
               setEditingDraft(null);
             }}
             className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
@@ -635,6 +705,7 @@ export function WikiPage({
                 key={shelf.id}
                 onClick={() => {
                   setSelectedShelfId(shelf.id);
+                  setSelectedHandbookId(null);
                   setEditingDraft(null);
                 }}
                 className={`group cursor-pointer rounded-xl border px-3 py-2.5 transition ${
@@ -903,13 +974,14 @@ export function WikiPage({
                   {sectionName} ({sectionPages.length})
                 </div>
                 {sectionPages.map((p) => {
-                  const isSelected = !editingDraft && selectedPageId === p.id;
+                  const isSelected = !editingDraft && !selectedHandbookId && selectedPageId === p.id;
                   return (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => {
                         setEditingDraft(null);
+                        setSelectedHandbookId(null);
                         setSelectedPageId(p.id);
                       }}
                       className={`w-full rounded-xl border px-3 py-2 text-left transition ${
@@ -1355,6 +1427,32 @@ export function WikiPage({
                     className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
                   />
                 </div>
+              )}
+            </div>
+          </div>
+        ) : selectedHandbookId ? (
+          /* ---- BUILT-IN HANDBOOK (read-only: no edit / verify / delete / revisions) ---- */
+          <div className="flex h-full flex-col">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/60 px-6 py-3.5">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-[11px] text-teal-300">
+                  <Lock className="h-3 w-3" /> Built-in · read-only
+                  {handbookPage ? <span className="text-slate-500">· {handbookPage.group}</span> : null}
+                </div>
+                <h1 className="truncate text-lg font-bold text-slate-100">
+                  {handbookPage?.title ?? selectedHandbookId}
+                </h1>
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto px-6 py-5">
+              {loadingHandbook ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin" /> Loading Handbook...
+                </div>
+              ) : handbookPage ? (
+                <MarkdownViewer content={handbookPage.markdown} />
+              ) : (
+                <div className="text-xs text-slate-400">Handbook page not found.</div>
               )}
             </div>
           </div>

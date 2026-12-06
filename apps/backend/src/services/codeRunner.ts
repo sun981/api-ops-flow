@@ -1,4 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import type {
   CodeExecutionErrorDetails,
   CodeExecutionMode,
@@ -7,6 +9,30 @@ import type {
 
 const RESULT_MARKER = '__API_OPS_RESULT__:';
 const MAX_OUTPUT_BYTES = 15 * 1024 * 1024;
+
+/**
+ * File URL of the built Code SDK (`@api-ops/shared/code-sdk` → shared `dist/codeSdk/index.js`).
+ * The JS sandbox child `import()`s it and exposes `createSdk()` as `globalThis.sdk`.
+ * Resolved once; `null` means the child gets a Proxy that throws "Code SDK unavailable".
+ */
+function resolveCodeSdkModuleUrl(): string | null {
+  try {
+    const url = import.meta.resolve('@api-ops/shared/code-sdk');
+    if (url.startsWith('file:')) return url;
+  } catch {
+    // fall through to createRequire
+  }
+  try {
+    return pathToFileURL(createRequire(import.meta.url).resolve('@api-ops/shared/code-sdk')).href;
+  } catch {
+    console.warn(
+      '[codeRunner] Could not resolve @api-ops/shared/code-sdk (is packages/shared built?); Code node `sdk` will be unavailable.'
+    );
+    return null;
+  }
+}
+
+export const CODE_SDK_MODULE_URL: string | null = resolveCodeSdkModuleUrl();
 
 export interface CodeRunInput {
   language: CodeLanguage;
@@ -24,6 +50,8 @@ export interface CodeRunInput {
   inputs?: Record<string, unknown>;
   singleItemMode?: boolean;
   signal?: AbortSignal;
+  /** Override of the Code SDK module URL (tests). Defaults to CODE_SDK_MODULE_URL; null disables it. */
+  sdkModuleUrl?: string | null;
 }
 
 export interface CodeRunResult {
@@ -152,6 +180,20 @@ async function main() {
   globalThis.context = context;
   globalThis.params = params;
 
+  // Code SDK: a global (not a wrapper parameter) so user code may still declare its own \`sdk\`.
+  // If the module cannot load, \`sdk\` throws on first use only, so code that ignores it still runs.
+  const unavailableSdk = (reason) =>
+    new Proxy({}, { get() { throw new Error('Code SDK unavailable: ' + reason); } });
+  let sdk;
+  try {
+    sdk = payload.sdkModuleUrl
+      ? (await import(payload.sdkModuleUrl)).createSdk()
+      : unavailableSdk('module not resolved');
+  } catch (e) {
+    sdk = unavailableSdk(String((e && e.message) || e));
+  }
+  globalThis.sdk = sdk;
+
   try {
     const fn = new vm.Script(
       '(async function(inputs, console) {\\n' + String(payload.code ?? '') + '\\n})',
@@ -261,6 +303,10 @@ def format_py_error(exc):
         details["snippet"] = snippet
     return headline, details
 
+class _SdkUnavailable:
+    def __getattr__(self, name):
+        raise RuntimeError("sdk is JavaScript-only in this version. See Handbook: sdk/overview")
+
 def main():
     raw = sys.stdin.read()
     payload = json.loads(raw)
@@ -276,6 +322,7 @@ def main():
 
     log_buf = io.StringIO()
     ns = {"__builtins__": __builtins__}
+    ns["sdk"] = _SdkUnavailable()
 
     try:
         if mode == "all_items":
@@ -517,6 +564,7 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
       context: input.context ?? {},
       params: input.params ?? {},
       inputs: input.inputs ?? {},
+      sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,
     });
 
     child.stdin.write(stdinPayload, 'utf8');

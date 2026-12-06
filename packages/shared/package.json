@@ -8,6 +8,11 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./code-sdk": {
+      "types": "./dist/codeSdk/index.d.ts",
+      "import": "./dist/codeSdk/index.js",
+      "default": "./dist/codeSdk/index.js"
     }
   },
   "scripts": {

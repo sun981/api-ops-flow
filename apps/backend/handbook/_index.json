@@ -1,0 +1,21 @@
+{
+  "groups": [
+    {
+      "name": "Code Node",
+      "pages": [
+        {
+          "id": "code-node/getting-started",
+          "file": "code-node/getting-started.md",
+          "order": 1,
+          "tags": ["code", "inputs", "javascript", "python"]
+        },
+        {
+          "id": "code-node/sdk-recipes",
+          "file": "code-node/sdk-recipes.md",
+          "order": 2,
+          "tags": ["code", "sdk", "recipes", "dates", "excel"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Code2, Sparkles } from 'lucide-react';
+import { BookMarked, Check, Code2, Sparkles } from 'lucide-react';
 import type { Completion } from '@codemirror/autocomplete';
 import {
   DEFAULT_JS_CODE,
@@ -14,6 +14,7 @@ import {
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
+import { buildSdkCompletions, buildSdkHoverDocs } from '../lib/sdkCompletions';
 import {
   CodeInputsSection,
   CodeNodeNoteBanner,
@@ -35,6 +36,8 @@ interface CodeEditorModalProps {
   onRunUpstreamNode?: (nodeId: string) => void;
   onHoverNode?: (nodeId: string | null) => void;
   isLocked?: boolean;
+  /** Opens a built-in Handbook page (e.g. 'sdk/overview') in the Handbook peek modal. */
+  onOpenHandbook?: (id: string) => void;
 }
 
 interface SnippetDef {
@@ -46,6 +49,23 @@ interface SnippetDef {
 }
 
 const CODE_SNIPPETS: SnippetDef[] = [
+  {
+    id: 'sdk-clean-dates',
+    label: 'Clean dates with sdk.date.parse (JS)',
+    language: 'javascript',
+    suggestedInputs: [
+      {
+        name: 'rows',
+        value: '[{"id":"001","date":"01/12/2568"},{"id":"002","date":45992},{"id":"003","date":"1/12/68"}]',
+      },
+    ],
+    code: `// แปลงวันที่ปน พ.ศ./Excel serial/dd/MM/yyyy ให้เป็น ISO
+const rows = Array.isArray(inputs.rows) ? inputs.rows : [];
+return rows.map((r) => ({
+  ...r,
+  date: sdk.date.parse(r.date, { twoDigitYear: 'BE' }),
+}));`,
+  },
   {
     id: 'js_map_object',
     label: 'แปลงฟิลด์เป็น Object (JS)',
@@ -194,6 +214,7 @@ export function CodeEditorModal({
   onRunUpstreamNode,
   onHoverNode,
   isLocked = false,
+  onOpenHandbook,
 }: CodeEditorModalProps) {
   const editorRef = useRef<SyntaxEditorHandle | null>(null);
   const [pyAvailable, setPyAvailable] = useState<boolean | null>(null);
@@ -248,6 +269,7 @@ export function CodeEditorModal({
       );
     }
 
+    if (normalizedConfig.language === 'javascript') base.push(...buildSdkCompletions());
     return base;
   }, [isLegacyPerItem, normalizedConfig.language, runner.effectivePreview.rowDetails]);
 
@@ -358,6 +380,18 @@ export function CodeEditorModal({
               ))}
             </select>
 
+            {normalizedConfig.language === 'javascript' && onOpenHandbook && (
+              <button
+                type="button"
+                onClick={() => onOpenHandbook('sdk/overview')}
+                title="Built-in Code SDK reference (sdk.str / num / to / date / arr / obj)"
+                className="inline-flex items-center gap-1 rounded-lg border border-teal-500/40 bg-teal-500/10 px-2.5 py-1.5 text-xs font-semibold text-teal-200 hover:bg-teal-500/20"
+              >
+                <BookMarked className="h-3.5 w-3.5" />
+                SDK
+              </button>
+            )}
+
             <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
               <span>Timeout:</span>
               <input
@@ -459,6 +493,7 @@ export function CodeEditorModal({
               readOnly={isLocked}
               height="100%"
               completions={editorCompletions}
+              hoverDocs={normalizedConfig.language === 'javascript' ? buildSdkHoverDocs() : undefined}
               onRunShortcut={() => void runner.handleRunPreview()}
               placeholder={
                 normalizedConfig.language === 'javascript'
