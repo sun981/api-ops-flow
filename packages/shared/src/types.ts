@@ -1744,3 +1744,19 @@ export function createDefaultNodeConfig(type: NodeType): Record<string, unknown>
       return ComponentOutputConfigSchema.parse({});
   }
 }
+
+// ---- Built-in Handbook (read-only docs served from apps/backend/handbook + generated SDK reference) ----
+export const HandbookPageSummarySchema = z.object({
+  id: z.string(),
+  group: z.string(),
+  title: z.string(),
+  tags: z.array(z.string()).default([]),
+  order: z.number(),
+  generated: z.boolean(),
+});
+export type HandbookPageSummary = z.infer<typeof HandbookPageSummarySchema>;
+
+export const HandbookPageSchema = HandbookPageSummarySchema.extend({
+  markdown: z.string(),
+});
+export type HandbookPage = z.infer<typeof HandbookPageSchema>;
