@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-12-06
+updated: 2026-12-07
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,11 @@ updated: 2026-12-06
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-12-07] lint | Node Count Drift (17 → 18) & Code SDK Plan Closed
+- **Problem:** `AGENTS.md`, `llms.txt` and `index.md` still described 17 built-in node types and omitted `sql_query`, while `NodeTypeSchema` and `architecture/node-catalog.md` have 18.
+- **Change:** Corrected the count to 18 and added `sql_query` to the lists. Marked the Code SDK spec and plan (`docs/superpowers/`) as implemented via PR #13.
+- **Wiki pages updated:** `index.md`, `log.md`; root `AGENTS.md`, `llms.txt`.
 
 ## [2026-12-06] feat | Code Node Standard SDK (`sdk.*`) & Built-in Handbook (Issue #12)
 - **Problem:** JS Code nodes re-implemented date, number and array cleaning by hand (Buddhist era, Excel serials, Thai digits, `฿`, groupBy). The same rules already existed in the expression pipe, Field Mapper and If evaluator, but were not reachable from the sandbox. There was also no in-app reference that agents or users could read.

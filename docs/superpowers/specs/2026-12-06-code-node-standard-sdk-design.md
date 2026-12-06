@@ -1,7 +1,7 @@
 # Code Node Standard SDK & Built-in Handbook — Design
 
 - **Date:** 2026-12-06
-- **Status:** Approved in brainstorming, pending written-spec review
+- **Status:** Implemented — merged via PR #13 (closes issue #12). Python SDK and other §12 items remain out of scope.
 - **Scope:** Standard SDK (`sdk.*`) for **JavaScript** Code nodes, a built-in read-only Handbook (SDK reference + Code node guides) shown in the Wiki page and exposed over MCP, and editor autocomplete. Python SDK, the API-call SDK, user libraries, and sandbox fs/network hardening are out of scope (see §12).
 
 ## 1. Problem

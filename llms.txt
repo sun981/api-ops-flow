@@ -16,7 +16,7 @@
 
 ## Architecture & Reference Pages
 - [System Overview & Deployment](./docs/wiki/architecture/system-overview.md): Monorepo layout, shared-first contract, local dev, and Docker single-container runtime.
-- [Node Catalog (17 Built-in Types)](./docs/wiki/architecture/node-catalog.md): Full config/output contract for all 17 node types (including `db_operation`, `component_input`, `component_output`, and ComfyUI-style Composite `custom_node`) and checklist for adding a new node.
+- [Node Catalog (18 Built-in Types)](./docs/wiki/architecture/node-catalog.md): Full config/output contract for all 18 node types (including `sql_query`, `db_operation`, `component_input`, `component_output`, and ComfyUI-style Composite `custom_node`) and checklist for adding a new node.
 - [Database & Storage](./docs/wiki/architecture/database-and-storage.md): `node:sqlite` WAL + Drizzle `sqlite-proxy`, all 13 table schemas, and multi-dialect Database Connections (`PostgreSQL` / `MySQL` / `SQLite` / `MSSQL`).
 - [REST API & MCP Reference](./docs/wiki/architecture/api-and-mcp-reference.md): All Fastify REST endpoints, DB test/introspection routes, SSE protocol, 35 MCP tools (including `inspect_db_schema` and `get_handbook_page`), and Portable Workflow JSON v1.0.
 - [Frontend Canvas & UX](./docs/wiki/architecture/frontend-canvas-and-ux.md): React Flow canvas, ComfyUI Component Grouping & Subgraph Drill-Down, Loop Boundaries, Waterfall Auto-Layout, 3-tab Node Inspector, and CodeMirror 6 (JS/Python/JSON/SQL).

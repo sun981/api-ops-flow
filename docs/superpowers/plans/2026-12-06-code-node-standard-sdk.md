@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-code-node-standard-sdk-design.md`
 
+**Status:** Complete. All 11 tasks were implemented and verified (build, typecheck, tests, browser and a Docker smoke test); merged via PR #13.
+
 ## Global Constraints
 
 - SDK is JavaScript-only in this release; Python Code nodes get a stub that raises `RuntimeError("sdk is JavaScript-only in this version. See Handbook: sdk/overview")`.
