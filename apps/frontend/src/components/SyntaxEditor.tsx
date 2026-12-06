@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { basicSetup } from 'codemirror';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
-import { EditorView, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
+import { EditorView, hoverTooltip, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
 import { type Completion, type CompletionContext } from '@codemirror/autocomplete';
 import { javascript } from '@codemirror/lang-javascript';
@@ -26,6 +26,8 @@ interface SyntaxEditorProps {
   minHeight?: string;
   placeholder?: string;
   completions?: Completion[];
+  /** Hover docs keyed by dotted identifier (e.g. `sdk.date.parse`); shown when hovering that word. */
+  hoverDocs?: Record<string, string>;
   onRunShortcut?: () => void;
   className?: string;
 }
@@ -90,6 +92,17 @@ function buildCustomTheme(height?: string, minHeight?: string): Extension {
         backgroundColor: '#4f46e5',
         color: '#ffffff',
       },
+      '.cm-sdk-hover': {
+        maxWidth: '460px',
+        whiteSpace: 'pre-wrap',
+        padding: '8px 10px',
+        fontSize: '11.5px',
+        lineHeight: '1.5',
+        color: '#e2e8f0',
+        backgroundColor: '#0f172a',
+        border: '1px solid #334155',
+        borderRadius: '8px',
+      },
     },
     { dark: true }
   );
@@ -105,6 +118,7 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
     minHeight,
     placeholder,
     completions = [],
+    hoverDocs,
     onRunShortcut,
     className = '',
   },
@@ -115,10 +129,12 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRunShortcut);
   const completionsRef = useRef(completions);
+  const hoverDocsRef = useRef(hoverDocs);
 
   onChangeRef.current = onChange;
   onRunRef.current = onRunShortcut;
   completionsRef.current = completions;
+  hoverDocsRef.current = hoverDocs;
 
   const langCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
@@ -167,6 +183,43 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
       };
     };
 
+    const docsHover = hoverTooltip((view, pos) => {
+      const docs = hoverDocsRef.current;
+      if (!docs) return null;
+      const line = view.state.doc.lineAt(pos);
+      const offset = pos - line.from;
+      const re = /[\w$]+(?:\.[\w$]+)*/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(line.text))) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (offset < start || offset > end) continue;
+        // Hovering `date` in `sdk.date.parse` shows `sdk.date` docs; hovering `parse` shows the function.
+        const parts = m[0].split('.');
+        let acc = 0;
+        let key = '';
+        for (const part of parts) {
+          key = key ? `${key}.${part}` : part;
+          acc += (acc ? 1 : 0) + part.length;
+          if (start + acc >= offset) break;
+        }
+        const doc = docs[key];
+        if (!doc) return null;
+        return {
+          pos: start,
+          end,
+          above: true,
+          create() {
+            const dom = document.createElement('div');
+            dom.className = 'cm-sdk-hover';
+            dom.textContent = doc;
+            return { dom };
+          },
+        };
+      }
+      return null;
+    });
+
     const runKeymap = Prec.highest(
       keymap.of([
         {
@@ -196,6 +249,7 @@ export const SyntaxEditor = forwardRef<SyntaxEditorHandle, SyntaxEditorProps>(fu
         ]),
         themeCompartment.current.of(buildCustomTheme(height, minHeight)),
         EditorState.languageData.of(() => [{ autocomplete: workflowCompletionSource }]),
+        docsHover,
         ...(placeholder ? [cmPlaceholder(placeholder)] : []),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {

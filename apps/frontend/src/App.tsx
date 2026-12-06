@@ -6474,6 +6474,7 @@ export default function App() {
           <CodeEditorModal
             open={Boolean(codeModalNodeId)}
             onClose={() => setCodeModalNodeId(null)}
+            onOpenHandbook={setHandbookPeekId}
             config={codeNode.data.config as unknown as CodeNodeConfig}
             onChange={(nextCfg) => {
               setNodes((prev) =>
@@ -6753,6 +6754,8 @@ export default function App() {
             setWikiInitialTarget({ handbookId: id });
             setPageTab('wiki');
             setHandbookPeekId(null);
+            // The Code workbench sits above every page; close it so the Wiki is visible (edits are already live in node state).
+            setCodeModalNodeId(null);
           }}
         />
       )}

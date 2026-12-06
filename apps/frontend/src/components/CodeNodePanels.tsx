@@ -38,6 +38,7 @@ import {
 import { api } from '../api/client';
 import { ExpressionInput } from './ExpressionInput';
 import { SyntaxEditor, type SyntaxEditorHandle } from './SyntaxEditor';
+import { buildSdkCompletions, buildSdkHoverDocs } from '../lib/sdkCompletions';
 
 export const PREVIEW_ARRAY_LIMIT_OPTIONS = [1, 3, 5, 10] as const;
 
@@ -1128,6 +1129,7 @@ export function CodeNodeInspectorSection({
         { label: 'index', type: 'variable', detail: 'Legacy 0-based row index' }
       );
     }
+    if (normalizedConfig.language === 'javascript') base.push(...buildSdkCompletions());
     return base;
   }, [isLegacyPerItem, normalizedConfig.language, runner.effectivePreview.rowDetails]);
 
@@ -1254,6 +1256,7 @@ export function CodeNodeInspectorSection({
           readOnly={readOnly}
           height="210px"
           completions={completions}
+          hoverDocs={normalizedConfig.language === 'javascript' ? buildSdkHoverDocs() : undefined}
           onRunShortcut={() => void runner.handleRunPreview()}
           placeholder={
             normalizedConfig.language === 'javascript'
