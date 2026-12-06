@@ -162,6 +162,7 @@ import {
   WikiPeekModal,
   type SaveToWikiPrefill,
 } from './components/WikiQuickModal';
+import { HandbookPeekModal } from './components/HandbookPeekModal';
 
 const FieldMapperModal = lazy(() =>
   import('./components/FieldMapperModal').then((m) => ({ default: m.FieldMapperModal }))
@@ -793,7 +794,10 @@ export default function App() {
   const [wikiInitialTarget, setWikiInitialTarget] = useState<{
     shelfId?: string;
     pageId?: string;
+    handbookId?: string;
   } | null>(null);
+  // Built-in Handbook peek (Code SDK reference) opened from the Code editor
+  const [handbookPeekId, setHandbookPeekId] = useState<string | null>(null);
 
   // ComfyUI-style Component Subgraph Drill-Down Stack (supports nested Components!)
   const [componentStack, setComponentStack] = useState<
@@ -6740,6 +6744,18 @@ export default function App() {
           />
         );
       })()}
+
+      {handbookPeekId && (
+        <HandbookPeekModal
+          initialId={handbookPeekId}
+          onClose={() => setHandbookPeekId(null)}
+          onOpenInWiki={(id) => {
+            setWikiInitialTarget({ handbookId: id });
+            setPageTab('wiki');
+            setHandbookPeekId(null);
+          }}
+        />
+      )}
 
       {/* API Wiki Quick Modals (Peek / Pick / Save from Canvas & Audit Logs) */}
       {wikiPeekPageId && (

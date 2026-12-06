@@ -25,6 +25,8 @@ import type {
   ExecutionStreamEvent,
   ExecutionSummary,
   FieldMappingRule,
+  HandbookPage,
+  HandbookPageSummary,
   HeaderEntry,
   LocalFileRootsConfig,
   MappingPreset,
@@ -1167,6 +1169,18 @@ export const api = {
 
   async deleteUser(id: string): Promise<void> {
     await apiFetch(`/api/users/${id}`, { method: 'DELETE' });
+  },
+
+  // Built-in Handbook (read-only SDK reference + Code node guides)
+  async listHandbookPages(): Promise<HandbookPageSummary[]> {
+    const res = await apiFetch<{ items: HandbookPageSummary[] }>('/api/handbook');
+    return res.items;
+  },
+
+  async getHandbookPage(id: string): Promise<HandbookPage> {
+    const path = id.split('/').map(encodeURIComponent).join('/');
+    const res = await apiFetch<{ page: HandbookPage }>(`/api/handbook/${path}`);
+    return res.page;
   },
 
   // API Wiki (Knowledge Bookshelf)
