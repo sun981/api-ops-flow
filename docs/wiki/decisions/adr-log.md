@@ -146,9 +146,9 @@ updated: 2026-12-06
   4. **Defaults:** UTC timezone, day-first, BE years ≥ 2400, two-digit years return `null` unless `twoDigitYear` is given. Python gets a JS-only stub for now.
 - **Benchmark (Windows, 20 sequential spawns, median overhead vs. no SDK; budget ≤ 15 ms):**
   - First implementation: 17.4 / 14.5 / 18.8 / 18.3 ms across 4 runs (over budget). The cause was an eager `new Intl.Collator('th')` at module load (≈ 5 ms).
-  - With the collator created lazily (first `sdk.arr.sortBy` on text): **13.7 / 11.8 / 14.3 / 14.7 ms**, within budget and asserted in `apps/backend/src/codeSdk.test.ts`.
+  - With the collator created lazily (first `sdk.arr.sortBy` on text): **13.7 / 11.8 / 14.3 / 14.7 ms**, within budget. `apps/backend/src/codeSdk.test.ts` always reports the overhead and asserts ≤ 15 ms when run with `SDK_BENCH_ASSERT=1` (opt-in, because shared CI machines vary).
   - For reference, a spawn without the SDK takes ≈ 41 ms. Importing the module graph accounts for ≈ 12 ms of the overhead; a trivial ESM import takes ≈ 2 ms.
 - **Alternatives rejected:**
   - *esbuild-bundled string injected into the runner:* adds a build step and a second artifact to keep in sync. Its load-time gain matters only if the budget is exceeded, so it stays the documented fallback (same public API).
   - *Vendoring dayjs/lodash into the sandbox:* adds third-party code to the sandbox and a larger load. It also does not know Thai/BE/Excel rules, which would still need custom code that diverges from the pipe and mapper rules.
-- **Consequences:** `sdk.date.parse('01/12/2568')` returns `'2025-12-01'` in preview, workflow runs, per-item legacy nodes and Docker. Each JS spawn costs ~12–15 ms more. New SDK functions must stay inside `codeSdk/` and keep the module cheap to load: anything heavy at module level breaks the benchmark test.
+- **Consequences:** `sdk.date.parse('01/12/2568')` returns `'2025-12-01'` in preview, workflow runs (top-level, loop body) and per-item legacy nodes. The Docker image copies `packages/shared/dist` and `apps/backend/handbook`. Each JS spawn costs ~12–15 ms more. New SDK functions must stay inside `codeSdk/` and keep the module cheap to load: anything heavy at module level breaks the benchmark test.

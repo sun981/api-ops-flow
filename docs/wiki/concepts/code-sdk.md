@@ -62,7 +62,7 @@ The full reference is the **Built-in Handbook** (Wiki tab → *Built-in* group, 
 4. If loading fails, `sdk` is a `Proxy` that throws `Code SDK unavailable: <reason>` on first use. Code that never touches `sdk` still runs.
 5. **Python is not supported:** Python nodes get an `_SdkUnavailable` stub that raises `sdk is JavaScript-only in this version`.
 
-This covers every path: `/api/code/test` preview, workflow runs (top-level, loop body, composite subgraph), per-item legacy nodes, and Docker. The Docker image ships `packages/shared/dist` and `apps/backend/handbook`.
+All of these paths go through `runUserCode`, so they all get `sdk`: `/api/code/test` preview, workflow runs (top-level, loop body, composite subgraph) and legacy `per_item` nodes. Tests in `apps/backend/src/codeSdk.test.ts` cover the preview, top-level, loop-body and `per_item` paths. The Docker image ships `packages/shared/dist` and `apps/backend/handbook`.
 
 ## 4. Date Defaults
 

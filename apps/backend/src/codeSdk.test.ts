@@ -109,4 +109,116 @@ describe('Code SDK via the preview route', () => {
     expect(res.statusCode).toBe(200);
     expect((res.json() as { result: unknown }).result).toBe(1200);
   });
+
+  it('workflow run exposes sdk to top-level (inputs), legacy per_item and loop-body Code nodes', async () => {
+    const createWf = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: {
+        name: 'Code SDK in workflow run',
+        defaultEnv: 'DEV',
+        graph: {
+          nodes: [
+            {
+              id: 'excel_1',
+              type: 'excel_input',
+              position: { x: 0, y: 0 },
+              data: {
+                label: 'Rows',
+                config: {
+                  columns: ['id', 'date'],
+                  rows: [
+                    { id: '001', date: '01/12/2568' },
+                    { id: '002', date: '45992' },
+                  ],
+                },
+              },
+            },
+            {
+              id: 'code_bound',
+              type: 'code',
+              position: { x: 260, y: 0 },
+              data: {
+                label: 'Bound inputs',
+                config: {
+                  language: 'javascript',
+                  inputs: [{ name: 'rows', value: '{{excel_1.rows}}' }],
+                  code: 'return inputs.rows.map((r) => sdk.date.parse(r.date));',
+                },
+              },
+            },
+            {
+              id: 'code_legacy',
+              type: 'code',
+              position: { x: 260, y: 200 },
+              data: {
+                label: 'Legacy per item',
+                config: {
+                  language: 'javascript',
+                  mode: 'per_item',
+                  code: 'return { id: item.id, date: sdk.date.parse(item.date) };',
+                },
+              },
+            },
+            {
+              id: 'loop_1',
+              type: 'loop',
+              position: { x: 260, y: 400 },
+              data: { label: 'Each row', config: { delayMs: 0, concurrency: 1, errorPolicy: 'continue' } },
+            },
+            {
+              id: 'code_loop',
+              type: 'code',
+              position: { x: 520, y: 400 },
+              data: {
+                label: 'Loop body',
+                config: {
+                  language: 'javascript',
+                  inputs: [{ name: 'date', value: '{{loop.item.date}}' }],
+                  code: 'return { date: sdk.date.parse(inputs.date) };',
+                },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e1', source: 'excel_1', target: 'code_bound' },
+            { id: 'e2', source: 'excel_1', target: 'code_legacy' },
+            { id: 'e3', source: 'excel_1', target: 'loop_1' },
+            { id: 'e4', source: 'loop_1', sourceHandle: 'item', target: 'code_loop' },
+          ],
+        },
+      },
+    });
+    expect(createWf.statusCode).toBe(201);
+    const wfId = createWf.json().item.id as string;
+
+    const runRes = await backend.app.inject({
+      method: 'POST',
+      url: '/api/executions/run',
+      payload: { workflowId: wfId, env: 'DEV', mode: 'full' },
+    });
+    expect(runRes.statusCode).toBe(202);
+    const execId = runRes.json().execution.id as string;
+
+    type Detail = { status: string; nodeRuns?: Array<{ nodeId: string; output?: unknown; error?: unknown }> };
+    let detail: Detail = { status: 'running' };
+    for (let i = 0; i < 100; i++) {
+      const detRes = await backend.app.inject({ method: 'GET', url: `/api/executions/${execId}` });
+      detail = (detRes.json() as { item?: Detail }).item ?? detail;
+      if (detail.status !== 'running' && detail.status !== 'pending') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const out = (id: string) => detail.nodeRuns?.filter((n) => n.nodeId === id).map((n) => n.output);
+    expect(detail.status, JSON.stringify(detail.nodeRuns?.map((n) => [n.nodeId, n.error]))).toBe('completed');
+    expect(out('code_bound')).toEqual([['2025-12-01', '2025-12-01']]);
+    expect(out('code_legacy')).toEqual([
+      [
+        { id: '001', date: '2025-12-01' },
+        { id: '002', date: '2025-12-01' },
+      ],
+    ]);
+    expect(JSON.stringify(out('code_loop'))).toContain('2025-12-01');
+    expect(JSON.stringify(out('code_loop'))).not.toContain('unavailable');
+  }, 30_000);
 });
