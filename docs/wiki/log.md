@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-12-05
+updated: 2026-12-06
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,15 @@ updated: 2026-12-05
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-12-06] feat | Code Node Standard SDK (`sdk.*`) & Built-in Handbook (Issue #12)
+- **Problem:** JS Code nodes re-implemented date, number and array cleaning by hand (Buddhist era, Excel serials, Thai digits, `฿`, groupBy). The same rules already existed in the expression pipe, Field Mapper and If evaluator, but were not reachable from the sandbox. There was also no in-app reference that agents or users could read.
+- **Change:**
+  - **Shared (`packages/shared/src/codeSdk/`):** `defineSdkFn` + 36 functions in `sdk.str` / `num` / `to` / `date` / `arr` / `obj`, `SDK_MANIFEST`, `createSdk()` (deep-frozen), and the `./code-sdk` package export. A new `codeSdk/core/` is shared with `expression.ts`, `fieldMapperEngine.ts` and `conditionEvaluator.ts`; 102 characterization tests pin their outputs.
+  - **Backend:** `codeRunner.ts` dynamically imports the SDK into the JS child as `globalThis.sdk` (Proxy fallback), and Python gets a JS-only stub. `handbookService.ts` + `GET /api/handbook`, `GET /api/handbook/*` serve the Markdown under `apps/backend/handbook/` plus pages generated from the manifest. There are 2 new MCP tools, `list_handbook_pages` and `get_handbook_page` (35 total), and draft tools now point agents to `sdk/overview`. The Dockerfile copies `apps/backend/handbook`.
+  - **Frontend:** a read-only *Built-in* Handbook group in the Wiki tab; `HandbookPeekModal` (the **SDK** button in the JS Code workbench, with "Open in Wiki"); `sdk.*` autocomplete and hover docs in JS Code editors only; and a "Clean dates with sdk.date.parse" snippet.
+  - **Verification:** full build, typecheck and Vitest pass. The SDK load benchmark is within its ≤ 15 ms budget (see ADR-014). The UI was browser-verified in the preview: `return sdk.date.parse('01/12/2568')` → `"2025-12-01"`.
+- **Wiki pages updated:** `concepts/code-sdk.md` (new), `architecture/api-and-mcp-reference.md`, `architecture/node-catalog.md`, `decisions/adr-log.md` (ADR-014), `index.md`, `log.md`; root `AGENTS.md`, `llms.txt`.
 
 ## [2026-12-05] fix | Code Node Pure Output, Non-Shadowing JS Runner, Exact-Line Errors & MCP Blind-Test Polish
 - **Problem:** Live testing & a blind MCP-only subagent test uncovered 5 real friction points: (1) `executor.ts` wrapped Code node outputs in a 5× duplicated envelope (`...resObj`, `result`, `item`, `items`, `rows`, `logs`, `durationMs`, `language`), (2) `new AsyncFunction('inputs', 'items', 'rows', ...)` caused `SyntaxError: Identifier 'rows' has already been declared` and shifted runtime stack line numbers by +2 without line info on syntax errors, (3) `NodeInspector` Output tab hid execution errors when a node failed on Run, (4) MCP `run_workflow_dev` & `get_execution_detail({ nodeId })` still duplicated rows across `outputPreview`, `itemLogs`, and `steps`, and (5) `get_workflow` lacked `summaryOnly` & `draftId` support and `create_or_update_workflow_draft` did not document `loop` handles or `merge` collection.

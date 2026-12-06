@@ -12,7 +12,7 @@ Core capabilities:
 - **Real-Time Visual Execution Feedback:** Live Execution HUD, Global Current Tasks Monitor, multi-node parallel `RUNNING` glow, animated active edges, per-node `loop:node_step` SSE events (`Row X/Y › Sub A/B`), and chronological **Live Node Trace** tab in `ExecutionDrawer.tsx`.
 - **GET Schema Discovery + Drag & Drop Field Mapper:** Fetch sample JSON from a `GET` endpoint via backend proxy, pick nested data paths, exclude read-only fields, drag-and-drop map Excel columns to nested API fields with transforms & lookup tables, and save reusable Mapping Presets.
 - **Sandboxed Code & Reusable Custom Nodes:** Isolated JavaScript (Node.js) and Python 3 (`-I`) execution with dynamic form parameters (`paramsSchema`) and human-in-the-loop review (`pending_review` / `approved` / `rejected`).
-- **Built-in MCP Server (`/mcp` — 17 tools):** Streamable HTTP JSON-RPC 2.0 server allowing external AI agents to discover `DEV`/`UAT` HTTP & Database schemas (`inspect_db_schema`), upload spreadsheets/files, author Code or Composite Component & Workflow drafts, self-test on `DEV`/`UAT`, and execute/debug (`run_workflow_dev`, `list_active_executions`, `get_execution_detail`, `patch_execution_item`) while strictly blocking `PROD`.
+- **Built-in MCP Server (`/mcp` — 35 tools):** Streamable HTTP JSON-RPC 2.0 server allowing external AI agents to discover `DEV`/`UAT` HTTP & Database schemas (`inspect_db_schema`), upload spreadsheets/files, author Code or Composite Component & Workflow drafts, self-test on `DEV`/`UAT`, and execute/debug (`run_workflow_dev`, `list_active_executions`, `get_execution_detail`, `patch_execution_item`) while strictly blocking `PROD`.
 - **Portable Workflow JSON Import/Export:** Secret-safe `.workflow.json` bundles (`schemaVersion: "1.0"`) with optional Excel PII row stripping and bundled Custom Nodes.
 - **Permanent Full Audit Log, Safe Bulk Runner & Stateful Mock Server (`:4100`):** SSE live progress, `run_to_node`, `test_first_row`, inline edit + `retry_failed`, `.xlsx`/`.csv` report exports, and a bundled stateful Dummy Enterprise Server (`GET`/`POST`/`PUT` optimistic lock/`PATCH`/`DELETE`/ERP Ledger Settlement + Live Metrics Dashboard).
 
@@ -63,6 +63,7 @@ api-management/
 5. **Living LLM Wiki (`docs/wiki/` + `llms.txt`):**
    - Start architectural lookups from `docs/wiki/index.md` (follow `docs/wiki/SCHEMA.md`).
    - Whenever you add features, change execution/expression contracts, modify DB schema, add API/MCP routes, or make key technical decisions, update the affected page(s) in `docs/wiki/` (and `docs/wiki/decisions/adr-log.md` if applicable) and append an entry to `docs/wiki/log.md`.
+6. **Code SDK:** add functions only via `defineSdkFn` in `packages/shared/src/codeSdk/`; examples are executed as tests and generate the Handbook/autocomplete/MCP reference. Never hand-edit generated Handbook pages (`sdk/*`), and keep `codeSdk/` importing only from `codeSdk/` (checked against `dist`). See `docs/wiki/concepts/code-sdk.md`.
 
 ---
 

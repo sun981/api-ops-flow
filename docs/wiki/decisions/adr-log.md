@@ -1,7 +1,7 @@
 ---
 title: Architecture Decision Records (ADR)
 type: decision
-updated: 2026-12-01
+updated: 2026-12-06
 ---
 
 # Architecture Decision Records (ADR)
@@ -133,3 +133,22 @@ updated: 2026-12-01
   3. **Client decision logic เป็น pure function ใน shared (`decideRemoteAction`)** — reload อัตโนมัติเมื่อไม่มีของค้าง, ขึ้น banner เมื่อ dirty หรือ busy (execution กำลังรัน / อยู่ใน component subgraph) เพื่อไม่ตัดการแสดงผลรันสดหรือทิ้ง component stack
   4. **Watch AI เป็นชั้น read-only แยก (`WatchAiCanvas`)** ทับ Canvas จริงที่ยัง mount อยู่ แทนการสลับข้อมูลใน React Flow หลัก — ไม่ต้องไล่ปิด handler แก้ไขหลายสิบจุด และกราฟจริงไม่ถูกแตะโดยโครงสร้าง; overlay สร้างจาก `WorkflowChangeDiff` ที่ redact แล้ว (`buildDiffOverlayGraph`)
 - **Consequences:** แท็บที่เปิดอยู่เห็นการแก้ของ agent ภายใน ~1 วินาที, การเซฟชนกันถูกบล็อกด้วย 409 พร้อมทางเลือกชัดเจน, event bus เป็น in-memory จึงรองรับ backend process เดียว (หลาย instance ต้องมี fan-out ภายนอกในอนาคต)
+
+---
+
+## ADR-014: Code SDK Loaded by Dynamic Import of Shared `dist` (Issue #12)
+- **Status:** Accepted (2026-12-06)
+- **Context:** JS Code nodes kept re-implementing the same cleaning logic: Buddhist-era dates, Excel serials, Thai digits, `฿1,234`, phone numbers, groupBy/keyBy. These rules already existed inside the expression pipe, the Field Mapper casts and the If evaluator, but those were not reachable from the sandbox. The sandbox is a fresh child process per run with a stripped environment, so whatever it loads costs time on every spawn.
+- **Decision:**
+  1. **One definition per function (`defineSdkFn`)** in `packages/shared/src/codeSdk/`. Its `examples` run as tests and generate the Handbook pages, editor autocomplete/hover and the MCP reference. The pipe, mapper and evaluator were rewired onto a shared `codeSdk/core/`. Their outputs are pinned by characterization tests whose expected values were not changed.
+  2. **Load by `await import(sdkModuleUrl)`** of the built `@api-ops/shared/code-sdk` (`dist/codeSdk/index.js`) inside the child. The URL is resolved once in `codeRunner.ts` and passed in the stdin payload. The isolation rule (`codeSdk/` imports only `codeSdk/`, checked against `dist`) keeps Zod and the rest of shared out of the child.
+  3. **Global, not a wrapper parameter:** a parameter named `sdk` would break existing user code that declares `const sdk`. A global can be shadowed by user code. If the import fails, a Proxy throws `Code SDK unavailable: <reason>` on first use, so code that doesn't use `sdk` keeps running.
+  4. **Defaults:** UTC timezone, day-first, BE years ≥ 2400, two-digit years return `null` unless `twoDigitYear` is given. Python gets a JS-only stub for now.
+- **Benchmark (Windows, 20 sequential spawns, median overhead vs. no SDK; budget ≤ 15 ms):**
+  - First implementation: 17.4 / 14.5 / 18.8 / 18.3 ms across 4 runs (over budget). The cause was an eager `new Intl.Collator('th')` at module load (≈ 5 ms).
+  - With the collator created lazily (first `sdk.arr.sortBy` on text): **13.7 / 11.8 / 14.3 / 14.7 ms**, within budget and asserted in `apps/backend/src/codeSdk.test.ts`.
+  - For reference, a spawn without the SDK takes ≈ 41 ms. Importing the module graph accounts for ≈ 12 ms of the overhead; a trivial ESM import takes ≈ 2 ms.
+- **Alternatives rejected:**
+  - *esbuild-bundled string injected into the runner:* adds a build step and a second artifact to keep in sync. Its load-time gain matters only if the budget is exceeded, so it stays the documented fallback (same public API).
+  - *Vendoring dayjs/lodash into the sandbox:* adds third-party code to the sandbox and a larger load. It also does not know Thai/BE/Excel rules, which would still need custom code that diverges from the pipe and mapper rules.
+- **Consequences:** `sdk.date.parse('01/12/2568')` returns `'2025-12-01'` in preview, workflow runs, per-item legacy nodes and Docker. Each JS spawn costs ~12–15 ms more. New SDK functions must stay inside `codeSdk/` and keep the module cheap to load: anything heavy at module level breaks the benchmark test.
