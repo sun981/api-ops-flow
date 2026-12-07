@@ -170,6 +170,7 @@ export const executionItemLogs = sqliteTable('execution_item_logs', {
   errorMessage: text('error_message'),
   durationMs: integer('duration_ms').notNull().default(0),
   stepsJson: text('steps_json'),
+  extraJson: text('extra_json'),
   createdAt: text('created_at').notNull(),
 });
 

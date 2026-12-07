@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookMarked, Check, Code2, Sparkles } from 'lucide-react';
+import { BookMarked, Check, Code2, Loader2, Sparkles } from 'lucide-react';
 import type { Completion } from '@codemirror/autocomplete';
 import {
   DEFAULT_JS_CODE,
@@ -33,6 +33,7 @@ interface CodeEditorModalProps {
   upstreamItems: unknown[];
   upstreamNodes: Record<string, unknown>;
   upstreamAnalysis?: UpstreamAnalysisResult;
+  loadingFullUpstream?: boolean;
   onRunUpstreamNode?: (nodeId: string) => void;
   onHoverNode?: (nodeId: string | null) => void;
   isLocked?: boolean;
@@ -211,6 +212,7 @@ export function CodeEditorModal({
   upstreamItems,
   upstreamNodes,
   upstreamAnalysis,
+  loadingFullUpstream = false,
   onRunUpstreamNode,
   onHoverNode,
   isLocked = false,
@@ -324,6 +326,12 @@ export function CodeEditorModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {loadingFullUpstream && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Loading full upstream data…
+              </span>
+            )}
             {/* Language Switch */}
             <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
               <button

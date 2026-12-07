@@ -16,6 +16,7 @@ import { executionItemLogs } from '../db/schema.js';
 import {
   getExecutionDetail,
   getExecutionFailureSummary,
+  getExecutionNodeOutput,
   getExecutionSummary,
   inspectProdRiskDeep,
   ITEM_LOG_PAGE_MAX_LIMIT,
@@ -39,7 +40,7 @@ const ExecutionModeEnum = z.enum([
 
 const ExecutionDetailQuerySchema = z.object({
   items: z.enum(['all', 'none']).optional(),
-  outputs: z.enum(['full', 'none']).optional(),
+  outputs: z.enum(['full', 'capped', 'none']).optional(),
 });
 
 const ItemLogPageQuerySchema = z.object({
@@ -325,6 +326,13 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
     const detail = await getExecutionDetail(ctx, id, view.data);
     if (!detail) return reply.code(404).send({ error: 'Execution not found' });
     return { item: detail };
+  });
+
+  app.get('/api/executions/:id/node-runs/:nodeId/output', async (req, reply) => {
+    const { id, nodeId } = req.params as { id: string; nodeId: string };
+    const result = await getExecutionNodeOutput(ctx, id, nodeId);
+    if (!result) return reply.code(404).send({ error: 'Node run not found' });
+    return result;
   });
 
   app.get('/api/executions/:id/items', async (req, reply) => {

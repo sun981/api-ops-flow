@@ -38,6 +38,7 @@ interface SqlQueryModalProps {
   nodeLabel: string;
   config: SqlQueryConfig;
   sourceTables: Record<string, SqlTableInput>;
+  loadingFullUpstream?: boolean;
   isLocked?: boolean;
   onSave: (config: SqlQueryConfig) => void;
   onPreviewResult?: (result: SqlQueryPreviewResult) => void;
@@ -52,6 +53,7 @@ export function SqlQueryModal({
   nodeLabel,
   config,
   sourceTables,
+  loadingFullUpstream = false,
   isLocked = false,
   onSave,
   onPreviewResult,
@@ -334,6 +336,12 @@ export function SqlQueryModal({
           </div>
 
           <div className="flex items-center gap-2">
+            {loadingFullUpstream && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Loading full upstream tables…
+              </span>
+            )}
             <button
               type="button"
               disabled={isLocked || effectiveTables.length === 0}

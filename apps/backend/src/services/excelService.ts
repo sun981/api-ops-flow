@@ -239,6 +239,7 @@ export async function generateExportReport(
           response: item.responseBody,
           status: item.httpStatus,
           payload: item.mappedPayload,
+          extra: item.extra,
         },
         field.path
       );
