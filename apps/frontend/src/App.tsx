@@ -66,7 +66,9 @@ import {
   analyzeUpstreamContext,
   computeWorkflowChangeDiff,
   createDefaultNodeConfig,
+  extractTemplateExpressions,
   getNextNodeNumber,
+  isExternalizedLoopOutput,
   resolveNodeNumbers,
   sanitizeSqlAlias,
   trimJsonSample,
@@ -817,6 +819,10 @@ export default function App() {
       component: CustomNodeDefinition;
       savedParentGraph: WorkflowGraph;
       parentNodeOutputs: Record<string, unknown>;
+      parentCappedNodeOutputs: Record<
+        string,
+        { executionId: string; outputFullBytes?: number; loading?: boolean }
+      >;
     }>
   >([]);
   const [testingComponent, setTestingComponent] = useState(false);
@@ -941,6 +947,13 @@ export default function App() {
   } | null>(null);
   const [nodeRuntime, setNodeRuntime] = useState<Record<string, NodeRuntimeBadge>>({});
   const [nodeOutputs, setNodeOutputs] = useState<Record<string, unknown>>({});
+  const [cappedNodeOutputs, setCappedNodeOutputs] = useState<
+    Record<string, { executionId: string; outputFullBytes?: number; loading?: boolean }>
+  >({});
+  const nodeOutputsRef = useRef(nodeOutputs);
+  nodeOutputsRef.current = nodeOutputs;
+  const cappedNodeOutputsRef = useRef(cappedNodeOutputs);
+  cappedNodeOutputsRef.current = cappedNodeOutputs;
   const [isRunning, setIsRunning] = useState(false);
   const [pendingProdRun, setPendingProdRun] = useState<PendingProdRun | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -1227,6 +1240,7 @@ export default function App() {
       setSelectedNodeId(null);
       setNodeRuntime({});
       setNodeOutputs({});
+      setCappedNodeOutputs({});
       setCurrentExecution(null);
       setLiveItems([]);
       resetDrawerItemsPaging();
@@ -1258,23 +1272,46 @@ export default function App() {
 
       if (opts?.skipHydration) return;
 
-      // Persistent Last Output Hydration: restore nodeOutputs from latest execution automatically!
+      // Persistent Last Output Hydration: restore capped nodeOutputs from latest execution automatically!
+      // Full node outputs are fetched lazily on demand (Full JSON download / Field Mapper / SQL / Code).
       void api
         .listExecutions({ workflowId: wf.id })
         .then(async (execs) => {
           if (activeWorkflowIdRef.current !== wf.id || execs.length === 0) return;
           const latest = execs.find((e) => e.mode !== 'dry_run') ?? execs[0];
-          // Only node outputs are needed here — skip item logs (tens of MB on bulk runs).
-          const detail = await api.getExecutionDetail(latest.id, { items: 'none' });
+          const detail = await api.getExecutionDetail(latest.id, {
+            items: 'none',
+            outputs: 'capped',
+          });
           if (activeWorkflowIdRef.current !== wf.id) return;
           const hydrated: Record<string, unknown> = {};
+          const hydratedCapped: Record<
+            string,
+            { executionId: string; outputFullBytes?: number }
+          > = {};
           for (const nr of detail.nodeRuns) {
             if (nr.output !== undefined && nr.output !== null) {
               hydrated[nr.nodeId] = nr.output;
+              if (nr.outputCapped || isExternalizedLoopOutput(nr.output)) {
+                hydratedCapped[nr.nodeId] = {
+                  executionId: detail.id,
+                  outputFullBytes: nr.outputFullBytes,
+                };
+              }
             }
           }
           if (Object.keys(hydrated).length > 0) {
+            const existingLiveKeys = new Set(Object.keys(nodeOutputsRef.current));
             setNodeOutputs((prev) => ({ ...hydrated, ...prev }));
+            setCappedNodeOutputs((prev) => {
+              const next = { ...prev };
+              for (const [nid, meta] of Object.entries(hydratedCapped)) {
+                if (!existingLiveKeys.has(nid) && !(nid in next)) {
+                  next[nid] = meta;
+                }
+              }
+              return next;
+            });
           }
         })
         .catch(() => {
@@ -2065,12 +2102,18 @@ export default function App() {
       const savedParentGraph = reactFlowToGraph(nodesRef.current, edgesRef.current);
       setComponentStack((prev) => [
         ...prev,
-        { component: comp, savedParentGraph, parentNodeOutputs: nodeOutputs },
+        {
+          component: comp,
+          savedParentGraph,
+          parentNodeOutputs: nodeOutputs,
+          parentCappedNodeOutputs: cappedNodeOutputs,
+        },
       ]);
       setPageTab('canvas');
       setSelectedNodeId(null);
       setNodeRuntime({});
       setNodeOutputs({});
+      setCappedNodeOutputs({});
       setDirty(false);
       historyPastRef.current = [];
       historyFutureRef.current = [];
@@ -2128,7 +2171,16 @@ export default function App() {
         rfInstanceRef.current?.fitView({ padding: 0.18, duration: 240 });
       }, 45);
     },
-    [componentStack, customNodes, effectiveLocked, nodeOutputs, setEdges, setNodes, showToast]
+    [
+      cappedNodeOutputs,
+      componentStack,
+      customNodes,
+      effectiveLocked,
+      nodeOutputs,
+      setEdges,
+      setNodes,
+      showToast,
+    ]
   );
 
   openComponentRef.current = handleOpenComponentSubgraph;
@@ -2216,6 +2268,7 @@ export default function App() {
           }
         }
         setNodeOutputs(nextOutputs);
+        setCappedNodeOutputs({});
         setNodeRuntime(nextRuntime);
         showToast(
           `${dryRun ? 'Dry-Run' : testEnv} Test OK (${res.durationMs}ms) → Active Ports: [${(res.activePorts ?? []).join(', ')}]`
@@ -2241,6 +2294,7 @@ export default function App() {
       setSelectedNodeId(null);
       setNodeRuntime({});
       setNodeOutputs(restoreFrame.parentNodeOutputs);
+      setCappedNodeOutputs(restoreFrame.parentCappedNodeOutputs);
       setDirty(false);
       historyPastRef.current = [];
       historyFutureRef.current = [];
@@ -2534,6 +2588,22 @@ export default function App() {
           }));
           if (ev.output !== undefined) {
             setNodeOutputs((prev) => ({ ...prev, [ev.nodeId]: ev.output }));
+            const isCapped = Boolean(ev.outputCapped || isExternalizedLoopOutput(ev.output));
+            setCappedNodeOutputs((prev) => {
+              if (isCapped) {
+                return {
+                  ...prev,
+                  [ev.nodeId]: {
+                    executionId: summary.id,
+                    outputFullBytes: ev.outputFullBytes,
+                  },
+                };
+              }
+              if (!(ev.nodeId in prev)) return prev;
+              const next = { ...prev };
+              delete next[ev.nodeId];
+              return next;
+            });
           }
           const matchedNode = nodesRef.current.find((n) => n.id === ev.nodeId);
           pushTrace({
@@ -2748,8 +2818,8 @@ export default function App() {
       try {
         unsubscribeRef.current?.();
         unsubscribeRef.current = null;
-        // Node outputs for the canvas; item logs are paged separately (a 20k-row run is ~60 MB of logs).
-        const detail = await api.getExecutionDetail(ex.id, { items: 'none' });
+        // Capped node outputs for the canvas (full output fetched lazily on demand); item logs are paged separately.
+        const detail = await api.getExecutionDetail(ex.id, { items: 'none', outputs: 'capped' });
         watchingExecutionIdRef.current = detail.id;
         setCurrentExecution(detail);
         setLiveItems([]);
@@ -2759,6 +2829,7 @@ export default function App() {
         setActiveNodeId(null);
         const runtimeMap: Record<string, NodeRuntimeBadge> = {};
         const outputsMap: Record<string, unknown> = {};
+        const cappedMap: Record<string, { executionId: string; outputFullBytes?: number }> = {};
         for (const nr of detail.nodeRuns) {
           runtimeMap[nr.nodeId] = {
             status: nr.status === 'failed' ? 'failed' : nr.status === 'running' ? 'running' : 'success',
@@ -2767,11 +2838,28 @@ export default function App() {
           };
           if (nr.output !== undefined && nr.output !== null) {
             outputsMap[nr.nodeId] = nr.output;
+            if (nr.outputCapped || isExternalizedLoopOutput(nr.output)) {
+              cappedMap[nr.nodeId] = {
+                executionId: detail.id,
+                outputFullBytes: nr.outputFullBytes,
+              };
+            }
           }
         }
         setNodeRuntime(runtimeMap);
         if (Object.keys(outputsMap).length > 0) {
           setNodeOutputs((prev) => ({ ...prev, ...outputsMap }));
+          setCappedNodeOutputs((prev) => {
+            const next = { ...prev };
+            for (const nid of Object.keys(outputsMap)) {
+              if (nid in cappedMap) {
+                next[nid] = cappedMap[nid];
+              } else {
+                delete next[nid];
+              }
+            }
+            return next;
+          });
         }
         setActiveHud({
           nodeLabel: `Finished (${detail.status.toUpperCase()})`,
@@ -3842,6 +3930,140 @@ export default function App() {
     () => nodes.find((n) => n.id === codeModalNodeId) ?? null,
     [nodes, codeModalNodeId]
   );
+
+  // Lazily fetch the full output of a single capped node and hydrate `nodeOutputs` in place.
+  const ensureFullNodeOutput = useCallback(
+    async (nodeId: string): Promise<unknown> => {
+      const meta = cappedNodeOutputsRef.current[nodeId];
+      if (!meta) return nodeOutputsRef.current[nodeId];
+      setCappedNodeOutputs((prev) =>
+        prev[nodeId] ? { ...prev, [nodeId]: { ...prev[nodeId], loading: true } } : prev
+      );
+      try {
+        const res = await api.getExecutionNodeOutput(meta.executionId, nodeId);
+        if (cappedNodeOutputsRef.current[nodeId]?.executionId === meta.executionId) {
+          setNodeOutputs((prev) => ({ ...prev, [nodeId]: res.output }));
+          setCappedNodeOutputs((prev) => {
+            const next = { ...prev };
+            delete next[nodeId];
+            return next;
+          });
+        }
+        return res.output;
+      } catch (err) {
+        setCappedNodeOutputs((prev) =>
+          prev[nodeId] ? { ...prev, [nodeId]: { ...prev[nodeId], loading: false } } : prev
+        );
+        showToast(
+          err instanceof Error ? err.message : 'Failed to load full node output',
+          'error'
+        );
+        throw err;
+      }
+    },
+    [showToast]
+  );
+
+  const resolveModalUpstreamSourceIds = useCallback(
+    (targetNodeId: string | null, includeReferencedInputs = false): string[] => {
+      if (!targetNodeId) return [];
+      const ids = new Set<string>();
+      const allNodes = nodesRef.current;
+      const allEdges = edgesRef.current;
+
+      for (const edge of allEdges) {
+        if (edge.target !== targetNodeId) continue;
+        let srcNode = allNodes.find((n) => n.id === edge.source);
+        if (!srcNode) continue;
+        if (srcNode.data.nodeType === 'loop' && edge.sourceHandle !== 'done') {
+          const loopIn = allEdges.find((e) => e.target === srcNode!.id);
+          if (loopIn) {
+            srcNode = allNodes.find((n) => n.id === loopIn.source) ?? srcNode;
+          }
+        }
+        // excel_input & manual_form already read full rows from `node.data.config` directly.
+        if (srcNode.data.nodeType !== 'excel_input' && srcNode.data.nodeType !== 'manual_form') {
+          ids.add(srcNode.id);
+        }
+      }
+
+      if (includeReferencedInputs) {
+        const targetNode = allNodes.find((n) => n.id === targetNodeId);
+        const inputs = (targetNode?.data.config as Partial<CodeNodeConfig> | undefined)?.inputs;
+        if (Array.isArray(inputs)) {
+          for (const binding of inputs) {
+            if (!binding?.value) continue;
+            for (const expr of extractTemplateExpressions(binding.value)) {
+              const root = expr.split('.')[0]?.trim();
+              if (!root) continue;
+              const matched = allNodes.find(
+                (n) =>
+                  n.id === root &&
+                  n.data.nodeType !== 'excel_input' &&
+                  n.data.nodeType !== 'manual_form'
+              );
+              if (matched) ids.add(matched.id);
+            }
+          }
+        }
+      }
+
+      return Array.from(ids);
+    },
+    []
+  );
+
+  // Auto-fetch capped upstream outputs transparently whenever Field Mapper / SQL / Code modal opens.
+  useEffect(() => {
+    if (!mapperModalNodeId) return;
+    const ids = resolveModalUpstreamSourceIds(mapperModalNodeId).filter(
+      (id) => Boolean(cappedNodeOutputsRef.current[id]) && !cappedNodeOutputsRef.current[id]?.loading
+    );
+    for (const id of ids) {
+      void ensureFullNodeOutput(id).catch(() => undefined);
+    }
+  }, [ensureFullNodeOutput, mapperModalNodeId, resolveModalUpstreamSourceIds]);
+
+  useEffect(() => {
+    if (!sqlModalNodeId) return;
+    const ids = resolveModalUpstreamSourceIds(sqlModalNodeId).filter(
+      (id) => Boolean(cappedNodeOutputsRef.current[id]) && !cappedNodeOutputsRef.current[id]?.loading
+    );
+    for (const id of ids) {
+      void ensureFullNodeOutput(id).catch(() => undefined);
+    }
+  }, [ensureFullNodeOutput, resolveModalUpstreamSourceIds, sqlModalNodeId]);
+
+  useEffect(() => {
+    if (!codeModalNodeId) return;
+    const ids = resolveModalUpstreamSourceIds(codeModalNodeId, true).filter(
+      (id) => Boolean(cappedNodeOutputsRef.current[id]) && !cappedNodeOutputsRef.current[id]?.loading
+    );
+    for (const id of ids) {
+      void ensureFullNodeOutput(id).catch(() => undefined);
+    }
+  }, [codeModalNodeId, ensureFullNodeOutput, resolveModalUpstreamSourceIds]);
+
+  const mapperLoadingFullUpstream = useMemo(() => {
+    if (!mapperModalNodeId) return false;
+    return resolveModalUpstreamSourceIds(mapperModalNodeId).some(
+      (id) => Boolean(cappedNodeOutputs[id]?.loading)
+    );
+  }, [cappedNodeOutputs, mapperModalNodeId, resolveModalUpstreamSourceIds]);
+
+  const sqlLoadingFullUpstream = useMemo(() => {
+    if (!sqlModalNodeId) return false;
+    return resolveModalUpstreamSourceIds(sqlModalNodeId).some(
+      (id) => Boolean(cappedNodeOutputs[id]?.loading)
+    );
+  }, [cappedNodeOutputs, resolveModalUpstreamSourceIds, sqlModalNodeId]);
+
+  const codeLoadingFullUpstream = useMemo(() => {
+    if (!codeModalNodeId) return false;
+    return resolveModalUpstreamSourceIds(codeModalNodeId, true).some(
+      (id) => Boolean(cappedNodeOutputs[id]?.loading)
+    );
+  }, [cappedNodeOutputs, codeModalNodeId, resolveModalUpstreamSourceIds]);
 
   const codeUpstreamItems = useMemo(() => {
     if (!codeNode) return [] as unknown[];
@@ -6295,6 +6517,14 @@ export default function App() {
               validationIssues={issuesByNodeId[selectedNode.id] ?? []}
               config={selectedNode.data.config}
               lastOutput={nodeOutputs[selectedNode.id]}
+              lastOutputCapped={Boolean(cappedNodeOutputs[selectedNode.id])}
+              lastOutputFullBytes={cappedNodeOutputs[selectedNode.id]?.outputFullBytes}
+              loadingFullOutput={Boolean(cappedNodeOutputs[selectedNode.id]?.loading)}
+              onLoadFullOutput={
+                cappedNodeOutputs[selectedNode.id]
+                  ? () => ensureFullNodeOutput(selectedNode.id)
+                  : undefined
+              }
               runtime={nodeRuntime[selectedNode.id]}
               connections={connections}
               customNodes={customNodes}
@@ -6464,6 +6694,7 @@ export default function App() {
             sourceColumns={mapperSourceData.columns}
             sourceRows={mapperSourceData.rows}
             sourceTables={mapperSourceTables}
+            loadingFullUpstream={mapperLoadingFullUpstream}
             onRemovePort={(portId) => handleRemoveMapperPort(mapperNode.id, portId)}
             connections={connections}
             activeEnv={activeEnv}
@@ -6480,6 +6711,7 @@ export default function App() {
             nodeLabel={sqlNode.data.label}
             config={SqlQueryConfigSchema.parse(sqlNode.data.config ?? {})}
             sourceTables={sqlSourceTables}
+            loadingFullUpstream={sqlLoadingFullUpstream}
             isLocked={effectiveLocked}
             onSave={(nextCfg) => {
               setNodes((prev) =>
@@ -6507,6 +6739,12 @@ export default function App() {
                   diagnostics: previewRes.diagnostics,
                 },
               }));
+              setCappedNodeOutputs((prev) => {
+                if (!(sqlNode.id in prev)) return prev;
+                const next = { ...prev };
+                delete next[sqlNode.id];
+                return next;
+              });
             }}
             onRemovePort={(portId) => handleRemoveSqlPort(sqlNode.id, portId)}
             onClose={() => setSqlModalNodeId(null)}
@@ -6534,6 +6772,7 @@ export default function App() {
             upstreamItems={codeUpstreamItems}
             upstreamNodes={nodeOutputs}
             upstreamAnalysis={codeUpstreamAnalysis}
+            loadingFullUpstream={codeLoadingFullUpstream}
             onRunUpstreamNode={(nid) => runHandlerRef.current(nid)}
             onHoverNode={setHighlightedNodeId}
             isLocked={effectiveLocked}

@@ -21,6 +21,7 @@ import {
   FileUp,
   FolderOpen,
   GripVertical,
+  Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -38,6 +39,7 @@ import type { Completion } from '@codemirror/autocomplete';
 import {
   describeExpressionReferences,
   generateMigrationSqlTemplate,
+  isExternalizedLoopOutput,
   isValidSqlAlias,
   parseDelimitedText,
   resolveJsonTemplate,
@@ -120,6 +122,10 @@ interface NodeInspectorProps {
   validationIssues?: GraphValidationIssue[];
   config: Record<string, unknown>;
   lastOutput: unknown;
+  lastOutputCapped?: boolean;
+  lastOutputFullBytes?: number;
+  loadingFullOutput?: boolean;
+  onLoadFullOutput?: () => Promise<unknown>;
   runtime?: NodeRuntimeBadge;
   connections: Connection[];
   customNodes: CustomNodeDefinition[];
@@ -165,6 +171,13 @@ const UPSTREAM_FIELD_RENDER_CAP = 200;
 /** Pinned JSON larger than this is not loaded into the inline editor (unpin or re-pin instead). */
 const PIN_EDIT_MAX_CHARS = 5_000_000;
 
+function formatCompactBytes(bytes?: number): string | null {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return null;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 export function NodeInspector({
   workflowId = null,
   nodeId,
@@ -184,6 +197,10 @@ export function NodeInspector({
   validationIssues = [],
   config,
   lastOutput,
+  lastOutputCapped = false,
+  lastOutputFullBytes,
+  loadingFullOutput = false,
+  onLoadFullOutput,
   runtime,
   connections,
   customNodes,
@@ -438,8 +455,12 @@ export function NodeInspector({
   }, [upstreamAnalysis.groups, upstreamFilterId, upstreamSearch]);
 
   // Large outputs (tens of thousands of rows) would freeze the DOM if pretty-printed in full,
-  // so the Output tab renders a bounded preview; the full JSON is available via download.
+  // so the Output tab renders a bounded preview; the full JSON is fetched lazily on demand.
   const displayedOutputValue = pinnedOutput !== undefined ? pinnedOutput : lastOutput;
+  const isDisplayedOutputCapped =
+    pinnedOutput === undefined &&
+    (lastOutputCapped || isExternalizedLoopOutput(displayedOutputValue));
+  const [downloadingFullOutput, setDownloadingFullOutput] = useState(false);
   const outputDisplayPreview = useMemo(
     () =>
       displayedOutputValue !== undefined && displayedOutputValue !== null
@@ -448,9 +469,20 @@ export function NodeInspector({
     [displayedOutputValue]
   );
 
-  const handleDownloadFullOutput = () => {
+  const handleDownloadFullOutput = async () => {
     if (displayedOutputValue === undefined || displayedOutputValue === null) return;
-    const blob = new Blob([JSON.stringify(displayedOutputValue, null, 2)], {
+    let valueToDownload: unknown = displayedOutputValue;
+    if (isDisplayedOutputCapped && onLoadFullOutput) {
+      setDownloadingFullOutput(true);
+      try {
+        valueToDownload = await onLoadFullOutput();
+      } catch {
+        setDownloadingFullOutput(false);
+        return;
+      }
+      setDownloadingFullOutput(false);
+    }
+    const blob = new Blob([JSON.stringify(valueToDownload, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
@@ -903,8 +935,42 @@ export function NodeInspector({
                 ข้อมูลด้านล่างเป็น Output จากรอบก่อนหน้า (รอบล่าสุดเกิด Error ด้านบน)
               </div>
             )}
+            {isDisplayedOutputCapped && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-950/30 px-2.5 py-1.5 text-[10px] text-sky-200">
+                <span>
+                  โหลดเฉพาะ Preview แบบย่อเพื่อความเร็ว
+                  {isExternalizedLoopOutput(displayedOutputValue)
+                    ? ` (ทั้งหมด ${displayedOutputValue._totalItems.toLocaleString()} รายการ)`
+                    : formatCompactBytes(lastOutputFullBytes)
+                      ? ` (ขนาดเต็ม ${formatCompactBytes(lastOutputFullBytes)})`
+                      : ''}
+                </span>
+                {onLoadFullOutput && (
+                  <button
+                    type="button"
+                    disabled={loadingFullOutput || downloadingFullOutput}
+                    onClick={() => void onLoadFullOutput().catch(() => undefined)}
+                    className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                  >
+                    {loadingFullOutput ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" /> Loading…
+                      </>
+                    ) : (
+                      'Load Full Output'
+                    )}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-              <span className={outputDisplayPreview.truncated ? 'text-amber-300' : 'text-slate-500'}>
+              <span
+                className={
+                  outputDisplayPreview.truncated || isDisplayedOutputCapped
+                    ? 'text-amber-300'
+                    : 'text-slate-500'
+                }
+              >
                 {outputDisplayPreview.truncated
                   ? `แสดงบางส่วน${
                       outputDisplayPreview.rootItemCount !== null
@@ -913,17 +979,28 @@ export function NodeInspector({
                           ? ` (ซ่อนไว้ ${outputDisplayPreview.hiddenArrayItems.toLocaleString()} รายการ)`
                           : ''
                     } เพื่อไม่ให้หน้าค้าง — ดาวน์โหลดเพื่อดูทั้งหมด`
-                  : outputDisplayPreview.rootItemCount !== null
-                    ? `${outputDisplayPreview.rootItemCount.toLocaleString()} รายการ`
-                    : ''}
+                  : isDisplayedOutputCapped
+                    ? 'Preview ถูกจำกัดขนาด — กด Full JSON เพื่อดาวน์โหลดข้อมูลเต็ม'
+                    : outputDisplayPreview.rootItemCount !== null
+                      ? `${outputDisplayPreview.rootItemCount.toLocaleString()} รายการ`
+                      : ''}
               </span>
               <button
                 type="button"
-                onClick={handleDownloadFullOutput}
+                disabled={downloadingFullOutput || loadingFullOutput}
+                onClick={() => void handleDownloadFullOutput()}
                 title="Download the full output as JSON"
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:text-slate-50 disabled:opacity-50"
               >
-                <Download className="h-3 w-3" /> Full JSON
+                {downloadingFullOutput ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" /> Fetching…
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3 w-3" /> Full JSON
+                  </>
+                )}
               </button>
             </div>
             <pre className="max-h-[70vh] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">

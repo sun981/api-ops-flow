@@ -61,6 +61,7 @@ interface FieldMapperModalProps {
   sourceColumns: string[];
   sourceRows: Record<string, unknown>[];
   sourceTables?: Record<string, MapperTableInput>;
+  loadingFullUpstream?: boolean;
   onRemovePort?: (portId: string) => void;
   connections: Connection[];
   activeEnv: EnvType;
@@ -553,6 +554,7 @@ export function FieldMapperModal({
   sourceColumns,
   sourceRows,
   sourceTables,
+  loadingFullUpstream = false,
   onRemovePort,
   connections,
   activeEnv,
@@ -1428,6 +1430,12 @@ export function FieldMapperModal({
           </div>
 
           <div className="flex items-center gap-2">
+            {loadingFullUpstream && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Loading full upstream data…
+              </span>
+            )}
             <select
               value={config.presetId ?? ''}
               disabled={isLocked}

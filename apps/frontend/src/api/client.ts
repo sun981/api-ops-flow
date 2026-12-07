@@ -21,6 +21,7 @@ import type {
   ExecutionFailureSummary,
   ExecutionItemPatch,
   ExecutionMode,
+  ExecutionNodeOutputResponse,
   ExecutionStepLog,
   ExecutionStreamEvent,
   ExecutionSummary,
@@ -229,6 +230,14 @@ async function putWorkflow<T>(id: string, input: WorkflowUpdateInput, query: str
     }
     throw err;
   }
+}
+
+const NODE_OUTPUT_CACHE_MAX = 20;
+const nodeOutputCache = new Map<string, ExecutionNodeOutputResponse>();
+const nodeOutputInflight = new Map<string, Promise<ExecutionNodeOutputResponse>>();
+
+export function clearExecutionNodeOutputCache(): void {
+  nodeOutputCache.clear();
 }
 
 export const api = {
@@ -562,8 +571,9 @@ export const api = {
   },
 
   /**
-   * Full detail by default. Pass `{ items: 'none' }` (and/or `{ outputs: 'none' }`) when the caller does
-   * not need item logs / node output blobs — a 20k-row bulk run is ~135 MB of JSON in full.
+   * Full detail by default. Pass `{ items: 'none', outputs: 'capped' }` for lightweight canvas
+   * hydration (or `{ items: 'none', outputs: 'none' }` for status-only probes) — a 20k-row bulk
+   * run is ~76–135 MB of JSON in full.
    */
   async getExecutionDetail(id: string, view?: ExecutionDetailViewOptions): Promise<ExecutionDetail> {
     const params = new URLSearchParams();
@@ -572,6 +582,47 @@ export const api = {
     const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await apiFetch<{ item: ExecutionDetail }>(`/api/executions/${id}${qs}`);
     return res.item;
+  },
+
+  /**
+   * Lazily fetches the full output of a single node run (reconstructing full loop items + Merge
+   * `extra` from `execution_item_logs` when externalized). Results are cached in-memory per
+   * `(executionId, nodeId)` with bounded LRU eviction and in-flight request deduplication.
+   */
+  async getExecutionNodeOutput(
+    executionId: string,
+    nodeId: string
+  ): Promise<ExecutionNodeOutputResponse> {
+    const cacheKey = `${executionId}::${nodeId}`;
+    const cached = nodeOutputCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU position
+      nodeOutputCache.delete(cacheKey);
+      nodeOutputCache.set(cacheKey, cached);
+      return cached;
+    }
+    const inflight = nodeOutputInflight.get(cacheKey);
+    if (inflight) return inflight;
+
+    const req = apiFetch<ExecutionNodeOutputResponse>(
+      `/api/executions/${encodeURIComponent(executionId)}/node-runs/${encodeURIComponent(nodeId)}/output`
+    )
+      .then((res) => {
+        nodeOutputInflight.delete(cacheKey);
+        if (nodeOutputCache.size >= NODE_OUTPUT_CACHE_MAX) {
+          const oldestKey = nodeOutputCache.keys().next().value;
+          if (oldestKey !== undefined) nodeOutputCache.delete(oldestKey);
+        }
+        nodeOutputCache.set(cacheKey, res);
+        return res;
+      })
+      .catch((err) => {
+        nodeOutputInflight.delete(cacheKey);
+        throw err;
+      });
+
+    nodeOutputInflight.set(cacheKey, req);
+    return req;
   },
 
   /** One page of item logs (+ per-status counts over the whole execution). Max `limit` is 1000. */
