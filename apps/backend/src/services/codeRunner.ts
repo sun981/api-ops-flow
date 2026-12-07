@@ -9,7 +9,19 @@ import type {
 import { decodeSharedJson, encodeSharedJson } from './codePayloadCodec.js';
 
 const RESULT_MARKER = '__API_OPS_RESULT__:';
-const MAX_OUTPUT_BYTES = 15 * 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_MB = 128;
+
+/**
+ * Max bytes of child stdout (the JSON result). Env `CODE_MAX_OUTPUT_MB`: integer MB, default 128,
+ * clamped to [1, 1024]. Read on every call so tests / operators can change it without a reload.
+ */
+export function getCodeMaxOutputBytes(): number {
+  const parsed = Number(process.env.CODE_MAX_OUTPUT_MB);
+  const mb = Number.isFinite(parsed) && process.env.CODE_MAX_OUTPUT_MB?.trim()
+    ? Math.min(1024, Math.max(1, Math.floor(parsed)))
+    : DEFAULT_MAX_OUTPUT_MB;
+  return mb * 1024 * 1024;
+}
 
 /**
  * File URL of the built Code SDK (`@api-ops/shared/code-sdk` → shared `dist/codeSdk/index.js`).
@@ -490,6 +502,9 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
       windowsHide: true,
     });
 
+    const outputLimitBytes = getCodeMaxOutputBytes();
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -539,10 +554,14 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
     }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-      if (stdout.length > MAX_OUTPUT_BYTES) {
+      stdoutChunks.push(chunk);
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > outputLimitBytes) {
         child.kill();
-        finishErr('Code execution output exceeded maximum size limit (15 MB)');
+        stdoutChunks.length = 0;
+        finishErr(
+          `Code execution output exceeded maximum size limit (${outputLimitBytes / (1024 * 1024)} MB)`
+        );
       }
     });
 
@@ -556,6 +575,9 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
 
     child.on('close', (exitCode) => {
       if (settled) return;
+      // Decode once so multi-byte characters split across pipe chunks stay intact.
+      stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      stdoutChunks.length = 0;
       const durationMs = Date.now() - started;
       const markerIdx = stdout.lastIndexOf(RESULT_MARKER);
       if (markerIdx === -1) {

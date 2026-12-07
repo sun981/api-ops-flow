@@ -4,6 +4,7 @@ import {
   buildCodeStdinPayload,
   detectCodeContextUsage,
   detectPythonBinary,
+  getCodeMaxOutputBytes,
   runUserCode,
 } from './services/codeRunner.js';
 import { decodeSharedJson } from './services/codePayloadCodec.js';
@@ -78,6 +79,59 @@ describe('detectCodeContextUsage', () => {
   ];
   it.each(cases)('%s', (_name, code, language, nodes, context) => {
     expect(detectCodeContextUsage(code, language)).toEqual({ nodes, context });
+  });
+});
+
+describe('Code output cap', () => {
+  const original = process.env.CODE_MAX_OUTPUT_MB;
+  afterEach(() => {
+    if (original === undefined) delete process.env.CODE_MAX_OUTPUT_MB;
+    else process.env.CODE_MAX_OUTPUT_MB = original;
+  });
+  const MB = 1024 * 1024;
+
+  it('getCodeMaxOutputBytes defaults, clamps and falls back', () => {
+    delete process.env.CODE_MAX_OUTPUT_MB;
+    expect(getCodeMaxOutputBytes()).toBe(128 * MB);
+    process.env.CODE_MAX_OUTPUT_MB = '0';
+    expect(getCodeMaxOutputBytes()).toBe(1 * MB);
+    process.env.CODE_MAX_OUTPUT_MB = '5000';
+    expect(getCodeMaxOutputBytes()).toBe(1024 * MB);
+    process.env.CODE_MAX_OUTPUT_MB = 'abc';
+    expect(getCodeMaxOutputBytes()).toBe(128 * MB);
+    process.env.CODE_MAX_OUTPUT_MB = '2.9';
+    expect(getCodeMaxOutputBytes()).toBe(2 * MB);
+  });
+
+  it('output over the cap fails with the effective limit', async () => {
+    process.env.CODE_MAX_OUTPUT_MB = '1';
+    await expect(
+      runUserCode({
+        language: 'javascript',
+        mode: 'all_items',
+        code: "return 'x'.repeat(2 * 1024 * 1024);",
+      })
+    ).rejects.toThrow('Code execution output exceeded maximum size limit (1 MB)');
+  });
+
+  it('30k-row map now fits under the default', async () => {
+    delete process.env.CODE_MAX_OUTPUT_MB;
+    const r = await runUserCode({
+      language: 'javascript',
+      mode: 'all_items',
+      timeoutMs: 30000,
+      code: "return Array.from({length:30000},(_,i)=>Object.fromEntries(Array.from({length:30},(_,c)=>['f'+c,'ข้อมูล '+i])))",
+    });
+    expect((r.result as unknown[]).length).toBe(30000);
+  });
+
+  it('multi-byte output survives chunk boundaries', async () => {
+    const r = await runUserCode({
+      language: 'javascript',
+      mode: 'all_items',
+      code: "return 'ก'.repeat(300000);",
+    });
+    expect(r.result).toBe('ก'.repeat(300000));
   });
 });
 
