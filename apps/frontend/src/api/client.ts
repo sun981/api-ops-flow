@@ -59,6 +59,7 @@ import type {
   WikiSource,
   WikiVerificationStatus,
   Workflow,
+  WorkflowListItem,
   WorkflowAutomationSettings,
   WorkflowChangeDraft,
   WorkflowExportBundle,
@@ -201,6 +202,35 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface WorkflowUpdateInput {
+  name?: string;
+  description?: string;
+  projectId?: string | null;
+  defaultEnv?: EnvType;
+  isLocked?: boolean;
+  graph?: WorkflowGraph;
+  /** Optimistic-concurrency guard: server answers 409 if its revision differs. */
+  expectedRevision?: number;
+  /** Explicit human overwrite of a newer server revision. */
+  force?: boolean;
+}
+
+async function putWorkflow<T>(id: string, input: WorkflowUpdateInput, query: string): Promise<T> {
+  try {
+    const res = await apiFetch<{ item: T }>(`/api/workflows/${id}${query}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.item;
+  } catch (err) {
+    const e = err as Error & { status?: number; payload?: Record<string, unknown> };
+    if (e.status === 409 && e.payload?.error === 'workflow_conflict') {
+      throw new WorkflowConflictError(e.payload.current as WorkflowConflictError['current']);
+    }
+    throw err;
+  }
+}
+
 export const api = {
   // Connections
   async listConnections(): Promise<Connection[]> {
@@ -319,9 +349,11 @@ export const api = {
   },
 
   // Workflows
-  async listWorkflows(projectId?: string): Promise<Workflow[]> {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
-    const res = await apiFetch<{ items: Workflow[] }>(`/api/workflows${qs}`);
+  /** List items carry node/edge counts but no graph; open one with `getWorkflow(id)`. */
+  async listWorkflows(projectId?: string): Promise<WorkflowListItem[]> {
+    const params = new URLSearchParams({ graph: 'none' });
+    if (projectId) params.set('projectId', projectId);
+    const res = await apiFetch<{ items: WorkflowListItem[] }>(`/api/workflows?${params.toString()}`);
     return res.items;
   },
 
@@ -339,34 +371,13 @@ export const api = {
     return res.item;
   },
 
-  async updateWorkflow(
-    id: string,
-    input: {
-      name?: string;
-      description?: string;
-      projectId?: string | null;
-      defaultEnv?: EnvType;
-      isLocked?: boolean;
-      graph?: WorkflowGraph;
-      /** Optimistic-concurrency guard: server answers 409 if its revision differs. */
-      expectedRevision?: number;
-      /** Explicit human overwrite of a newer server revision. */
-      force?: boolean;
-    }
-  ): Promise<Workflow> {
-    try {
-      const res = await apiFetch<{ item: Workflow }>(`/api/workflows/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      });
-      return res.item;
-    } catch (err) {
-      const e = err as Error & { status?: number; payload?: Record<string, unknown> };
-      if (e.status === 409 && e.payload?.error === 'workflow_conflict') {
-        throw new WorkflowConflictError(e.payload.current as WorkflowConflictError['current']);
-      }
-      throw err;
-    }
+  async updateWorkflow(id: string, input: WorkflowUpdateInput): Promise<Workflow> {
+    return putWorkflow<Workflow>(id, input, '');
+  },
+
+  /** Same as `updateWorkflow` but the response omits the graph (`?graph=none`). */
+  async saveWorkflow(id: string, input: WorkflowUpdateInput): Promise<WorkflowListItem> {
+    return putWorkflow<WorkflowListItem>(id, input, '?graph=none');
   },
 
   async getWorkflow(id: string): Promise<Workflow> {

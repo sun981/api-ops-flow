@@ -862,6 +862,17 @@ export interface Workflow {
   updatedAt: string;
 }
 
+/** Workflow without its (potentially tens-of-MB) graph; used by list/save responses with `?graph=none`. */
+export type WorkflowListItem = Omit<Workflow, 'graph'> & {
+  nodeCount: number;
+  edgeCount: number;
+};
+
+export function toWorkflowListItem(wf: Workflow): WorkflowListItem {
+  const { graph, ...meta } = wf;
+  return { ...meta, nodeCount: graph.nodes.length, edgeCount: graph.edges.length };
+}
+
 export interface WorkflowVersion {
   id: string;
   workflowId: string;
