@@ -1,7 +1,7 @@
 ---
 title: Code SDK (`sdk.*`) & Built-in Handbook
 type: concept
-updated: 2026-12-06
+updated: 2026-12-07
 source_files:
   - packages/shared/src/codeSdk/define.ts
   - packages/shared/src/codeSdk/index.ts
@@ -42,7 +42,7 @@ The full reference is the **Built-in Handbook** (Wiki tab → *Built-in* group, 
 - Add or change a function **only** through `defineSdkFn({ ns, name, signature, description, examples, impl })` in `packages/shared/src/codeSdk/<ns>.ts`.
 - `examples` are **executed as tests** (`codeSdk/index.test.ts` runs every example against `createSdk()`), so the documentation cannot drift from behavior.
 - The same definitions produce `SDK_MANIFEST`, which generates:
-  - the Handbook pages `sdk/overview` and `sdk/<ns>`
+  - the Handbook pages `sdk/overview`, `sdk/cheatsheet` (single-page summary of all 36 signatures under 3,500 chars for fast MCP discovery), and `sdk/<ns>`
   - CodeMirror autocomplete and hover docs (`apps/frontend/src/lib/sdkCompletions.ts`)
   - the MCP `get_handbook_page` reference
 - **Never hand-edit generated Handbook pages.** Hand-written pages (`apps/backend/handbook/**/*.md`, listed in `_index.json`) can embed a function's reference block with the directive `<!-- sdk:ns.fn -->`.
@@ -76,7 +76,7 @@ All of these paths go through `runUserCode`, so they all get `sdk`: `/api/code/t
 
 - `handbookService.ts` loads the Markdown pages listed in `apps/backend/handbook/_index.json` and generates the `Code SDK` group from the manifest. The result is cached. `loadHandbook({ strict: true })` is used in tests and fails on any unknown `<!-- sdk:… -->` directive.
 - REST: `GET /api/handbook` returns page summaries. `GET /api/handbook/*` returns one page, or `404` for an unknown id.
-- MCP: `list_handbook_pages({ group? })` and `get_handbook_page({ id })`. The draft-authoring tools tell agents to read `sdk/overview` before writing Code nodes.
+- MCP: `list_handbook_pages({ group? })` and `get_handbook_page({ id | ids[] })` (supports batching up to 10 pages per call, e.g. `ids: ['nodes/reference', 'sdk/cheatsheet']`). The `initialize` instructions and draft-authoring tools point agents to `get_workspace_context`, `sdk/cheatsheet`, and `sdk/overview`.
 - UI: a read-only *Built-in* group sits above the shelves in the Wiki tab (no edit, verify or revision controls). In JS mode the Code workbench has an **SDK** peek modal plus `sdk.*` autocomplete and hover docs. Python mode shows none of these.
 
 ### Related Pages

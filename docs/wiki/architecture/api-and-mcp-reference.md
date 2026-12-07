@@ -92,7 +92,7 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 ### Built-in Handbook (read-only, Code SDK reference)
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/handbook` | Lists Handbook page summaries (`id`, `title`, `group`, `order`, `tags`). Includes the generated `Code SDK` group (`sdk/overview`, `sdk/<ns>`) and the hand-written pages from `apps/backend/handbook/_index.json`. |
+| `GET` | `/api/handbook` | Lists Handbook page summaries (`id`, `title`, `group`, `order`, `tags`). Includes the generated `Code SDK` group (`sdk/overview`, `sdk/cheatsheet`, `sdk/<ns>`) and the hand-written pages from `apps/backend/handbook/_index.json`. |
 | `GET` | `/api/handbook/*` | Returns one page (`markdown` with `<!-- sdk:ns.fn -->` directives expanded), e.g. `/api/handbook/sdk/date`. An unknown id returns `404 { error: 'Handbook page not found' }`. There are no write routes. See [Code SDK](../concepts/code-sdk.md). |
 
 ### Multi-User Auth & RBAC (Opt-In)
@@ -148,12 +148,13 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 
 ---
 
-## 2. Built-in MCP Tools (35 Tools at `POST /mcp`)
+## 2. Built-in MCP Tools (37 Tools at `POST /mcp`)
 
-ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)) ทุกผลลัพธ์ของ `tools/call` ถูก serialize แบบ compact JSON (`JSON.stringify` ไม่มี indent) และมี response size guard (`capMcpPayload`, default cap `36,000` chars พร้อม `_truncated` + `_truncationHint`):
+ต้องส่ง `Authorization: Bearer <token>` ทุกครั้ง (ดู Guardrails เพิ่มเติมที่ [Security & Production Guardrails](../concepts/security-and-guardrails.md)) ทุกผลลัพธ์ของ `tools/call` ถูก serialize แบบ compact JSON (`JSON.stringify` ไม่มี indent) และมี response size guard (`capMcpPayload`, default cap `36,000` chars พร้อม `_truncated` + `_truncationHint`); ขนาด upfront `tools/list` schema ถูกกระชับเหลือ `< 20,000` chars (`~17.1 KB` สำหรับทั้ง 37 tools):
 
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
+| `get_workspace_context` | Combined Bootstrap ใน 1 call: คืน Connections (non-secret), API Wiki Shelves พร้อมรายการหน้าแบบ compact (`id`, `title`, `httpMethod`, `path`), Handbook page index (แนะนำ `nodes/reference` + `sdk/cheatsheet`), Custom Nodes summary และ `workflowCount` (opt-in `includeWorkflows: true`) | Read-only (**ไม่คืนค่า Secret / DB Password / ConnectionString**) |
 | `list_connections` | ดู HTTP & Database Connections (`kind`, Base URL, `headerKeys`, DB dialect/host/database) | **ไม่คืนค่า Secret / DB Password / ConnectionString** |
 | `inspect_db_schema` | ดูรายชื่อ Tables และ Columns ของ Database Connection (ถ้าไม่ส่ง `table` และมี >20 ตารางจะคืนสรุปแบบ compact พร้อม `columnCount`/`sampleColumns`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `fetch_schema_sample` | ยิง `GET` สกัด Target Fields (รวม `array[]` itemFields) และ Data Path โดยตัด array ใน `sampleResponse` เหลือ 2 รายการพร้อม `_originalLength` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
@@ -166,14 +167,15 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `create_project` | สร้าง Workflow Project ใหม่ (`name`, `description`, `color`) | ตรวจชื่อซ้ำ (409 error) |
 | `list_workflows` | ดูรายการ Workflow (กรองตาม `projectId` ได้) | Read-only |
 | `get_workflow` | อ่าน Workflow Graph JSON พร้อม `nodeComments` — ค่าเริ่มต้น (`includeDataRows: false`) ตัดแถว `excel_input` (`_rowsOmitted`/`_rowCount`/`_sampleRows`) และย่อ `pinnedOutput`/`sampleResponse` ขนาดใหญ่ รองรับ `summaryOnly: true` (เฉพาะโหนด/เส้นเชื่อม/จำนวนคอมเมนต์ ไม่มี config), `draftId` (ดู Change Draft แยก), `nodeId` (เจาะดูโหนดเดียว+เส้นเชื่อม) และ `sampleRowLimit` (0–20) | Read-only (ไม่แก้ DB) |
-| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph เป็น Change Draft แยกจาก active workflow — คืนค่า `rows` ของ `excel_input` เดิมอัตโนมัติเมื่อส่ง `_rowsOmitted: true` หรือ `rows: []` (เว้นแต่ตั้ง `clearRows: true`) และลบ internal markers ก่อนคำนวณ diff | บังคับ `reviewStatus = 'pending_review'` |
+| `create_or_update_workflow_draft` | สร้างหรือแก้ Workflow Graph เป็น Change Draft แยกจาก active workflow — รองรับการละ `node.position` และ `edge.id` (backend จัดพิกัดไม่ซ้อนทับด้วย shared `computeWorkflowAutoLayout` และสร้าง deterministic edge ID อัตโนมัติ, หรือบังคับด้วย `autoLayout: true`), คืนค่า `rows` ของ `excel_input` เดิมอัตโนมัติเมื่อส่ง `_rowsOmitted: true` หรือ `rows: []` (เว้นแต่ตั้ง `clearRows: true`) และลบ internal markers ก่อนคำนวณ diff | บังคับ `reviewStatus = 'pending_review'` |
+| `patch_workflow_draft` | แก้ไข Workflow หรือ Change Draft (`draftId`) แบบ surgical (`upsertNodes`, `removeNodeIds`, `upsertEdges`, `removeEdgeIds`, `autoLayout`) โดยไม่ต้องส่ง graph ทั้งก้อน — shallow-merge `data`/`config` ของโหนดเดิม, ลบ dangling edges ของโหนดที่ถูกลบ, คงแถว `excel_input` และจัดพิกัดโหนดใหม่ที่ไม่ส่ง `position` อัตโนมัติ | ผ่าน `submitWorkflowChangeDraft()`, บังคับ `pending_review`, ไม่แก้ active workflow |
 | `preview_field_mapper` | Preview โหนด `field_mapper` (รวม Multi-CSV join ตาม `referenceId`, default `limit: 5`, max `50`) พร้อม `diagnostics` ที่จำกัด array ละไม่เกิน 20 รายการพร้อม `counts` เต็ม | Pure preview (**ไม่ยิง HTTP และไม่สร้าง Execution Log**) |
 | `preview_sql_query` | Preview โหนด `sql_query` ใน isolated read-only `:memory:` SQLite sandbox (default `limit: 5`, max `50`, `referenceId` filter, `availableReferenceIds` และ `diagnostics` จำกัด array ละ 20 พร้อม total counts) | Pure preview (**ไม่ยิง HTTP, ไม่เขียนไฟล์/DB, ไม่สร้าง Execution Log**) |
 | `upload_spreadsheet_to_node` | Parse & อัปโหลด `.xlsx`/`.xls`/`.csv`/`.tsv` (`contentBase64` หรือ `csvText`, รองรับ `sheet` และ `append`) เข้าโหนด `excel_input` โดยตรง | บังคับ `reviewStatus = 'pending_review'` |
 | `upload_file` | อัปโหลดไฟล์ binary/text (`contentBase64`) เข้า File Vault (`data/uploads/`) คืน `fileId` สำหรับใช้ใน `http_request` โหมด `multipart` | Max 50 MB + Safe filename |
 | `list_uploaded_files` | ดูรายการไฟล์ใน File Vault (`id`, `originalName`, `mimeType`, `sizeBytes`) | Read-only |
-| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed` พร้อม step-level replay, `resume_incomplete`, `dry_run`) รองรับ `pauseOnError` + `pauseAfterFailures`; คืนสรุปแบบ ultra-compact (`nodeRuns` ไม่มี `outputPreview` ยกเว้น capped `output` ของ `targetNodeId` ใน `run_to_node`; 0 error ไม่ส่ง `itemLogs`; มี error/paused ส่ง `failureSummary` + failed items สูงสุด 3 แถวแบบ deduplicated) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD` และ `parentExecutionId` ที่เป็น `PROD`**) |
-| `get_execution_detail` | ดูผล execution แบบ compact (`nodeRuns` พร้อม `outputPreview` ที่ตัดซ้ำและอ้างอิง `_total` จริง; ถ้าส่ง `nodeId` จะคืนเฉพาะโหนดนั้นพร้อม capped `output` โดยไม่ส่ง sibling previews หรือ `outputPreview` ซ้ำ; `itemLogs` แบ่งหน้าด้วย `itemFilter`/`itemLimit` 1–50/`itemOffset`, `itemFilter="none"` คืน `hasMoreItems: false`, ตัด body ยาว ~1,500 chars และ deduplicate ฟิลด์ซ้ำใน `mappedPayload`/`requestBody`/`steps[]`) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**), mask secret headers อัตโนมัติ |
+| `run_workflow_dev` | สั่งรัน (`run_to_node`, `test_first_row`, `full`, `retry_failed` พร้อม step-level replay, `resume_incomplete`, `dry_run`) รองรับ `pauseOnError` + `pauseAfterFailures` และ **`inspectNodeIds[]`** (คืน capped output + Code `logs[]` ของโหนดที่ระบุกลับมาทันทีในรอบเดียว ไม่ต้องตามด้วย `get_execution_detail`); คืนสรุปแบบ ultra-compact | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD` และ `parentExecutionId` ที่เป็น `PROD`**) |
+| `get_execution_detail` | ดูผล execution แบบ compact (`nodeRuns` พร้อม `outputPreview` ที่ตัดซ้ำและอ้างอิง `_total` จริง; ถ้าส่ง `nodeId` จะคืนเฉพาะโหนดนั้นพร้อม capped `output` + Code `logs[]` โดย `loop` output ย่อ `items[].steps[]` เหลือ summary fields เพื่อไม่ให้โดน inner truncation; `itemLogs` แบ่งหน้าด้วย `itemFilter`/`itemLimit` 1–50/`itemOffset` และรองรับ **`itemView: "summary" \| "full"`** เพื่อคืนเฉพาะฟิลด์สรุปรายแถวโดยไม่มี request/response body) | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**), mask secret headers อัตโนมัติ |
 | `get_failure_summary` | สรุป error แบบจัดกลุ่ม (ตามโหนดที่พัง, HTTP status, error code/field, normalized message) พร้อม `itemIds` ทั้งกลุ่มและ `sampleItems` | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `wait_for_execution` | รอแบบ event-driven จนจบ, `paused`, fail ถึงเกณฑ์ `stopOnFailCount`, หรือ timeout แล้วคืนสถานะ + `failureSummary` ในคำสั่งเดียว | `DEV`/`UAT` เท่านั้น (**บล็อก `PROD`**) |
 | `list_active_executions` | ดูรายการงานที่กำลังรัน/paused และเพิ่งจบพร้อม progress ล่าสุด | กรองเฉพาะ non-PROD (**ซ่อน `PROD`**) |
@@ -183,9 +185,9 @@ Fastify 5 เสิร์ฟทั้ง REST API (`/api/*`), Built-in MCP Serve
 | `list_wiki_shelves` | ดูรายชื่อชั้นหนังสือ API Wiki ทั้งหมดพร้อม `pageCount`, `unverifiedCount`, `connectionId` และ `overviewNotes` | Read-only (Progressive Disclosure) |
 | `create_wiki_shelf` | สร้างชั้นหนังสือใหม่ (เช่น `Kissflow API`) และผูก `connectionId` ได้ | ห้ามลบชั้นหนังสือผ่าน MCP |
 | `search_wiki_pages` | ค้นหาหน้า Wiki (กรองตาม `shelfId`, `query`, `section`, `pageType`, `source`, `method`, `tag`, `verificationStatus`) คืน index แบบประหยัด token | Read-only |
-| `get_wiki_page` | อ่านรายละเอียดเต็มของหน้า Wiki (Markdown, Sample Request/Response JSON, headers/params, `usages`) | Read-only |
+| `get_wiki_page` | อ่านรายละเอียดเต็มของหน้า Wiki เดียว (`id`) หรือ batch สูงสุด 10 หน้า (`ids[]`) พร้อม Markdown, Sample Request/Response JSON, headers/params (ละ `usages` โดยค่าเริ่มต้น เว้นแต่ `includeUsages: true`; คืน `missingIds` โดยไม่พังทั้ง batch) | Read-only |
 | `create_or_update_wiki_page` | สร้างหรืออัปเดตหน้า Guide/Endpoint (รองรับ `rawDevToolsSnippet` cURL/fetch ด้วย) | **ห้ามลบผ่าน MCP**, auto-mask secrets, บังคับ `ai_draft` / `updated_by_ai` + เก็บ revision เดิมอัตโนมัติ |
 | `list_node_comments` | อ่าน Comment Thread ของโหนดใน Workflow | Read-only |
 | `add_node_comment` | โพสต์คอมเมนต์ของ AI Agent (`authorType: 'agent'`) ลงบนโหนดใน Workflow | เขียนเฉพาะ `workflow_node_comments` (**ไม่แก้ `graphJson` และไม่ทำให้สถานะ `approved` ของ PROD หลุด**) |
 | `list_handbook_pages` | Lists Built-in Handbook pages (`id`, `title`, `group`, `tags`); optional `group` filter, e.g. `"Code SDK"` | Read-only |
-| `get_handbook_page` | Reads one Handbook page by `id` (e.g. `sdk/overview`, `sdk/date`, `code-node/sdk-recipes`). An unknown id returns an error listing valid ids. The draft-authoring tools tell agents to read `sdk/overview` before writing JS Code nodes. | Read-only |
+| `get_handbook_page` | Reads one Handbook page by `id` or batches up to 10 pages via `ids[]` (e.g. `ids: ['nodes/reference', 'sdk/cheatsheet']`). Single unknown `id` throws listing valid ids; batch mode returns `missingIds` + `validIds` without failing the batch. | Read-only |
