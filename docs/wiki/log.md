@@ -10,6 +10,15 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-07] perf | Code Node Payload Slimming & Configurable Output Cap (Issue #14)
+- **Problem:** Code node บน Excel 30k × 30 ส่ง stdin ให้ child 403 MB (`all_items`) และ 537 MB ต่อแถวใน Loop (1 แถว ≈ 6 วินาที) เพราะ payload ซ้ำ reference เดียวกันหลายสิบครั้งและส่ง `nodes`/`context` ทั้งหมดแม้ไม่ถูกใช้; `items.map` 30k แถวล้มที่ cap 15 MB; stdout ถูก decode ทีละ chunk ทำให้อักขระไทยที่ตกคร่อม chunk เสีย (U+FFFD)
+- **Change:**
+  - **Codec (`services/codePayloadCodec.ts`):** `encodeSharedJson` / `decodeSharedJson` (reference-sharing JSON, fallback เป็น JSON ธรรมดาเมื่อมี marker key), ถอดรหัสใน JS runner (ฉีด source ของฟังก์ชัน) และ Python runner (`decode_shared_json`)
+  - **Payload (`services/codeRunner.ts`):** `buildCodeStdinPayload()`, `detectCodeContextUsage()` ส่ง `nodes`/`context` เฉพาะเมื่อถูกอ้างถึง และ `originalRows` เฉพาะ legacy per-item หลายแถว
+  - **Output cap:** `getCodeMaxOutputBytes()` / env `CODE_MAX_OUTPUT_MB` (default 128, 1–1024), นับ bytes จริง, เก็บ stdout เป็น `Buffer[]` แล้ว decode ครั้งเดียว; เพิ่มตัวอย่างใน `docker-compose.yml`
+- **Verification:** `npm run build && npm run typecheck && npm run test` ผ่านทั้งหมด; bench (30k × 30, Windows, `docs/superpowers/plans/assets/2026-12-07-code-node-bench/`): `all_items` stdin 403 → **33.6 MB** (ทั้ง variant count และ map `completed`; เดิม map ล้มที่ cap 15 MB), Loop แถวแรก stdin 536.9 MB → **~0 MB (<0.05 MB)**, execution ของ test_first_row ใช้ ~1.0 วินาทีตั้งแต่ start ถึง finish (bench วัดแบบ poll ทุก 1 วินาทีได้ 2.0–2.7 วินาที รวมโหลดกราฟ 30k แถว), backend peak RSS ~1.1 GB / heap ~0.9 GB (เดิม 1.8 GB / 1.3 GB). Docker smoke test: ไม่ได้รันในงานนี้ (ให้ session หลักรัน)
+- **Wiki pages updated:** `concepts/security-and-guardrails.md`, `decisions/adr-log.md` (ADR-015 + note ใต้ ADR-005), `log.md`.
+
 ## [2026-12-07] feat | Custom Theme System (Dark / Light / Auto OS + Theme Studio + CodeMirror & React Flow Adapters)
 - **Problem:** The frontend was hardcoded to Slate/Indigo Dark Mode across `index.html`, `index.css`, React Flow canvases (`App.tsx`, `WatchAiCanvas.tsx`, `ReviewChangesModal.tsx`), CodeMirror 6 (`SyntaxEditor.tsx`), and ~3,700 Tailwind color classes with no theme switching or customization.
 - **Change:**

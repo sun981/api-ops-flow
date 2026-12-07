@@ -49,7 +49,7 @@ updated: 2026-12-06
 ## ADR-005: Child-Process Sandbox with Stripped Env for Code Execution
 - **Status:** Accepted
 - **Context:** ผู้ใช้และ AI สามารถเขียนโค้ด JS/Python รันในโหนด `code` และ `custom_node` ได้ ซึ่งต้องป้องกันไม่ให้โค้ดอ่าน `APP_SECRET_KEY` หรือค้าง infinite loop จน server ล่ม.
-- **Decision:** รันโค้ดผ่าน `child_process.spawn` (`node -e` / `python3 -I -c`) ด้วย stripped environment variables, บังคับ `timeoutMs`, `AbortSignal`, และจำกัด stdout สูงสุด 15 MB.
+- **Decision:** รันโค้ดผ่าน `child_process.spawn` (`node -e` / `python3 -I -c`) ด้วย stripped environment variables, บังคับ `timeoutMs`, `AbortSignal`, และจำกัด stdout สูงสุด 15 MB (ต่อมาปรับเป็นค่าที่ตั้งได้ `CODE_MAX_OUTPUT_MB`, default 128 MB — ดู ADR-015).
 - **Consequences:** ปลอดภัยจาก secret env leak และ hang; Python 3 ถูกติดตั้งแบบ lightweight ใน `Dockerfile` runtime stage.
 
 ---
@@ -152,3 +152,15 @@ updated: 2026-12-06
   - *esbuild-bundled string injected into the runner:* adds a build step and a second artifact to keep in sync. Its load-time gain matters only if the budget is exceeded, so it stays the documented fallback (same public API).
   - *Vendoring dayjs/lodash into the sandbox:* adds third-party code to the sandbox and a larger load. It also does not know Thai/BE/Excel rules, which would still need custom code that diverges from the pipe and mapper rules.
 - **Consequences:** `sdk.date.parse('01/12/2568')` returns `'2025-12-01'` in preview, workflow runs (top-level, loop body) and per-item legacy nodes. The Docker image copies `packages/shared/dist` and `apps/backend/handbook`. A smoke test of the rebuilt `docker compose` image (2026-12-07) confirmed `sdk.date.parse`, `/api/handbook` and MCP `get_handbook_page` inside the container. Each JS spawn costs ~12–15 ms more. New SDK functions must stay inside `codeSdk/` and keep the module cheap to load: anything heavy at module level breaks the benchmark test.
+
+---
+
+## ADR-015: Code Sandbox Payload — Reference-Sharing Encoding + Usage-Gated Context + Configurable Output Cap (Issue #14)
+- **Status:** Accepted (2026-12-07)
+- **Context:** Code node บน Excel 30k แถว × 30 คอลัมน์ ส่ง stdin ให้ child 403 MB (`all_items`) และ 537 MB ต่อแถวใน Loop แม้โค้ดใช้แค่ `inputs.id` เพราะ `JSON.stringify` เขียน reference เดียวกัน (`items`, `originalRows`, `nodes.x.rows`, `context.x.items` ...) ซ้ำเต็มทุกจุด และ output cap 15 MB (นับ UTF-16 code unit) ทำให้ `items.map(...)` 30k แถวล้มเหลว
+- **Decision:**
+  1. เข้ารหัส payload ด้วย codec ที่เขียน object ที่ถูกอ้างซ้ำครั้งเดียว (`$__def`/`$__ref`) แล้วถอดรหัสใน child (JS ฉีด `decodeSharedJson.toString()` ลงสคริปต์, Python มี `decode_shared_json`) — semantic ของ global เดิมไม่เปลี่ยน
+  2. ส่ง `nodes`/`context` เฉพาะเมื่อโค้ดอ้างถึง (regex `\bnodes\b`/`\bcontext\b` หลังตัดบรรทัด comment ทั้งบรรทัด) และ `originalRows` เฉพาะ legacy multi-item `per_item` — เลือก false-positive (ส่งเกิน) ดีกว่า false-negative (โค้ดพัง)
+  3. output cap ตั้งผ่าน `CODE_MAX_OUTPUT_MB` (default 128, clamp 1–1024) อ่านทุกครั้งที่เรียก นับเป็น bytes จริง; ยังมี cap เสมอตามกฎ sandbox
+- **Alternatives rejected:** ส่ง slice เฉพาะ field ที่โค้ดใช้ (วิเคราะห์ static ไม่น่าเชื่อถือ), persistent worker แทน spawn ต่อแถว และ `batchSize` chunking (เลื่อนไปทำภายหลัง), แก้ `executor.ts` (นอกขอบเขต)
+- **Consequences:** `all_items` 30k แถว stdin 403 → 33.6 MB; Loop ต่อแถว 537 MB → ~0 MB; `items.map` 30k แถวผ่านภายใต้ default cap; เปลี่ยน `item` ใน legacy per-item แล้วเห็นผ่าน `originalRow` ได้ (reference ร่วมกัน); `eval` ชื่อ global ที่คำนวณได้ไม่รองรับ
