@@ -2,7 +2,6 @@ import path from 'node:path';
 import { and, asc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
-  analyzeLoopScopes,
   applyFieldMappings,
   applyMultiTableFieldMappings,
   buildExecutionFailureSummary,
@@ -30,7 +29,6 @@ import {
   resolveCodeInputs,
   resolveExpressionValue,
   resolveJsonTemplate,
-  resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
   sanitizeSqlAlias,
@@ -96,6 +94,13 @@ import { sendExecutionNotification } from '../services/schedulerService.js';
 import { getPatchedItemLogIds, listPatchesByExecutionId } from '../services/executionPatchService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
 import { runRegistry } from './runRegistry.js';
+import {
+  getActiveRiskNodeIds,
+  partitionIncomingEdges,
+  planCompositeSubGraph,
+  planLoopBodyGraph,
+  planWorkflowExecutionGraph,
+} from './graphPlanner.js';
 
 export {
   EVENTS_RELEASE_AFTER_FINISH_MS,
@@ -106,6 +111,21 @@ export {
   type PauseResumeDecision,
   type RunRegistryOptions,
 } from './runRegistry.js';
+export {
+  buildDuplicateLabelHelper,
+  extractExecutableGraph,
+  getActiveRiskNodeIds,
+  getUpstreamAncestors,
+  partitionIncomingEdges,
+  planCompositeSubGraph,
+  planLoopBodyGraph,
+  planWorkflowExecutionGraph,
+  topologicalOrder,
+  type CompositeSubGraphPlan,
+  type DuplicateLabelHelper,
+  type LoopBodyPlan,
+  type WorkflowExecutionPlan,
+} from './graphPlanner.js';
 
 export interface StartExecutionParams {
   workflowId: string;
@@ -271,62 +291,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function getUpstreamAncestors(graph: WorkflowGraph, targetNodeId: string): Set<string> {
-  const included = new Set<string>([targetNodeId]);
-  const queue = [targetNodeId];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    for (const edge of graph.edges) {
-      if (edge.target === curr && !included.has(edge.source)) {
-        included.add(edge.source);
-        queue.push(edge.source);
-      }
-    }
-  }
-  return included;
-}
-
-function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']): WorkflowNode[] {
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const inDegree = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-
-  for (const n of nodes) {
-    inDegree.set(n.id, 0);
-    adj.set(n.id, []);
-  }
-
-  for (const e of edges) {
-    if (nodeMap.has(e.source) && nodeMap.has(e.target) && e.source !== e.target) {
-      adj.get(e.source)!.push(e.target);
-      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
-    }
-  }
-
-  const queue: string[] = [];
-  for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
-  }
-
-  const ordered: WorkflowNode[] = [];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    const node = nodeMap.get(id);
-    if (node) ordered.push(node);
-    for (const next of adj.get(id) ?? []) {
-      const nextDeg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, nextDeg);
-      if (nextDeg === 0) queue.push(next);
-    }
-  }
-
-  // Fallback for any disconnected/cyclic remnants
-  for (const n of nodes) {
-    if (!ordered.some((o) => o.id === n.id)) ordered.push(n);
-  }
-  return ordered;
-}
-
 export interface ProdRiskAction {
   nodeId: string;
   label: string;
@@ -342,13 +306,7 @@ export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targe
       estimatedRows: 0,
     };
   }
-  let activeIds = new Set(
-    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
-  );
-  if (mode === 'run_to_node' && targetNodeId) {
-    const ancestors = getUpstreamAncestors(graph, targetNodeId);
-    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
-  }
+  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
 
   const mutatingActions: ProdRiskAction[] = [];
   for (const n of graph.nodes) {
@@ -411,13 +369,7 @@ export async function inspectProdRiskDeep(
   const base = inspectProdRisk(graph, mode, targetNodeId);
   if (mode === 'dry_run') return base;
 
-  let activeIds = new Set(
-    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
-  );
-  if (mode === 'run_to_node' && targetNodeId) {
-    const ancestors = getUpstreamAncestors(graph, targetNodeId);
-    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
-  }
+  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
 
   const actions: ProdRiskAction[] = [...base.mutatingActions];
 
@@ -1284,64 +1236,6 @@ function dbOutToStepLog(
   };
 }
 
-function buildDuplicateLabelHelper(nodes: WorkflowNode[], edges: WorkflowGraph['edges']) {
-  const labelCounts = new Map<string, number>();
-  const labelById = new Map<string, string>();
-  for (const n of nodes) {
-    labelById.set(n.id, n.data.label);
-    labelCounts.set(n.data.label, (labelCounts.get(n.data.label) ?? 0) + 1);
-  }
-  const duplicateLabels = new Set<string>();
-  for (const [lbl, cnt] of labelCounts.entries()) {
-    if (cnt > 1) duplicateLabels.add(lbl);
-  }
-  const upstreamCache = new Map<string, string[]>();
-  const getNearestUpstreamIds = (targetId: string): string[] => {
-    const cached = upstreamCache.get(targetId);
-    if (cached) return cached;
-    const ordered: string[] = [];
-    const visited = new Set<string>([targetId]);
-    const queue: string[] = [targetId];
-    while (queue.length > 0) {
-      const curr = queue.shift()!;
-      for (const e of edges) {
-        if (e.target === curr && !visited.has(e.source)) {
-          visited.add(e.source);
-          ordered.push(e.source);
-          queue.push(e.source);
-        }
-      }
-    }
-    upstreamCache.set(targetId, ordered);
-    return ordered;
-  };
-  const scopeDollarNode = (
-    targetNodeId: string,
-    baseDollarNode: Record<string, unknown>,
-    outputsByNodeId: Record<string, unknown>
-  ): Record<string, unknown> => {
-    if (duplicateLabels.size === 0) return baseDollarNode;
-    const scoped: Record<string, unknown> = { ...baseDollarNode };
-    const nearestUpstream = getNearestUpstreamIds(targetNodeId);
-    for (const dupLabel of duplicateLabels) {
-      let resolved: unknown = undefined;
-      for (const uid of nearestUpstream) {
-        if (labelById.get(uid) === dupLabel && uid in outputsByNodeId) {
-          resolved = outputsByNodeId[uid];
-          break;
-        }
-      }
-      if (resolved !== undefined) {
-        scoped[dupLabel] = resolved;
-      } else {
-        delete scoped[dupLabel];
-      }
-    }
-    return scoped;
-  };
-  return { duplicateLabels, scopeDollarNode };
-}
-
 const MAX_COMPONENT_DEPTH = 6;
 
 export interface CompositeComponentExecResult {
@@ -1417,22 +1311,13 @@ async function executeCompositeComponentNode(
   const nextVisited = new Set(options.visitedComponentIds);
   nextVisited.add(def.id);
 
-  const subNodes = subGraph.nodes.filter((n) => n.type !== 'sticky_note');
-  const subNodeIds = new Set(subNodes.map((n) => n.id));
-  const subEdges = subGraph.edges.filter(
-    (e) => subNodeIds.has(e.source) && subNodeIds.has(e.target)
-  );
-  const subDupHelper = buildDuplicateLabelHelper(subNodes, subEdges);
-  const subNumMap = resolveNodeNumbers(
-    subNodes.map((n) => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      nodeNumber: n.data.nodeNumber,
-    })),
-    subEdges
-  );
-  const orderedSubNodes = topologicalOrder(subNodes, subEdges);
+  const {
+    subNodes,
+    subEdges,
+    dupHelper: subDupHelper,
+    nodeNumberById: subNumMap,
+    orderedNodes: orderedSubNodes,
+  } = planCompositeSubGraph(subGraph);
 
   const subOutputs: Record<string, unknown> = {};
   const subDollarNode: Record<string, unknown> = {};
@@ -1487,9 +1372,11 @@ async function executeCompositeComponentNode(
     }
     if (subSkipped.has(sNode.id)) continue;
 
-    const incoming = subEdges.filter((e) => e.target === sNode.id);
-    const activeIncoming = incoming.filter(
-      (e) => !subSkipped.has(e.source) && !subDisabledEdges.has(e.id)
+    const { incoming, activeIncoming } = partitionIncomingEdges(
+      subEdges,
+      sNode.id,
+      subSkipped,
+      subDisabledEdges
     );
     if (incoming.length > 0 && activeIncoming.length === 0) {
       subSkipped.add(sNode.id);
@@ -2050,23 +1937,21 @@ async function executeGraphAsync(
   const topCollectionOutputs = new Map<string, CollectionCarry>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
-  const executableNodes = graph.nodes.filter((n) => n.type !== 'sticky_note');
-  const executableNodeIds = new Set(executableNodes.map((n) => n.id));
-  const executableEdges = graph.edges.filter(
-    (e) => executableNodeIds.has(e.source) && executableNodeIds.has(e.target)
-  );
-  const execGraph: WorkflowGraph = { nodes: executableNodes, edges: executableEdges };
-  const nodeById = new Map(executableNodes.map((n) => [n.id, n]));
-  const graphDupHelper = buildDuplicateLabelHelper(executableNodes, executableEdges);
-  const nodeNumberById = resolveNodeNumbers(
-    executableNodes.map((n) => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      nodeNumber: n.data.nodeNumber,
-    })),
-    executableEdges
-  );
+  const graphPlan = planWorkflowExecutionGraph(graph, {
+    mode: summary.mode,
+    targetNodeId: summary.targetNodeId,
+  });
+  const {
+    executableEdges,
+    execGraph,
+    nodeById,
+    dupHelper: graphDupHelper,
+    nodeNumberById,
+    loopScopeMap,
+    allowedNodeIds,
+    topLevelEdges,
+    orderedTopNodes,
+  } = graphPlan;
 
   const buildTopContext = (flowInput: unknown, targetNodeId?: string): Record<string, unknown> => ({
     ...nodeOutputs,
@@ -2190,30 +2075,6 @@ async function executeGraphAsync(
         }
       }
     }
-    // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
-    const loopScopes = analyzeLoopScopes(
-      executableNodes.map((n) => ({
-        id: n.id,
-        type: n.type,
-        label: n.data.label,
-        config: n.data.config,
-      })),
-      executableEdges
-    );
-    const loopScopeMap = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
-    const allLoopBodyNodeIds = new Set<string>();
-    for (const s of loopScopes) {
-      for (const id of s.bodyNodeIds) {
-        allLoopBodyNodeIds.add(id);
-      }
-    }
-
-    // If run_to_node, compute allowed node set (works both top-level and inside loops!)
-    const allowedNodeIds =
-      summary.mode === 'run_to_node' && summary.targetNodeId
-        ? getUpstreamAncestors(execGraph, summary.targetNodeId)
-        : new Set(executableNodes.map((n) => n.id));
-
     // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
       string,
@@ -2393,18 +2254,7 @@ async function executeGraphAsync(
           .run();
       }
 
-      const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
-      const bodyNodes = executableNodes.filter(
-        (n) => directBodyIds.has(n.id) && allowedNodeIds.has(n.id)
-      );
-      const bodyEdges = executableEdges.filter(
-        (e) =>
-          directBodyIds.has(e.source) &&
-          directBodyIds.has(e.target) &&
-          allowedNodeIds.has(e.source) &&
-          allowedNodeIds.has(e.target)
-      );
-      const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
+      const { bodyEdges, orderedBodyNodes } = planLoopBodyGraph(execGraph, scope, allowedNodeIds);
 
       const collectedResults: unknown[] = [];
       let completed = 0;
@@ -2511,10 +2361,8 @@ async function executeGraphAsync(
           const directFromLoop = executableEdges.some(
             (e) => e.source === loopNode.id && e.sourceHandle !== 'done' && e.target === bNode.id
           );
-          const incomingInBody = bodyEdges.filter((e) => e.target === bNode.id);
-          const activeIncomingInBody = incomingInBody.filter(
-            (e) => !iterSkipped.has(e.source) && !iterDisabledEdges.has(e.id)
-          );
+          const { incoming: incomingInBody, activeIncoming: activeIncomingInBody } =
+            partitionIncomingEdges(bodyEdges, bNode.id, iterSkipped, iterDisabledEdges);
           if (
             !directFromLoop &&
             incomingInBody.length > 0 &&
@@ -3880,19 +3728,6 @@ async function executeGraphAsync(
       };
     };
 
-    const topLevelNodes = executableNodes.filter(
-      (n) => !allLoopBodyNodeIds.has(n.id) && allowedNodeIds.has(n.id)
-    );
-    const topLevelEdges = executableEdges.filter(
-      (e) =>
-        !allLoopBodyNodeIds.has(e.source) &&
-        !allLoopBodyNodeIds.has(e.target) &&
-        allowedNodeIds.has(e.source) &&
-        allowedNodeIds.has(e.target)
-    );
-
-    const orderedTopNodes = topologicalOrder(topLevelNodes, topLevelEdges);
-
     // Track disabled branches from top-level If/Switch nodes (transitive branch pruning)
     const skippedNodeIds = new Set<string>();
     const disabledTopEdgeIds = new Set<string>();
@@ -3904,11 +3739,9 @@ async function executeGraphAsync(
       }
       if (skippedNodeIds.has(node.id)) continue;
 
-      const incomingTop = topLevelEdges.filter((e) => e.target === node.id);
-      if (
-        incomingTop.length > 0 &&
-        incomingTop.every((e) => skippedNodeIds.has(e.source) || disabledTopEdgeIds.has(e.id))
-      ) {
+      const { incoming: incomingTop, activeIncoming: activeIncomingTop } =
+        partitionIncomingEdges(topLevelEdges, node.id, skippedNodeIds, disabledTopEdgeIds);
+      if (incomingTop.length > 0 && activeIncomingTop.length === 0) {
         skippedNodeIds.add(node.id);
         continue;
       }

@@ -1,11 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ExecutionItemLog, ExecutionStreamEvent, ExecutionSummary } from '@api-ops/shared';
+import type {
+  ExecutionItemLog,
+  ExecutionStreamEvent,
+  ExecutionSummary,
+  WorkflowEdge,
+  WorkflowGraph,
+  WorkflowNode,
+} from '@api-ops/shared';
 import {
   EVENTS_RELEASE_AFTER_FINISH_MS,
   FINISHED_TASK_RETENTION_MS,
   RunRegistry,
   runRegistry as directRunRegistry,
 } from './engine/runRegistry.js';
+import {
+  buildDuplicateLabelHelper,
+  extractExecutableGraph,
+  getActiveRiskNodeIds,
+  getUpstreamAncestors,
+  partitionIncomingEdges,
+  planCompositeSubGraph,
+  planLoopBodyGraph,
+  planWorkflowExecutionGraph,
+  topologicalOrder,
+} from './engine/graphPlanner.js';
 import { runRegistry as executorRunRegistry } from './engine/executor.js';
 
 function makeSummary(id: string, overrides: Partial<ExecutionSummary> = {}): ExecutionSummary {
@@ -204,5 +222,195 @@ describe('Engine Module: runRegistry', () => {
     expect(removedIds).toEqual([summary.id]);
 
     unsub();
+  });
+});
+
+function makeNode(
+  id: string,
+  type: WorkflowNode['type'] = 'set_fields',
+  label = id,
+  extraData: Partial<WorkflowNode['data']> = {}
+): WorkflowNode {
+  return {
+    id,
+    type,
+    position: { x: 0, y: 0 },
+    data: {
+      label,
+      config: {},
+      ...extraData,
+    },
+  };
+}
+
+function makeEdge(
+  id: string,
+  source: string,
+  target: string,
+  sourceHandle?: string | null
+): WorkflowEdge {
+  return {
+    id,
+    source,
+    target,
+    ...(sourceHandle !== undefined ? { sourceHandle } : {}),
+  };
+}
+
+describe('Engine Module: graphPlanner', () => {
+  it('computes deterministic topological order across concurrent-ready branches and cycles', () => {
+    // Two independent roots (root_b listed before root_a) fanning into a diamond + sink
+    const nodes = [
+      makeNode('root_b'),
+      makeNode('root_a'),
+      makeNode('branch_2'),
+      makeNode('branch_1'),
+      makeNode('join'),
+    ];
+    const edges = [
+      makeEdge('e1', 'root_b', 'branch_2'),
+      makeEdge('e2', 'root_b', 'branch_1'),
+      makeEdge('e3', 'root_a', 'branch_1'),
+      makeEdge('e4', 'branch_2', 'join'),
+      makeEdge('e5', 'branch_1', 'join'),
+      makeEdge('e_self', 'join', 'join'), // self-loop must be ignored
+    ];
+
+    const ordered = topologicalOrder(nodes, edges);
+    // Initial queue preserves input nodes order: root_b then root_a.
+    // Popping root_b frees branch_2 (in-degree 0); popping root_a frees branch_1; then join.
+    expect(ordered.map((n) => n.id)).toEqual([
+      'root_b',
+      'root_a',
+      'branch_2',
+      'branch_1',
+      'join',
+    ]);
+
+    // Cyclic remnants are deterministically appended in input order
+    const cycNodes = [makeNode('entry'), makeNode('cyc_b'), makeNode('cyc_a')];
+    const cycEdges = [
+      makeEdge('c1', 'cyc_b', 'cyc_a'),
+      makeEdge('c2', 'cyc_a', 'cyc_b'),
+    ];
+    expect(topologicalOrder(cycNodes, cycEdges).map((n) => n.id)).toEqual([
+      'entry',
+      'cyc_b',
+      'cyc_a',
+    ]);
+  });
+
+  it('computes upstream ancestors and excludes sibling/downstream branches', () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        makeNode('n_src'),
+        makeNode('n_mid'),
+        makeNode('n_target'),
+        makeNode('n_downstream'),
+        makeNode('n_sibling'),
+      ],
+      edges: [
+        makeEdge('e1', 'n_src', 'n_mid'),
+        makeEdge('e2', 'n_mid', 'n_target'),
+        makeEdge('e3', 'n_target', 'n_downstream'),
+        makeEdge('e4', 'n_src', 'n_sibling'),
+      ],
+    };
+
+    const ancestors = getUpstreamAncestors(graph, 'n_target');
+    expect(Array.from(ancestors).sort()).toEqual(['n_mid', 'n_src', 'n_target']);
+  });
+
+  it('plans top-level, loop-body, and run_to_node subgraphs while stripping sticky notes', () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        makeNode('note_1', 'sticky_note', 'Note'),
+        makeNode('excel_1', 'excel_input', 'Input'),
+        makeNode('loop_1', 'loop', 'Loop Rows'),
+        makeNode('step_a', 'set_fields', 'Step A'),
+        makeNode('step_b', 'http_request', 'Step B'),
+        makeNode('step_c', 'http_request', 'Step C'),
+        makeNode('export_1', 'export_excel', 'Export'),
+      ],
+      edges: [
+        makeEdge('e_note', 'note_1', 'excel_1'),
+        makeEdge('e1', 'excel_1', 'loop_1'),
+        makeEdge('e2', 'loop_1', 'step_a', 'item'),
+        makeEdge('e3', 'step_a', 'step_b'),
+        makeEdge('e4', 'step_b', 'step_c'),
+        makeEdge('e5', 'loop_1', 'export_1', 'done'),
+      ],
+    };
+
+    const exec = extractExecutableGraph(graph);
+    expect(exec.nodes.map((n) => n.id)).not.toContain('note_1');
+    expect(exec.edges.map((e) => e.id)).not.toContain('e_note');
+
+    const fullPlan = planWorkflowExecutionGraph(graph, { mode: 'full' });
+    expect(fullPlan.orderedTopNodes.map((n) => n.id)).toEqual(['excel_1', 'loop_1', 'export_1']);
+    expect(Array.from(fullPlan.allLoopBodyNodeIds).sort()).toEqual(['step_a', 'step_b', 'step_c']);
+
+    const fullBody = planLoopBodyGraph(
+      fullPlan.execGraph,
+      fullPlan.loopScopeMap.get('loop_1'),
+      fullPlan.allowedNodeIds
+    );
+    expect(fullBody.orderedBodyNodes.map((n) => n.id)).toEqual(['step_a', 'step_b', 'step_c']);
+
+    // run_to_node inside loop prunes step_c and export_1 while keeping excel_1 -> loop_1 -> step_a -> step_b
+    const debugPlan = planWorkflowExecutionGraph(graph, {
+      mode: 'run_to_node',
+      targetNodeId: 'step_b',
+    });
+    expect(debugPlan.orderedTopNodes.map((n) => n.id)).toEqual(['excel_1', 'loop_1']);
+    const debugBody = planLoopBodyGraph(
+      debugPlan.execGraph,
+      debugPlan.loopScopeMap.get('loop_1'),
+      debugPlan.allowedNodeIds
+    );
+    expect(debugBody.orderedBodyNodes.map((n) => n.id)).toEqual(['step_a', 'step_b']);
+
+    // Risk active node filtering excludes sticky notes and disabled nodes
+    const graphWithDisabled: WorkflowGraph = {
+      nodes: [...graph.nodes, makeNode('muted_http', 'http_request', 'Muted', { disabled: true })],
+      edges: [...graph.edges, makeEdge('e6', 'export_1', 'muted_http')],
+    };
+    const activeRisk = getActiveRiskNodeIds(graphWithDisabled, 'run_to_node', 'step_b');
+    expect(activeRisk.has('step_b')).toBe(true);
+    expect(activeRisk.has('step_c')).toBe(false);
+    expect(activeRisk.has('note_1')).toBe(false);
+    expect(activeRisk.has('muted_http')).toBe(false);
+  });
+
+  it('scopes duplicate node labels to nearest upstream node and plans composite subgraphs', () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        makeNode('n1', 'set_fields', 'Transform'),
+        makeNode('n2', 'set_fields', 'Transform'),
+        makeNode('n3', 'http_request', 'Consumer'),
+        makeNode('n_iso', 'http_request', 'Isolated'),
+      ],
+      edges: [makeEdge('e1', 'n1', 'n2'), makeEdge('e2', 'n2', 'n3')],
+    };
+
+    const dup = buildDuplicateLabelHelper(graph.nodes, graph.edges);
+    expect(dup.duplicateLabels.has('Transform')).toBe(true);
+
+    const baseDollar = { Transform: { from: 'last' }, n1: { v: 1 }, n2: { v: 2 } };
+    const outputs = { n1: { v: 1 }, n2: { v: 2 } };
+
+    // n3's nearest upstream "Transform" is n2
+    expect(dup.scopeDollarNode('n3', baseDollar, outputs).Transform).toEqual({ v: 2 });
+    // n2's nearest upstream "Transform" is n1
+    expect(dup.scopeDollarNode('n2', baseDollar, outputs).Transform).toEqual({ v: 1 });
+    // n_iso has no upstream "Transform", so duplicate label is omitted
+    expect('Transform' in dup.scopeDollarNode('n_iso', baseDollar, outputs)).toBe(false);
+
+    const subPlan = planCompositeSubGraph(graph);
+    expect(subPlan.orderedNodes.map((n) => n.id)).toEqual(['n1', 'n_iso', 'n2', 'n3']);
+
+    const part = partitionIncomingEdges(graph.edges, 'n3', new Set<string>(), new Set(['e2']));
+    expect(part.incoming.length).toBe(1);
+    expect(part.activeIncoming.length).toBe(0);
   });
 });
