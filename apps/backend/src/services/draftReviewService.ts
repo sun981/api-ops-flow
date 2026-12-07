@@ -64,7 +64,7 @@ import { runUserCode } from './codeRunner.js';
 import { getCustomNodeById } from './customNodeService.js';
 import { buildParameterizedSql } from './dbDriverService.js';
 import { runSandboxedSqlQuery } from './sqlQueryRunner.js';
-import { createWorkflowVersion, listWorkflowVersions } from './versionService.js';
+import { createWorkflowVersion, getLatestWorkflowVersionNumber } from './versionService.js';
 import { emitWorkflowEvent, emitWorkflowEventById, nowIso } from './workflowEvents.js';
 
 function sha256Hex(value: unknown): string {
@@ -560,8 +560,7 @@ async function submitWorkflowChangeDraftImpl(
     .get();
   if (!wfRow) throw new Error(`Workflow "${params.workflowId}" not found`);
 
-  const versions = await listWorkflowVersions(ctx, params.workflowId);
-  const baseVersionNumber = versions.length > 0 ? versions[0].versionNumber : 1;
+  const baseVersionNumber = (await getLatestWorkflowVersionNumber(ctx, params.workflowId)) || 1;
 
   const activeBaseSnapshot: WorkflowDraftSnapshot = params.explicitBaseSnapshot ?? {
     name: wfRow.name,

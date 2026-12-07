@@ -17,6 +17,8 @@ services:
       - DEMO_API_BASE_URL=http://mock-lowcode-api:4100
       # Optional: max Code node result size in MB (integer, default 128, clamped to 1-1024)
       # - CODE_MAX_OUTPUT_MB=128
+      # Workflow versions kept per workflow (default 50; 0 = keep all; otherwise clamped to 5..10000)
+      # - WORKFLOW_VERSION_KEEP=50
       # Optional: allow HTTP Request (Form/File -> Local Path) to read mounted folders (read-only recommended)
       # - LOCAL_FILES_ALLOWED_DIRS=/app/mounted_files
     volumes:

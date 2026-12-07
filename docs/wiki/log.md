@@ -19,6 +19,15 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 - **Verification:** `npm run build && npm run typecheck && npm run test` ผ่านทั้งหมด; bench (30k × 30, Windows, `docs/superpowers/plans/assets/2026-12-07-code-node-bench/`): `all_items` stdin 403 → **33.6 MB** (ทั้ง variant count และ map `completed`; เดิม map ล้มที่ cap 15 MB), Loop แถวแรก stdin 536.9 MB → **~0 MB (<0.05 MB)**, execution ของ test_first_row ใช้ ~1.0 วินาทีตั้งแต่ start ถึง finish (bench วัดแบบ poll ทุก 1 วินาทีได้ 2.0–2.7 วินาที รวมโหลดกราฟ 30k แถว), backend peak RSS ~1.1 GB / heap ~0.9 GB (เดิม 1.8 GB / 1.3 GB). Docker smoke test: ไม่ได้รันในงานนี้ (ให้ session หลักรัน)
 - **Wiki pages updated:** `concepts/security-and-guardrails.md`, `decisions/adr-log.md` (ADR-015 + note ใต้ ADR-005), `log.md`.
 
+## [2026-12-07] perf | Workflow Graph Size Phase 1 (#15)
+- **Problem:** With a 30k x 30 Excel node (33.6 MB graph), saves slowed from 1.4 s to 2.8 s over 15 saves (next version number came from loading every version's graph), `GET /versions` returned 456 MB at 15 versions, every node drag created a version that was never pruned, and `GET /api/workflows` / `PUT` echoed full graphs.
+- **Change:**
+  - **Versions (`versionService.ts`, `draftReviewService.ts`, `db/index.ts`, `schema.ts`):** `getLatestWorkflowVersionNumber()` uses `max()`; new `workflow_versions.node_count`/`edge_count` with boot backfill; `listWorkflowVersions` and rollback return `WorkflowVersionSummary`; `isLayoutOnlyChange()` skips versions for position-only saves (revision still bumps); `WORKFLOW_VERSION_KEEP` retention (default 50).
+  - **Lists (`routes/workflows.ts`, shared `WorkflowListItem`/`toWorkflowListItem`):** `?graph=none` on `GET /api/workflows` and `PUT /api/workflows/:id`, invalid value is 400; defaults and MCP unchanged.
+  - **Frontend (`api/client.ts`, `App.tsx`, `WorkflowHistoryModal.tsx`, `CustomNodesAndMcpPage.tsx`):** list state holds `WorkflowListItem`; `openWorkflowById()` fetches the full workflow with a request-sequence guard; saves use `api.saveWorkflow`.
+- **Verification:** `npm run build && npm run typecheck && npm run test` pass. Bench (30,000 rows x 30 cols, 16 alternating layout/config saves, port 4300): first save 929 ms, last 1,228 ms (before: about 2x by save 15); version count 9 (before: 16); versions list 2.1 KB (before: 456 MB at 15); workflow list with `?graph=none` 1.2 KB vs 33.6 MB default. Browser check and Docker smoke test not run in this pass.
+- **Wiki pages updated:** `architecture/database-and-storage.md`, `architecture/api-and-mcp-reference.md`, `decisions/adr-log.md` (ADR-016), `log.md`.
+
 ## [2026-12-07] feat | Custom Theme System (Dark / Light / Auto OS + Theme Studio + CodeMirror & React Flow Adapters)
 - **Problem:** The frontend was hardcoded to Slate/Indigo Dark Mode across `index.html`, `index.css`, React Flow canvases (`App.tsx`, `WatchAiCanvas.tsx`, `ReviewChangesModal.tsx`), CodeMirror 6 (`SyntaxEditor.tsx`), and ~3,700 Tailwind color classes with no theme switching or customization.
 - **Change:**

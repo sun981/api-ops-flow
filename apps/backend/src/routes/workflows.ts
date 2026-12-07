@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
@@ -15,6 +15,7 @@ import {
   type NotifyOn,
   type ReviewStatus,
   type Workflow,
+  type WorkflowListItem,
   type WorkflowExportBundle,
   type WorkflowGraph,
 } from '@api-ops/shared';
@@ -31,7 +32,9 @@ import {
   createWorkflowVersion,
   diffWorkflowVersions,
   getWorkflowVersionById,
+  isLayoutOnlyChange,
   listWorkflowVersions,
+  toVersionSummary,
   rollbackWorkflowToVersion,
 } from '../services/versionService.js';
 import { isValidCronExpression } from '../services/schedulerService.js';
@@ -101,13 +104,14 @@ const ImportWorkflowRequestSchema = z.object({
   importCustomNodesAsApproved: z.boolean().optional().default(false),
 });
 
-function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
+type WorkflowMetaRow = Omit<typeof workflows.$inferSelect, 'graphJson'>;
+
+function rowToWorkflowMeta(row: WorkflowMetaRow): Omit<Workflow, 'graph'> {
   return {
     id: row.id,
     name: row.name,
     description: row.description,
     projectId: row.projectId ?? null,
-    graph: JSON.parse(row.graphJson),
     isLocked: Boolean(row.isLocked),
     defaultEnv: row.defaultEnv as EnvType,
     reviewStatus: (row.reviewStatus || 'approved') as ReviewStatus,
@@ -125,6 +129,25 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+function rowToWorkflow(row: typeof workflows.$inferSelect): Workflow {
+  return { ...rowToWorkflowMeta(row), graph: JSON.parse(row.graphJson) };
+}
+
+function rowToWorkflowListItem(
+  row: WorkflowMetaRow,
+  nodeCount: number,
+  edgeCount: number
+): WorkflowListItem {
+  return { ...rowToWorkflowMeta(row), nodeCount, edgeCount };
+}
+
+/** `?graph=none` opt-in; any other value is a 400. */
+function parseGraphView(value: unknown): 'full' | 'none' | null {
+  if (value === undefined) return 'full';
+  if (value === 'none') return 'none';
+  return null;
 }
 
 async function resolveValidProjectId(
@@ -148,19 +171,38 @@ function generateWebhookToken(): string {
 }
 
 export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
-  app.get('/api/workflows', async (req) => {
-    const q = req.query as { projectId?: string };
+  app.get('/api/workflows', async (req, reply) => {
+    const q = req.query as { projectId?: string; graph?: string };
+    const view = parseGraphView(q.graph);
+    if (!view) return reply.code(400).send({ error: 'Invalid graph value. Expected "none".' });
+    const matchesProject = (projectId: string | null) => {
+      if (!q.projectId || q.projectId === '__all__') return true;
+      if (q.projectId === '__unassigned__') return !projectId;
+      return projectId === q.projectId;
+    };
+    if (view === 'none') {
+      const { graphJson: _graphJson, ...metaColumns } = getTableColumns(workflows);
+      const rows = await ctx.db
+        .select({
+          ...metaColumns,
+          nodeCount: sql<number>`coalesce(json_array_length(${workflows.graphJson}, '$.nodes'), 0)`,
+          edgeCount: sql<number>`coalesce(json_array_length(${workflows.graphJson}, '$.edges'), 0)`,
+        })
+        .from(workflows)
+        .orderBy(desc(workflows.updatedAt))
+        .all();
+      return {
+        items: rows
+          .filter((r) => matchesProject(r.projectId ?? null))
+          .map(({ nodeCount, edgeCount, ...row }) => rowToWorkflowListItem(row, nodeCount, edgeCount)),
+      };
+    }
     const rows = await ctx.db
       .select()
       .from(workflows)
       .orderBy(desc(workflows.updatedAt))
       .all();
-    const filtered = rows.filter((r) => {
-      if (!q.projectId || q.projectId === '__all__') return true;
-      if (q.projectId === '__unassigned__') return !r.projectId;
-      return r.projectId === q.projectId;
-    });
-    return { items: filtered.map(rowToWorkflow) };
+    return { items: rows.filter((r) => matchesProject(r.projectId ?? null)).map(rowToWorkflow) };
   });
 
   app.get('/api/workflows/:id', async (req, reply) => {
@@ -215,6 +257,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
 
   app.put('/api/workflows/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const view = parseGraphView((req.query as { graph?: string }).graph);
+    if (!view) return reply.code(400).send({ error: 'Invalid graph value. Expected "none".' });
     const existing = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     if (!existing) return reply.code(404).send({ error: 'Workflow not found' });
 
@@ -289,12 +333,20 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       return sendConflict();
     }
 
-    if (graphOrNameChanged) {
-      const nextGraph = JSON.parse(nextGraphJson) as WorkflowGraph;
+    const nameChanged = nextName !== existing.name;
+    let nextGraphCache: WorkflowGraph | undefined = parsed.data.graph;
+    const getNextGraph = (): WorkflowGraph =>
+      (nextGraphCache ??= JSON.parse(nextGraphJson) as WorkflowGraph);
+    // Layout-only saves (node drags) still bump the revision above but never create a version.
+    if (
+      nameChanged ||
+      (nextGraphJson !== existing.graphJson &&
+        !isLayoutOnlyChange(JSON.parse(existing.graphJson) as WorkflowGraph, getNextGraph()))
+    ) {
       await createWorkflowVersion(ctx, {
         workflowId: id,
         name: nextName,
-        graph: nextGraph,
+        graph: getNextGraph(),
         changeSummary: parsed.data.changeSummary?.trim() || 'Saved workflow update',
         createdBy: req.currentUser?.username ?? 'human',
       });
@@ -302,6 +354,10 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
 
     const updated = await ctx.db.select().from(workflows).where(eq(workflows.id, id)).get();
     if (updated) emitWorkflowRowEvent('workflow.updated', updated, 'human');
+    if (view === 'none') {
+      const { graphJson: _graphJson, ...meta } = updated!;
+      return { item: rowToWorkflowListItem(meta, getNextGraph().nodes.length, getNextGraph().edges.length) };
+    }
     return { item: rowToWorkflow(updated!) };
   });
 
@@ -380,7 +436,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         changeSummary: 'Baseline snapshot',
         createdBy: existing.createdBy ?? 'system',
       });
-      versions = [v1];
+      versions = [toVersionSummary(v1)];
     }
     return { items: versions };
   });

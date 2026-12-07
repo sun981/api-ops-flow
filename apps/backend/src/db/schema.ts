@@ -64,6 +64,8 @@ export const workflowVersions = sqliteTable('workflow_versions', {
   versionNumber: integer('version_number').notNull(),
   name: text('name').notNull(),
   graphJson: text('graph_json').notNull(),
+  nodeCount: integer('node_count'),
+  edgeCount: integer('edge_count'),
   changeSummary: text('change_summary').notNull().default(''),
   createdBy: text('created_by'),
   createdAt: text('created_at').notNull(),

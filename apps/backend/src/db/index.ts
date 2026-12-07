@@ -456,6 +456,15 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
   ensureColumn(sqlite, 'execution_node_runs', 'logs_json', 'TEXT');
   ensureColumn(sqlite, 'mapping_presets', 'array_mappings_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(sqlite, 'workflow_versions', 'node_count', 'INTEGER');
+  ensureColumn(sqlite, 'workflow_versions', 'edge_count', 'INTEGER');
+  // Idempotent backfill: only rows written before the counts existed (NULL) are touched.
+  sqlite.exec(
+    `UPDATE workflow_versions
+        SET node_count = json_array_length(graph_json, '$.nodes'),
+            edge_count = json_array_length(graph_json, '$.edges')
+      WHERE node_count IS NULL OR edge_count IS NULL`
+  );
 }
 
 export async function seedStarterData(ctx: DbContext): Promise<void> {

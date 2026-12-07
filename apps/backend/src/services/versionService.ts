@@ -1,9 +1,10 @@
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, lte, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import type {
   WorkflowGraph,
   WorkflowVersion,
   WorkflowVersionDiff,
+  WorkflowVersionSummary,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflows, workflowVersions } from '../db/schema.js';
@@ -21,6 +22,46 @@ function rowToVersion(row: typeof workflowVersions.$inferSelect): WorkflowVersio
   };
 }
 
+const DEFAULT_VERSION_KEEP = 50;
+
+/** WORKFLOW_VERSION_KEEP: default 50, 0 = keep all, otherwise floored and clamped to [5, 10000]. Read at call time. */
+export function getWorkflowVersionKeep(): number {
+  const raw = process.env.WORKFLOW_VERSION_KEEP;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_VERSION_KEEP;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_VERSION_KEEP;
+  const floored = Math.floor(n);
+  if (floored === 0) return 0;
+  return Math.min(10000, Math.max(5, floored));
+}
+
+function stripPositions(graph: WorkflowGraph): string {
+  return JSON.stringify({
+    ...graph,
+    nodes: graph.nodes.map((n) => {
+      const { position: _position, ...rest } = n;
+      return rest;
+    }),
+  });
+}
+
+/** True when the graphs differ only in node positions (a canvas drag). */
+export function isLayoutOnlyChange(prev: WorkflowGraph, next: WorkflowGraph): boolean {
+  return stripPositions(prev) === stripPositions(next);
+}
+
+export async function getLatestWorkflowVersionNumber(
+  ctx: DbContext,
+  workflowId: string
+): Promise<number> {
+  const row = await ctx.db
+    .select({ max: sql<number | null>`max(${workflowVersions.versionNumber})` })
+    .from(workflowVersions)
+    .where(eq(workflowVersions.workflowId, workflowId))
+    .get();
+  return row?.max ?? 0;
+}
+
 export async function createWorkflowVersion(
   ctx: DbContext,
   params: {
@@ -31,14 +72,7 @@ export async function createWorkflowVersion(
     createdBy?: string | null;
   }
 ): Promise<WorkflowVersion> {
-  const existing = await ctx.db
-    .select()
-    .from(workflowVersions)
-    .where(eq(workflowVersions.workflowId, params.workflowId))
-    .orderBy(desc(workflowVersions.versionNumber))
-    .all();
-
-  const nextVersion = existing.length > 0 ? existing[0].versionNumber + 1 : 1;
+  const nextVersion = (await getLatestWorkflowVersionNumber(ctx, params.workflowId)) + 1;
   const id = `wfv_${nanoid(12)}`;
   const now = new Date().toISOString();
 
@@ -50,31 +84,66 @@ export async function createWorkflowVersion(
       versionNumber: nextVersion,
       name: params.name,
       graphJson: JSON.stringify(params.graph),
+      nodeCount: params.graph.nodes.length,
+      edgeCount: params.graph.edges.length,
       changeSummary: params.changeSummary ?? '',
       createdBy: params.createdBy ?? 'human',
       createdAt: now,
     })
     .run();
 
-  const created = await ctx.db
-    .select()
-    .from(workflowVersions)
-    .where(eq(workflowVersions.id, id))
-    .get();
-  return rowToVersion(created!);
+  const keep = getWorkflowVersionKeep();
+  if (keep > 0) {
+    await ctx.db
+      .delete(workflowVersions)
+      .where(
+        and(
+          eq(workflowVersions.workflowId, params.workflowId),
+          lte(workflowVersions.versionNumber, nextVersion - keep)
+        )
+      )
+      .run();
+  }
+
+  return {
+    id,
+    workflowId: params.workflowId,
+    versionNumber: nextVersion,
+    name: params.name,
+    graph: params.graph,
+    changeSummary: params.changeSummary ?? '',
+    createdBy: params.createdBy ?? 'human',
+    createdAt: now,
+  };
 }
 
+export function toVersionSummary(version: WorkflowVersion): WorkflowVersionSummary {
+  const { graph, ...meta } = version;
+  return { ...meta, nodeCount: graph.nodes.length, edgeCount: graph.edges.length };
+}
+
+/** Metadata only: never selects graph_json (it can be tens of MB per version). */
 export async function listWorkflowVersions(
   ctx: DbContext,
   workflowId: string
-): Promise<WorkflowVersion[]> {
+): Promise<WorkflowVersionSummary[]> {
   const rows = await ctx.db
-    .select()
+    .select({
+      id: workflowVersions.id,
+      workflowId: workflowVersions.workflowId,
+      versionNumber: workflowVersions.versionNumber,
+      name: workflowVersions.name,
+      nodeCount: workflowVersions.nodeCount,
+      edgeCount: workflowVersions.edgeCount,
+      changeSummary: workflowVersions.changeSummary,
+      createdBy: workflowVersions.createdBy,
+      createdAt: workflowVersions.createdAt,
+    })
     .from(workflowVersions)
     .where(eq(workflowVersions.workflowId, workflowId))
     .orderBy(desc(workflowVersions.versionNumber))
     .all();
-  return rows.map(rowToVersion);
+  return rows.map((r) => ({ ...r, nodeCount: r.nodeCount ?? 0, edgeCount: r.edgeCount ?? 0 }));
 }
 
 export async function getWorkflowVersionById(
@@ -172,7 +241,7 @@ export async function rollbackWorkflowToVersion(
   workflowId: string,
   versionId: string,
   actor?: string | null
-): Promise<{ version: WorkflowVersion; restoredGraph: WorkflowGraph } | null> {
+): Promise<{ version: WorkflowVersionSummary; restoredGraph: WorkflowGraph } | null> {
   const target = await getWorkflowVersionById(ctx, workflowId, versionId);
   if (!target) return null;
 
@@ -203,5 +272,5 @@ export async function rollbackWorkflowToVersion(
     createdBy: actor ?? 'human',
   });
 
-  return { version: newVer, restoredGraph: target.graph };
+  return { version: toVersionSummary(newVer), restoredGraph: target.graph };
 }

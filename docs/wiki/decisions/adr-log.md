@@ -164,3 +164,17 @@ updated: 2026-12-06
   3. output cap ตั้งผ่าน `CODE_MAX_OUTPUT_MB` (default 128, clamp 1–1024) อ่านทุกครั้งที่เรียก นับเป็น bytes จริง; ยังมี cap เสมอตามกฎ sandbox
 - **Alternatives rejected:** ส่ง slice เฉพาะ field ที่โค้ดใช้ (วิเคราะห์ static ไม่น่าเชื่อถือ), persistent worker แทน spawn ต่อแถว และ `batchSize` chunking (เลื่อนไปทำภายหลัง), แก้ `executor.ts` (นอกขอบเขต)
 - **Consequences:** `all_items` 30k แถว stdin 403 → 33.6 MB; Loop ต่อแถว 537 MB → ~0 MB; `items.map` 30k แถวผ่านภายใต้ default cap; เปลี่ยน `item` ใน legacy per-item แล้วเห็นผ่าน `originalRow` ได้ (reference ร่วมกัน); `eval` ชื่อ global ที่คำนวณได้ไม่รองรับ
+
+---
+
+## ADR-016: Workflow Version Retention, Layout-Only Skip & Graph-Free Lists (Issue #15, Phase 1)
+- **Status:** Accepted (2026-12-07)
+- **Context:** With a 30k-row x 30-column Excel node (33.6 MB graph) every save got slower (1.4 s to 2.8 s by save 15) because `createWorkflowVersion()` loaded every version, graph included, only to compute the next number. `GET /versions` returned every full graph (456 MB at 15 versions) although the UI reads only counts. Every save that changed the graph string, even a node drag, added a version, and nothing was deleted. `GET /api/workflows` and `PUT` returned full graphs too.
+- **Decision:**
+  1. **Next version via `max(version_number)`**; `createWorkflowVersion` builds its return value without re-selecting the row.
+  2. **Stored `node_count`/`edge_count`** on `workflow_versions` (idempotent `ensureColumn` + boot backfill with `json_array_length`), so the versions list and rollback response are metadata-only summaries (`WorkflowVersionSummary`).
+  3. **Layout-only saves create no version** (`isLayoutOnlyChange`: equal after stripping node `position`) but still bump `revision`, so live sync and optimistic concurrency are unchanged.
+  4. **Retention** `WORKFLOW_VERSION_KEEP` (default 50, `0` = keep all, otherwise clamped to 5..10000, read at call time): prune `version_number <= new - keep` after insert. Rollback to a pruned version is 404, as for an unknown id.
+  5. **`?graph=none`** on `GET /api/workflows` and `PUT /api/workflows/:id` returns `WorkflowListItem` (counts computed in SQL, `graph_json` never selected). Default responses and MCP tools are unchanged; the frontend keeps list items in state and opens a workflow with `GET /api/workflows/:id`, guarded by a request-sequence counter so a slow fetch never paints over a newer open.
+- **Alternatives rejected:** a separate summary endpoint (more surface, same effect); deleting versions by age (counts are predictable, age is not); skipping versions for all non-name changes (loses real history).
+- **Consequences:** Older versions beyond the keep window are gone for good. Excel rows still live in the graph, so the 35 MB body limit and `graphOverride` on Run remain until Phase 2 moves rows out of the graph.

@@ -37,7 +37,7 @@ import {
   type DbOperationConfig,
   type HttpRequestConfig,
   type ReviewStatus,
-  type Workflow,
+  type WorkflowListItem,
 } from '@api-ops/shared';
 import { api } from '../api/client';
 import { McpAuditPanel } from '../components/McpAuditPanel';
@@ -45,10 +45,10 @@ import { SyntaxEditor } from '../components/SyntaxEditor';
 
 interface CustomNodesAndMcpPageProps {
   customNodes: CustomNodeDefinition[];
-  workflows: Workflow[];
+  workflows: WorkflowListItem[];
   initialSelectedCustomNodeId?: string | null;
   onRefreshAll: () => Promise<void>;
-  onOpenWorkflowOnCanvas: (wf: Workflow) => void;
+  onOpenWorkflowOnCanvas: (wf: WorkflowListItem) => void;
   onOpenComponentOnCanvas: (comp: CustomNodeDefinition) => void;
 }
 
@@ -695,7 +695,7 @@ export function CustomNodesAndMcpPage({
                   >
                     <span className="font-semibold text-slate-50">{wf.name}</span>
                     <span className="text-[10px] text-slate-400">
-                      ({wf.graph.nodes.length} nodes)
+                      ({wf.nodeCount} nodes)
                     </span>
                     <button
                       type="button"

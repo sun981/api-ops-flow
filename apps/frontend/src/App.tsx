@@ -105,7 +105,9 @@ import {
   type WorkflowChangeDraft,
   type WorkflowDraftSnapshot,
   type WorkflowGraph,
+  type WorkflowListItem,
   type WorkflowNodeComment,
+  toWorkflowListItem,
 } from '@api-ops/shared';
 import { api, WorkflowConflictError } from './api/client';
 import { useWorkflowLiveSync } from './hooks/useWorkflowLiveSync';
@@ -747,7 +749,7 @@ export default function App() {
   });
   const [showProjectModal, setShowProjectModal] = useState(false);
   const [movingWorkflowId, setMovingWorkflowId] = useState<string | null>(null);
-  const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowListItem[]>([]);
   const [customNodes, setCustomNodes] = useState<CustomNodeDefinition[]>([]);
   const [presets, setPresets] = useState<MappingPreset[]>([]);
   const [activeWorkflowId, setActiveWorkflowId] = useState<string | null>(null);
@@ -1207,8 +1209,11 @@ export default function App() {
     void refreshWorkflowDrafts(activeWorkflowId);
   }, [activeWorkflowId, refreshWorkflowComments, refreshWorkflowDrafts]);
 
+  // Monotonic counter: bumped by every canvas load and every openWorkflowById request.
+  const openWorkflowSeqRef = useRef(0);
   const loadWorkflowIntoCanvas = useCallback(
     (wf: Workflow, opts?: { skipHydration?: boolean }) => {
+      openWorkflowSeqRef.current += 1;
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
       watchingExecutionIdRef.current = null;
@@ -1279,6 +1284,22 @@ export default function App() {
     [authEnabled, currentUser?.role, setEdges, setNodes]
   );
 
+  // A slow fetch for workflow A must never paint over a newer open of B (see loadWorkflowIntoCanvas).
+  const openWorkflowById = useCallback(
+    async (id: string, opts?: { skipHydration?: boolean }) => {
+      const seq = ++openWorkflowSeqRef.current;
+      try {
+        const wf = await api.getWorkflow(id);
+        if (seq !== openWorkflowSeqRef.current) return;
+        loadWorkflowIntoCanvas(wf, opts);
+      } catch (err) {
+        if (seq !== openWorkflowSeqRef.current) return;
+        showToast(err instanceof Error ? err.message : 'Failed to open workflow', 'error');
+      }
+    },
+    [loadWorkflowIntoCanvas, showToast]
+  );
+
   // Live sync over SSE: workflows / drafts / comments changed by MCP agents, other tabs or users
   const liveSync = useWorkflowLiveSync({
     enabled: authLoaded && (!authEnabled || Boolean(currentUser)),
@@ -1292,7 +1313,7 @@ export default function App() {
       if (!id) return;
       const wf = await api.getWorkflow(id);
       if (activeWorkflowIdRef.current !== id) return;
-      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? wf : w)));
+      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? toWorkflowListItem(wf) : w)));
       loadWorkflowIntoCanvas(wf);
     },
     refreshWorkflowList: async () => {
@@ -1975,9 +1996,9 @@ export default function App() {
       return projRes.items.some((p) => p.id === prev) ? prev : '__all__';
     });
     if (wfs.length > 0 && !activeWorkflowIdRef.current) {
-      loadWorkflowIntoCanvas(wfs[0]);
+      void openWorkflowById(wfs[0].id);
     }
-  }, [loadWorkflowIntoCanvas]);
+  }, [openWorkflowById]);
 
   useEffect(() => {
     void (async () => {
@@ -2326,7 +2347,7 @@ export default function App() {
    * remote-change banner is raised and local edits stay dirty.
    */
   const handleSaveWorkflow = useCallback(
-    async (silent = false, opts?: { force?: boolean }): Promise<Workflow | null> => {
+    async (silent = false, opts?: { force?: boolean }): Promise<WorkflowListItem | null> => {
       if (editingComponent) {
         await handleSaveEditingComponent(silent);
         return null;
@@ -2339,7 +2360,7 @@ export default function App() {
       setSaving(true);
       try {
         const graph = reactFlowToGraph(nodes, edges);
-        const updated = await api.updateWorkflow(activeWorkflowId, {
+        const updated = await api.saveWorkflow(activeWorkflowId, {
           name: workflowName.trim() || 'Untitled Workflow',
           defaultEnv: activeEnv,
           isLocked,
@@ -2394,7 +2415,7 @@ export default function App() {
     try {
       const wf = await api.getWorkflow(id);
       if (activeWorkflowIdRef.current !== id) return;
-      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? wf : w)));
+      setWorkflows((prev) => prev.map((w) => (w.id === wf.id ? toWorkflowListItem(wf) : w)));
       loadWorkflowIntoCanvas(wf);
       setRemoteChange(null);
       showToast('Loaded latest version from server', 'info');
@@ -2712,7 +2733,7 @@ export default function App() {
 
       setPageTab('canvas');
       if (wf && wf.id !== activeWorkflowIdRef.current) {
-        loadWorkflowIntoCanvas(wf, { skipHydration: true });
+        await openWorkflowById(wf.id, { skipHydration: true });
       }
       setActiveEnv(ex.env);
       setDismissedBannerIds((prev) => prev.filter((id) => id !== ex.id));
@@ -2762,7 +2783,7 @@ export default function App() {
         showToast(err instanceof Error ? err.message : 'Failed to load execution detail');
       }
     },
-    [attachToExecution, loadDrawerItemsPage, loadWorkflowIntoCanvas, showToast]
+    [attachToExecution, loadDrawerItemsPage, openWorkflowById, showToast]
   );
 
   const handleStopTaskById = useCallback(
@@ -3377,7 +3398,7 @@ export default function App() {
   );
 
   const handleJumpToWorkflowNode = useCallback(
-    (workflowId: string, nodeId: string) => {
+    async (workflowId: string, nodeId: string) => {
       const targetWf = workflows.find((w) => w.id === workflowId);
       if (!targetWf) {
         showToast('Workflow not found', 'error');
@@ -3385,7 +3406,8 @@ export default function App() {
       }
       setPageTab('canvas');
       if (activeWorkflowId !== targetWf.id) {
-        loadWorkflowIntoCanvas(targetWf);
+        await openWorkflowById(targetWf.id);
+        if (activeWorkflowIdRef.current !== targetWf.id) return;
       }
       setTimeout(() => {
         setSelectedNodeId(nodeId);
@@ -3400,7 +3422,7 @@ export default function App() {
         }
       }, 120);
     },
-    [activeWorkflowId, loadWorkflowIntoCanvas, showToast, workflows]
+    [activeWorkflowId, openWorkflowById, showToast, workflows]
   );
 
   const handleAddCustomNode = useCallback(
@@ -3744,7 +3766,7 @@ export default function App() {
 
   const handleMoveWorkflowToProject = async (workflowId: string, nextProjectId: string | null) => {
     try {
-      const updated = await api.updateWorkflow(workflowId, { projectId: nextProjectId });
+      const updated = await api.saveWorkflow(workflowId, { projectId: nextProjectId });
       setWorkflows((prev) => prev.map((w) => (w.id === workflowId ? updated : w)));
       setMovingWorkflowId(null);
       const targetName = nextProjectId ? (projectById.get(nextProjectId)?.name ?? 'Project') : 'Unassigned';
@@ -3764,7 +3786,7 @@ export default function App() {
         defaultEnv: activeEnv,
         graph: { nodes: [], edges: [] },
       });
-      setWorkflows((prev) => [created, ...prev]);
+      setWorkflows((prev) => [toWorkflowListItem(created), ...prev]);
       loadWorkflowIntoCanvas(created);
       setCreatingWorkflowInline(false);
       setNewWorkflowNameInput('New API Pipeline');
@@ -3776,7 +3798,7 @@ export default function App() {
 
   const handleDuplicateWorkflow = async (id: string) => {
     const copy = await api.duplicateWorkflow(id);
-    setWorkflows((prev) => [copy, ...prev]);
+    setWorkflows((prev) => [toWorkflowListItem(copy), ...prev]);
     loadWorkflowIntoCanvas(copy);
     showToast('Workflow duplicated');
   };
@@ -3788,7 +3810,7 @@ export default function App() {
       const remaining = workflows.filter((w) => w.id !== id);
       setWorkflows(remaining);
       if (activeWorkflowId === id) {
-        if (remaining[0]) loadWorkflowIntoCanvas(remaining[0]);
+        if (remaining[0]) void openWorkflowById(remaining[0].id);
         else {
           setActiveWorkflowId(null);
           setNodes([]);
@@ -4153,7 +4175,7 @@ export default function App() {
         // Guarded like Save: an unguarded toggle would advance knownRevision past a remote
         // change and let the next Save silently overwrite it.
         const lockedWf = await liveSync.withOwnWrite(async () => {
-          const wf = await api.updateWorkflow(activeWorkflowId, {
+          const wf = await api.saveWorkflow(activeWorkflowId, {
             isLocked: next,
             expectedRevision: knownRevisionRef.current ?? undefined,
           });
@@ -4183,7 +4205,7 @@ export default function App() {
     setPageTab('canvas');
     const wf = workflows.find((w) => w.id === exec.workflowId);
     if (wf && wf.id !== activeWorkflowId) {
-      loadWorkflowIntoCanvas(wf);
+      await openWorkflowById(wf.id);
     }
     setActiveEnv(exec.env);
     await requestRun('retry_failed', {
@@ -4198,7 +4220,7 @@ export default function App() {
     setPageTab('canvas');
     const wf = workflows.find((w) => w.id === exec.workflowId);
     if (wf && wf.id !== activeWorkflowId) {
-      loadWorkflowIntoCanvas(wf);
+      await openWorkflowById(wf.id);
     }
     setActiveEnv(exec.env);
     await requestRun('resume_incomplete', {
@@ -4728,7 +4750,7 @@ export default function App() {
             initialSelectedCustomNodeId={inspectCustomNodeId}
             onRefreshAll={refreshCustomAndWorkflows}
             onOpenWorkflowOnCanvas={(wf) => {
-              loadWorkflowIntoCanvas(wf);
+              void openWorkflowById(wf.id);
               setPageTab('canvas');
             }}
             onOpenComponentOnCanvas={(comp) => {
@@ -4883,7 +4905,7 @@ export default function App() {
                       return (
                         <div key={wf.id} className="space-y-1">
                           <div
-                            onClick={() => loadWorkflowIntoCanvas(wf)}
+                            onClick={() => void openWorkflowById(wf.id)}
                             className={`group flex cursor-pointer items-center justify-between rounded-lg border px-2 py-1 text-xs transition ${
                               wf.id === activeWorkflowId
                                 ? 'border-indigo-500/60 bg-indigo-500/15 text-white'
@@ -6541,7 +6563,9 @@ export default function App() {
           isLocked={effectiveLocked}
           onClose={() => setShowHistoryModal(false)}
           onRolledBack={(restoredWf) => {
-            setWorkflows((prev) => prev.map((w) => (w.id === restoredWf.id ? restoredWf : w)));
+            setWorkflows((prev) =>
+              prev.map((w) => (w.id === restoredWf.id ? toWorkflowListItem(restoredWf) : w))
+            );
             loadWorkflowIntoCanvas(restoredWf);
             setRemoteChange(null);
             showToast('Workflow rolled back cleanly');
@@ -6578,7 +6602,9 @@ export default function App() {
             await refreshCustomAndWorkflows();
           }}
           onWorkflowUpdated={(updatedWf) => {
-            setWorkflows((prev) => prev.map((w) => (w.id === updatedWf.id ? updatedWf : w)));
+            setWorkflows((prev) =>
+              prev.map((w) => (w.id === updatedWf.id ? toWorkflowListItem(updatedWf) : w))
+            );
             loadWorkflowIntoCanvas(updatedWf);
             setRemoteChange(null);
           }}
