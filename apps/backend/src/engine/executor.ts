@@ -6,7 +6,9 @@ import {
   applyMultiTableFieldMappings,
   buildExecutionFailureSummary,
   buildExportTablesFromItems,
+  capNodeOutputForHydration,
   CodeNodeConfigSchema,
+  compactLoopOutputForStorage,
   ComponentInputConfigSchema,
   ComponentOutputConfigSchema,
   computeSqlQueryDiagnostics,
@@ -20,9 +22,12 @@ import {
   FieldMapperConfigSchema,
   HttpRequestConfigSchema,
   IfConditionConfigSchema,
+  isExternalizedLoopOutput,
   isLegacyPerItemCodeConfig,
   isMutatingDbOperation,
   isMutatingDbSql,
+  LOOP_INLINE_ITEMS_LIMIT,
+  LOOP_INLINE_MAX_BYTES,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
@@ -37,6 +42,7 @@ import {
   SwitchConfigSchema,
   WaitConfigSchema,
   type ActiveExecutionSnapshot,
+  type CompactLoopOutputOptions,
   type CustomNodeDefinition,
   type DbDialect,
   type DbOperationConfig,
@@ -94,7 +100,9 @@ import {
   collectAncestorExecutionIds,
   getExecutionDetail,
   getExecutionItemLogRowById,
+  getExecutionNodeOutput,
   getExecutionRow,
+  hydrateLoopOutputIfExternalized,
   insertExecutionRecord,
   insertItemLog,
   insertNodeRun,
@@ -104,6 +112,7 @@ import {
   safeJsonStringify,
   updateExecutionRecord,
   updateNodeRun,
+  type SavedLoopSourceRef,
 } from './executionStore.js';
 
 export {
@@ -131,12 +140,16 @@ export {
   type WorkflowExecutionPlan,
 } from './graphPlanner.js';
 export {
+  buildReconstructedLoopItemsFromRows,
+  CAPPED_SQL_INLINE_THRESHOLD_BYTES,
   collectAncestorExecutionIds,
   getExecutionDetail,
   getExecutionFailureSummary,
   getExecutionItemLogRowById,
+  getExecutionNodeOutput,
   getExecutionRow,
   getExecutionSummary,
+  hydrateLoopOutputIfExternalized,
   insertExecutionRecord,
   insertItemLog,
   insertNodeRun,
@@ -148,6 +161,7 @@ export {
   listExecutions,
   loadResumeAncestorContext,
   loadRetryParentContext,
+  reconstructLoopItemsFromItemLogs,
   rowToExecutionItemLog,
   rowToExecutionNodeRun,
   rowToExecutionSummary,
@@ -155,13 +169,51 @@ export {
   updateExecutionRecord,
   updateNodeRun,
   type ExecutionItemLogRow,
+  type ExecutionNodeOutputResult,
   type ExecutionNodeRunRow,
+  type ExecutionNodeRunRowWithBytes,
   type ExecutionRow,
   type InsertNodeRunInput,
   type ListExecutionsQuery,
+  type ReconstructedLoopItem,
+  type SavedLoopSourceRef,
   type UpdateExecutionPatch,
   type UpdateNodeRunPatch,
 } from './executionStore.js';
+
+export function getLoopCompactionOptionsFromEnv(): Pick<
+  CompactLoopOutputOptions,
+  'inlineItemsLimit' | 'inlineMaxBytes'
+> {
+  const rawItems = process.env.API_OPS_LOOP_INLINE_ITEMS_LIMIT;
+  const rawBytes = process.env.API_OPS_LOOP_INLINE_MAX_BYTES;
+  const parsedItems = rawItems !== undefined && rawItems !== '' ? Number(rawItems) : NaN;
+  const parsedBytes = rawBytes !== undefined && rawBytes !== '' ? Number(rawBytes) : NaN;
+  return {
+    inlineItemsLimit:
+      Number.isFinite(parsedItems) && parsedItems >= 0
+        ? Math.floor(parsedItems)
+        : LOOP_INLINE_ITEMS_LIMIT,
+    inlineMaxBytes:
+      Number.isFinite(parsedBytes) && parsedBytes >= 1024
+        ? Math.floor(parsedBytes)
+        : LOOP_INLINE_MAX_BYTES,
+  };
+}
+
+function buildNodeCompletedSseOutput(
+  persistedOutput: unknown,
+  outputBytes: number | null
+): { output: unknown; outputCapped?: boolean; outputFullBytes?: number } {
+  const isExt = isExternalizedLoopOutput(persistedOutput);
+  const cappedRes = capNodeOutputForHydration(persistedOutput);
+  const isCapped = cappedRes.capped || isExt;
+  return {
+    output: cappedRes.output,
+    ...(isCapped ? { outputCapped: true } : {}),
+    ...(isCapped && !isExt && outputBytes !== null ? { outputFullBytes: outputBytes } : {}),
+  };
+}
 
 export interface StartExecutionParams {
   workflowId: string;
@@ -286,11 +338,12 @@ function makePreview(val: unknown): unknown {
   if (Array.isArray(val)) return val.slice(0, 5);
   if (typeof val === 'object') {
     const obj = val as Record<string, unknown>;
+    const extTotal = isExternalizedLoopOutput(val) ? val._totalItems : null;
     const preview: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
       if (Array.isArray(v)) {
         preview[k] = v.slice(0, 5);
-        preview[`_${k}Total`] = v.length;
+        preview[`_${k}Total`] = k === 'items' && extTotal !== null ? extTotal : v.length;
       } else {
         preview[k] = v;
       }
@@ -1970,15 +2023,18 @@ async function executeGraphAsync(
     let parentFailedTopNodeIds = new Set<string>();
     let ancestorSucceededTopNodeIds = new Set<string>();
     let savedParentNodeOutputs = new Map<string, unknown>();
+    let savedParentLoopSources = new Map<string, SavedLoopSourceRef>();
 
     if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
       const retryCtx = await loadRetryParentContext(ctx, summary.parentExecutionId);
       parentFailedTopNodeIds = retryCtx.parentFailedTopNodeIds;
       savedParentNodeOutputs = retryCtx.savedParentNodeOutputs;
+      savedParentLoopSources = retryCtx.savedParentLoopSources;
     } else if (summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
       const resumeCtx = await loadResumeAncestorContext(ctx, ancestorExecutionIds);
       ancestorSucceededTopNodeIds = resumeCtx.ancestorSucceededTopNodeIds;
       savedParentNodeOutputs = resumeCtx.savedParentNodeOutputs;
+      savedParentLoopSources = resumeCtx.savedParentLoopSources;
     }
     // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
@@ -3320,6 +3376,7 @@ async function executeGraphAsync(
           errorMessage: finalErrorMessage,
           durationMs,
           steps: stepLogs.length > 0 ? stepLogs : undefined,
+          ...(Object.keys(mergedExtra).length > 0 ? { extra: mergedExtra } : {}),
           createdAt: new Date().toISOString(),
         };
 
@@ -3568,7 +3625,7 @@ async function executeGraphAsync(
           topDollarNode[bNode.data.label] = bOut;
           topDollarNode[`#${nodeNumberById[bNode.id]}`] = bOut;
 
-          await insertNodeRun(ctx, {
+          const { outputBytes: bodyOutBytes } = await insertNodeRun(ctx, {
             id: `nr_${nanoid(10)}`,
             executionId,
             nodeId: bNode.id,
@@ -3587,7 +3644,7 @@ async function executeGraphAsync(
             status: bStatus,
             itemCount: runCount,
             outputPreview: makePreview(bOut),
-            output: bOut,
+            ...buildNodeCompletedSseOutput(bOut, bodyOutBytes),
             dataPreview: summarizeDataPreview(bOut),
           });
         }
@@ -3648,6 +3705,8 @@ async function executeGraphAsync(
         let output: unknown = null;
         let itemCount = 0;
         let nodeLogs: string[] | null = null;
+        let loopPersistSource: SavedLoopSourceRef = { executionId, loopNodeId: node.id };
+        let skipLoopExternalization = false;
 
         const incomingEdges = executableEdges.filter(
           (e) =>
@@ -3702,7 +3761,7 @@ async function executeGraphAsync(
             topCollectionOutputs.set(node.id, primaryCollection);
           }
           const preview = makePreview(output);
-          await updateNodeRun(ctx, nodeRunId, {
+          const { outputBytes: mutedOutBytes } = await updateNodeRun(ctx, nodeRunId, {
             status: 'skipped',
             itemCount: 0,
             outputPreview: preview,
@@ -3715,7 +3774,7 @@ async function executeGraphAsync(
             status: 'success',
             itemCount: 0,
             outputPreview: preview,
-            output,
+            ...buildNodeCompletedSseOutput(output, mutedOutBytes),
             dataPreview: 'Muted (bypassed)',
             durationMs: 0,
           });
@@ -3795,7 +3854,7 @@ async function executeGraphAsync(
               }
             }
             const preview = makePreview(replayed);
-            await updateNodeRun(ctx, nodeRunId, {
+            const { outputBytes: replayedOutBytes } = await updateNodeRun(ctx, nodeRunId, {
               status: 'skipped',
               itemCount: 0,
               outputPreview: preview,
@@ -3808,7 +3867,7 @@ async function executeGraphAsync(
               status: 'success',
               itemCount: 0,
               outputPreview: preview,
-              output: replayed,
+              ...buildNodeCompletedSseOutput(replayed, replayedOutBytes),
               dataPreview: 'Skipped (reused from parent)',
               durationMs: 0,
             });
@@ -3843,7 +3902,7 @@ async function executeGraphAsync(
           );
           topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
           const preview = makePreview(output);
-          await updateNodeRun(ctx, nodeRunId, {
+          const { outputBytes: pinnedOutBytes } = await updateNodeRun(ctx, nodeRunId, {
             status: 'success',
             itemCount,
             outputPreview: preview,
@@ -3856,7 +3915,7 @@ async function executeGraphAsync(
             status: 'success',
             itemCount,
             outputPreview: preview,
-            output,
+            ...buildNodeCompletedSseOutput(output, pinnedOutBytes),
             dataPreview: '📌 Pinned Data',
             durationMs: 0,
           });
@@ -4720,26 +4779,57 @@ async function executeGraphAsync(
             } else if (loopRes.aborted) {
               summary.status = 'stopped';
             }
-            output = loopRes;
-            itemCount = loopRes.completed;
+            if (
+              (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete') &&
+              loopRes.total === 0 &&
+              savedParentNodeOutputs.has(node.id)
+            ) {
+              // All items in this loop already succeeded in parent/ancestors: replay its full output
+              // (transparently hydrated from execution_item_logs + extra_json if externalized) so
+              // downstream nodes like export_excel or code keep complete items without re-running.
+              output = savedParentNodeOutputs.get(node.id);
+              itemCount = 0;
+              const priorSource = savedParentLoopSources.get(node.id);
+              if (priorSource) {
+                loopPersistSource = priorSource;
+              } else {
+                // Legacy inline parent loop (no externalized marker / may lack extra_json): keep inline.
+                skipLoopExternalization = true;
+              }
+            } else {
+              output = loopRes;
+              itemCount = loopRes.completed;
+            }
             break;
           }
 
           case 'export_excel': {
             const cfg = ExportExcelConfigSchema.parse(node.data.config);
+            const resolvedPrimarySourceOutput = isExternalizedLoopOutput(primarySourceOutput)
+              ? await hydrateLoopOutputIfExternalized(ctx, primarySourceOutput, {
+                  fallbackExecutionId: executionId,
+                  fallbackLoopNodeId: primarySourceId,
+                })
+              : primarySourceOutput;
+            const resolvedFlowInput = isExternalizedLoopOutput(flowInput)
+              ? await hydrateLoopOutputIfExternalized(ctx, flowInput, {
+                  fallbackExecutionId: executionId,
+                  fallbackLoopNodeId: primarySourceId,
+                })
+              : flowInput;
             const extractUpstreamExportItems = (): unknown[] => {
-              if (Array.isArray(primarySourceOutput)) return primarySourceOutput;
-              if (Array.isArray(flowInput)) return flowInput;
-              if (primarySourceOutput && typeof primarySourceOutput === 'object') {
-                const src = primarySourceOutput as Record<string, unknown>;
+              if (Array.isArray(resolvedPrimarySourceOutput)) return resolvedPrimarySourceOutput;
+              if (Array.isArray(resolvedFlowInput)) return resolvedFlowInput;
+              if (resolvedPrimarySourceOutput && typeof resolvedPrimarySourceOutput === 'object') {
+                const src = resolvedPrimarySourceOutput as Record<string, unknown>;
                 if (Array.isArray(src.items)) return src.items;
                 if (Array.isArray(src.rows)) return src.rows;
               }
-              if (flowInput && typeof flowInput === 'object') {
-                const f = flowInput as Record<string, unknown>;
+              if (resolvedFlowInput && typeof resolvedFlowInput === 'object') {
+                const f = resolvedFlowInput as Record<string, unknown>;
                 if (Array.isArray(f.items)) return f.items;
                 if (Array.isArray(f.rows)) return f.rows;
-                return [flowInput];
+                return [resolvedFlowInput];
               }
               return [];
             };
@@ -4806,19 +4896,31 @@ async function executeGraphAsync(
               break;
             }
 
+            const effectiveLogs: ExecutionItemLog[] =
+              allItemLogs.length > 0
+                ? allItemLogs
+                : upstreamItems.filter(
+                    (x): x is ExecutionItemLog =>
+                      Boolean(
+                        x &&
+                          typeof x === 'object' &&
+                          typeof (x as { loopNodeId?: unknown }).loopNodeId === 'string' &&
+                          typeof (x as { itemIndex?: unknown }).itemIndex === 'number'
+                      )
+                  );
             if (summary.mode === 'dry_run') {
               output = {
                 _dryRun: true,
                 dataSource: 'execution_logs',
                 fileName: `${cfg.fileName}.${cfg.format === 'csv' ? 'csv' : 'xlsx'}`,
-                rowCount: allItemLogs.length,
+                rowCount: effectiveLogs.length,
                 format: cfg.format === 'csv' ? 'csv' : 'xlsx',
               };
-              itemCount = allItemLogs.length;
+              itemCount = effectiveLogs.length;
               break;
             }
             const exportDir = path.join(ctx.dataDir, 'exports');
-            const sortedLogs = [...allItemLogs].sort((a, b) => a.itemIndex - b.itemIndex);
+            const sortedLogs = [...effectiveLogs].sort((a, b) => a.itemIndex - b.itemIndex);
             const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
             summary.exportFileName = generated.fileName;
             output = {
@@ -4854,12 +4956,21 @@ async function executeGraphAsync(
         }
         const preview = makePreview(output);
         const nodeFinishedAt = new Date().toISOString();
+        let persistedOutput = output;
+        if (node.type === 'loop' && !skipLoopExternalization) {
+          const compactRes = compactLoopOutputForStorage(output, {
+            executionId: loopPersistSource.executionId,
+            loopNodeId: loopPersistSource.loopNodeId,
+            ...getLoopCompactionOptionsFromEnv(),
+          });
+          persistedOutput = compactRes.output;
+        }
 
-        await updateNodeRun(ctx, nodeRunId, {
+        const { outputBytes } = await updateNodeRun(ctx, nodeRunId, {
           status: 'success',
           itemCount,
           outputPreview: preview,
-          output,
+          output: persistedOutput,
           logs: nodeLogs,
           finishedAt: nodeFinishedAt,
         });
@@ -4870,7 +4981,7 @@ async function executeGraphAsync(
           status: 'success',
           itemCount,
           outputPreview: preview,
-          output,
+          ...buildNodeCompletedSseOutput(persistedOutput, outputBytes),
           dataPreview: summarizeDataPreview(output),
           durationMs: Date.now() - nodeStartedMs,
         });

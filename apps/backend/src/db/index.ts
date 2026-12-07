@@ -236,6 +236,7 @@ function initTables(sqlite: DatabaseSync): void {
       error_message TEXT,
       duration_ms INTEGER NOT NULL DEFAULT 0,
       steps_json TEXT,
+      extra_json TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -408,6 +409,7 @@ function initTables(sqlite: DatabaseSync): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_item_logs_execution ON execution_item_logs(execution_id, item_index);
+    CREATE INDEX IF NOT EXISTS idx_item_logs_exec_loop ON execution_item_logs(execution_id, loop_node_id, item_index, created_at);
     CREATE INDEX IF NOT EXISTS idx_item_patches_execution ON execution_item_patches(execution_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_item_patches_item ON execution_item_patches(item_log_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_node_runs_execution ON execution_node_runs(execution_id);
@@ -454,6 +456,7 @@ function initTables(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'custom_nodes', 'sub_graph_json', 'TEXT');
 
   ensureColumn(sqlite, 'execution_item_logs', 'steps_json', 'TEXT');
+  ensureColumn(sqlite, 'execution_item_logs', 'extra_json', 'TEXT');
   ensureColumn(sqlite, 'execution_node_runs', 'logs_json', 'TEXT');
   ensureColumn(sqlite, 'mapping_presets', 'array_mappings_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(sqlite, 'workflow_versions', 'node_count', 'INTEGER');

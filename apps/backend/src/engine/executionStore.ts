@@ -1,6 +1,8 @@
 import { and, asc, desc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
 import {
   buildExecutionFailureSummary,
+  capNodeOutputForHydration,
+  isExternalizedLoopOutput,
   type EnvType,
   type ExecutionDetail,
   type ExecutionDetailViewOptions,
@@ -10,6 +12,7 @@ import {
   type ExecutionItemLogPageQuery,
   type ExecutionItemPatch,
   type ExecutionMode,
+  type ExecutionNodeOutputResponse,
   type ExecutionNodeRun,
   type ExecutionStepLog,
   type ExecutionSummary,
@@ -22,6 +25,19 @@ import { listPatchesByExecutionId } from '../services/executionPatchService.js';
 
 export const ITEM_LOG_PAGE_DEFAULT_LIMIT = 200;
 export const ITEM_LOG_PAGE_MAX_LIMIT = 1000;
+/** Threshold above which `outputs=capped` skips reading raw `output_json` from SQLite and uses `output_preview_json`. */
+export const CAPPED_SQL_INLINE_THRESHOLD_BYTES = 64 * 1024;
+
+export interface ReconstructedLoopItem extends ExecutionItemLog {
+  extra: Record<string, unknown>;
+}
+
+export type ExecutionNodeOutputResult = ExecutionNodeOutputResponse;
+
+export interface SavedLoopSourceRef {
+  executionId: string;
+  loopNodeId: string;
+}
 
 export type ExecutionRow = typeof executions.$inferSelect;
 export type ExecutionNodeRunRow = typeof executionNodeRuns.$inferSelect;
@@ -111,6 +127,8 @@ export function rowToExecutionSummary(
 }
 
 export function rowToExecutionNodeRun(n: ExecutionNodeRunRow): ExecutionNodeRun {
+  const output = n.outputJson ? JSON.parse(n.outputJson) : null;
+  const externalized = isExternalizedLoopOutput(output);
   return {
     id: n.id,
     executionId: n.executionId,
@@ -120,7 +138,8 @@ export function rowToExecutionNodeRun(n: ExecutionNodeRunRow): ExecutionNodeRun 
     status: n.status as ExecutionNodeRun['status'],
     itemCount: n.itemCount,
     outputPreview: n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null,
-    output: n.outputJson ? JSON.parse(n.outputJson) : null,
+    output,
+    ...(externalized ? { outputCapped: true } : {}),
     ...(n.logsJson ? { logs: JSON.parse(n.logsJson) as string[] } : {}),
     error: n.error,
     startedAt: n.startedAt,
@@ -155,6 +174,7 @@ export function rowToExecutionItemLog(
     errorMessage: r.errorMessage,
     durationMs: r.durationMs,
     steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
+    ...(r.extraJson ? { extra: JSON.parse(r.extraJson) as Record<string, unknown> } : {}),
     createdAt: r.createdAt,
   };
 }
@@ -240,7 +260,10 @@ export async function updateExecutionRecord(
   await ctx.db.update(executions).set(patch).where(eq(executions.id, executionId)).run();
 }
 
-export async function insertNodeRun(ctx: DbContext, input: InsertNodeRunInput): Promise<void> {
+export async function insertNodeRun(
+  ctx: DbContext,
+  input: InsertNodeRunInput
+): Promise<{ outputBytes: number | null }> {
   const values: typeof executionNodeRuns.$inferInsert = {
     id: input.id,
     executionId: input.executionId,
@@ -251,11 +274,14 @@ export async function insertNodeRun(ctx: DbContext, input: InsertNodeRunInput): 
     itemCount: input.itemCount,
     startedAt: input.startedAt,
   };
+  let outputBytes: number | null = null;
   if ('outputPreview' in input) {
     values.outputPreviewJson = safeJsonStringify(input.outputPreview);
   }
   if ('output' in input) {
-    values.outputJson = safeJsonStringify(input.output);
+    const serialized = safeJsonStringify(input.output);
+    values.outputJson = serialized;
+    outputBytes = Buffer.byteLength(serialized, 'utf8');
   }
   if ('logs' in input) {
     values.logsJson = input.logs ? safeJsonStringify(input.logs) : null;
@@ -267,32 +293,66 @@ export async function insertNodeRun(ctx: DbContext, input: InsertNodeRunInput): 
     values.finishedAt = input.finishedAt ?? null;
   }
   await ctx.db.insert(executionNodeRuns).values(values).run();
+  return { outputBytes };
 }
 
 export async function updateNodeRun(
   ctx: DbContext,
   nodeRunId: string,
   patch: UpdateNodeRunPatch
-): Promise<void> {
+): Promise<{ outputBytes: number | null }> {
   const values: Partial<typeof executionNodeRuns.$inferInsert> = {};
+  let outputBytes: number | null = null;
   if ('status' in patch && patch.status !== undefined) values.status = patch.status;
   if ('itemCount' in patch && patch.itemCount !== undefined) values.itemCount = patch.itemCount;
   if ('outputPreview' in patch) values.outputPreviewJson = safeJsonStringify(patch.outputPreview);
-  if ('output' in patch) values.outputJson = safeJsonStringify(patch.output);
+  if ('output' in patch) {
+    const serialized = safeJsonStringify(patch.output);
+    values.outputJson = serialized;
+    outputBytes = Buffer.byteLength(serialized, 'utf8');
+  }
   if ('logs' in patch) values.logsJson = patch.logs ? safeJsonStringify(patch.logs) : null;
   if ('error' in patch) values.error = patch.error ?? null;
   if ('finishedAt' in patch) values.finishedAt = patch.finishedAt ?? null;
   await ctx.db.update(executionNodeRuns).set(values).where(eq(executionNodeRuns.id, nodeRunId)).run();
+  return { outputBytes };
 }
+
+export type ExecutionNodeRunRowWithBytes = ExecutionNodeRunRow & {
+  outputFullBytes?: number | null;
+};
 
 export async function listExecutionNodeRunRows(
   ctx: DbContext,
   executionId: string,
-  options: { includeOutputs?: boolean } = {}
-): Promise<ExecutionNodeRunRow[]> {
-  if (options.includeOutputs !== false) {
+  options: { includeOutputs?: boolean; outputMode?: 'full' | 'capped' | 'none' } = {}
+): Promise<ExecutionNodeRunRowWithBytes[]> {
+  const mode = options.outputMode ?? (options.includeOutputs === false ? 'none' : 'full');
+  if (mode === 'full') {
     return ctx.db
       .select()
+      .from(executionNodeRuns)
+      .where(eq(executionNodeRuns.executionId, executionId))
+      .all();
+  }
+  if (mode === 'capped') {
+    return ctx.db
+      .select({
+        id: executionNodeRuns.id,
+        executionId: executionNodeRuns.executionId,
+        nodeId: executionNodeRuns.nodeId,
+        nodeType: executionNodeRuns.nodeType,
+        nodeLabel: executionNodeRuns.nodeLabel,
+        status: executionNodeRuns.status,
+        itemCount: executionNodeRuns.itemCount,
+        outputPreviewJson: executionNodeRuns.outputPreviewJson,
+        outputJson: drizzleSql<string | null>`CASE WHEN length(CAST(${executionNodeRuns.outputJson} AS BLOB)) <= ${CAPPED_SQL_INLINE_THRESHOLD_BYTES} THEN ${executionNodeRuns.outputJson} ELSE NULL END`,
+        outputFullBytes: drizzleSql<number | null>`length(CAST(${executionNodeRuns.outputJson} AS BLOB))`,
+        logsJson: executionNodeRuns.logsJson,
+        error: executionNodeRuns.error,
+        startedAt: executionNodeRuns.startedAt,
+        finishedAt: executionNodeRuns.finishedAt,
+      })
       .from(executionNodeRuns)
       .where(eq(executionNodeRuns.executionId, executionId))
       .all();
@@ -340,9 +400,183 @@ export async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Pro
       errorMessage: item.errorMessage,
       durationMs: item.durationMs,
       stepsJson: item.steps && item.steps.length > 0 ? safeJsonStringify(item.steps) : null,
+      extraJson:
+        item.extra && Object.keys(item.extra).length > 0 ? safeJsonStringify(item.extra) : null,
       createdAt: item.createdAt,
     })
     .run();
+}
+
+/**
+ * Pure helper that converts raw `execution_item_logs` rows for a loop into the exact
+ * `collectedResults` item shape (`{ ...itemLog, extra }`), ordered deterministically by
+ * `(itemIndex, createdAt)` with in-place retry deduplication (latest attempt per `itemIndex`).
+ */
+export function buildReconstructedLoopItemsFromRows(
+  rows: ExecutionItemLogRow[],
+  patchesByItemId?: Map<string, ExecutionItemPatch[]>
+): ReconstructedLoopItem[] {
+  const indexed = rows.map((row, order) => ({ row, order }));
+  indexed.sort(
+    (a, b) =>
+      a.row.itemIndex - b.row.itemIndex ||
+      a.row.createdAt.localeCompare(b.row.createdAt) ||
+      a.order - b.order
+  );
+  const latestByIndex = new Map<number, ExecutionItemLogRow>();
+  for (const { row } of indexed) {
+    latestByIndex.set(row.itemIndex, row);
+  }
+  const result: ReconstructedLoopItem[] = [];
+  for (const row of latestByIndex.values()) {
+    const item = rowToExecutionItemLog(row, patchesByItemId?.get(row.id));
+    result.push({
+      ...item,
+      extra: item.extra ?? {},
+    });
+  }
+  return result;
+}
+
+/**
+ * Reconstructs a depth-0 loop node's full `items` array (including Merge `extra` from `extra_json`)
+ * directly from `execution_item_logs` in deterministic `(item_index, created_at)` order.
+ */
+export async function reconstructLoopItemsFromItemLogs(
+  ctx: DbContext,
+  executionId: string,
+  loopNodeId: string,
+  options: {
+    includePatches?: boolean;
+    preloadedRows?: ExecutionItemLogRow[];
+    patchesByItemId?: Map<string, ExecutionItemPatch[]>;
+  } = {}
+): Promise<ReconstructedLoopItem[]> {
+  const rows = options.preloadedRows
+    ? options.preloadedRows.filter(
+        (r) => r.executionId === executionId && r.loopNodeId === loopNodeId
+      )
+    : await ctx.db
+        .select()
+        .from(executionItemLogs)
+        .where(
+          and(
+            eq(executionItemLogs.executionId, executionId),
+            eq(executionItemLogs.loopNodeId, loopNodeId)
+          )
+        )
+        .orderBy(
+          asc(executionItemLogs.itemIndex),
+          asc(executionItemLogs.createdAt),
+          asc(drizzleSql`rowid`)
+        )
+        .all();
+
+  let patchesByItemId = options.patchesByItemId;
+  if (!patchesByItemId && options.includePatches && rows.length > 0) {
+    patchesByItemId = await listPatchesByExecutionId(ctx, executionId);
+  }
+  return buildReconstructedLoopItemsFromRows(rows, patchesByItemId);
+}
+
+/**
+ * Transparently hydrates an externalized loop output (`_itemsExternalized: true`) back to its full
+ * in-memory shape (`{ ...summary, items }`) using `execution_item_logs` (+ `extra_json`).
+ * Non-externalized / legacy outputs are returned untouched.
+ */
+export async function hydrateLoopOutputIfExternalized(
+  ctx: DbContext,
+  output: unknown,
+  options: {
+    fallbackExecutionId?: string;
+    fallbackLoopNodeId?: string;
+    includePatches?: boolean;
+    preloadedRows?: ExecutionItemLogRow[];
+    preloadedExecutionIds?: ReadonlySet<string>;
+    patchesByItemId?: Map<string, ExecutionItemPatch[]>;
+  } = {}
+): Promise<unknown> {
+  if (!isExternalizedLoopOutput(output)) return output;
+  const targetExecutionId = output._executionId || options.fallbackExecutionId;
+  const targetLoopNodeId = output._loopNodeId || options.fallbackLoopNodeId;
+  if (!targetExecutionId || !targetLoopNodeId) return output;
+
+  const canUsePreloaded =
+    Boolean(options.preloadedRows) &&
+    (options.preloadedExecutionIds
+      ? options.preloadedExecutionIds.has(targetExecutionId)
+      : options.preloadedRows!.some((r) => r.executionId === targetExecutionId));
+
+  const items = await reconstructLoopItemsFromItemLogs(ctx, targetExecutionId, targetLoopNodeId, {
+    includePatches: options.includePatches,
+    preloadedRows: canUsePreloaded ? options.preloadedRows : undefined,
+    patchesByItemId: canUsePreloaded ? options.patchesByItemId : undefined,
+  });
+
+  const {
+    _itemsExternalized: _ext,
+    _executionId: _exec,
+    _loopNodeId: _loop,
+    _totalItems: _tot,
+    _previewCount: _prev,
+    ...rest
+  } = output;
+
+  return {
+    ...rest,
+    items,
+  };
+}
+
+/**
+ * Returns the full output for a single node run (reconstructing full `items` + `extra` from
+ * `execution_item_logs` when the stored loop `output_json` is externalized).
+ * Returns `null` if the execution or node run does not exist.
+ */
+export async function getExecutionNodeOutput(
+  ctx: DbContext,
+  executionId: string,
+  nodeId: string
+): Promise<ExecutionNodeOutputResult | null> {
+  const row = await ctx.db
+    .select()
+    .from(executionNodeRuns)
+    .where(and(eq(executionNodeRuns.executionId, executionId), eq(executionNodeRuns.nodeId, nodeId)))
+    .orderBy(desc(executionNodeRuns.startedAt))
+    .get();
+  if (!row) return null;
+
+  if (!row.outputJson) {
+    return {
+      nodeId: row.nodeId,
+      executionId: row.executionId,
+      output: null,
+      outputFullBytes: 0,
+    };
+  }
+
+  const parsed = JSON.parse(row.outputJson) as unknown;
+  if (isExternalizedLoopOutput(parsed)) {
+    const hydrated = await hydrateLoopOutputIfExternalized(ctx, parsed, {
+      fallbackExecutionId: row.executionId,
+      fallbackLoopNodeId: row.nodeId,
+      includePatches: true,
+    });
+    const outputFullBytes = Buffer.byteLength(safeJsonStringify(hydrated), 'utf8');
+    return {
+      nodeId: row.nodeId,
+      executionId: row.executionId,
+      output: hydrated,
+      outputFullBytes,
+    };
+  }
+
+  return {
+    nodeId: row.nodeId,
+    executionId: row.executionId,
+    output: parsed,
+    outputFullBytes: Buffer.byteLength(row.outputJson, 'utf8'),
+  };
 }
 
 export async function getExecutionItemLogRowById(
@@ -407,9 +641,11 @@ export async function loadRetryParentContext(
 ): Promise<{
   parentFailedTopNodeIds: Set<string>;
   savedParentNodeOutputs: Map<string, unknown>;
+  savedParentLoopSources: Map<string, SavedLoopSourceRef>;
 }> {
   const parentFailedTopNodeIds = new Set<string>();
   const savedParentNodeOutputs = new Map<string, unknown>();
+  const savedParentLoopSources = new Map<string, SavedLoopSourceRef>();
 
   const [parentNodeRuns, parentItems] = await Promise.all([
     ctx.db
@@ -424,11 +660,30 @@ export async function loadRetryParentContext(
       .all(),
   ]);
 
+  const preloadedExecIds = new Set<string>([parentExecutionId]);
+
   for (const nr of parentNodeRuns) {
     if (nr.status === 'failed') parentFailedTopNodeIds.add(nr.nodeId);
     if (nr.outputJson) {
       try {
-        savedParentNodeOutputs.set(nr.nodeId, JSON.parse(nr.outputJson));
+        const parsed = JSON.parse(nr.outputJson) as unknown;
+        if (isExternalizedLoopOutput(parsed)) {
+          const sourceExecId = parsed._executionId || nr.executionId;
+          const sourceLoopId = parsed._loopNodeId || nr.nodeId;
+          savedParentLoopSources.set(nr.nodeId, {
+            executionId: sourceExecId,
+            loopNodeId: sourceLoopId,
+          });
+          const hydrated = await hydrateLoopOutputIfExternalized(ctx, parsed, {
+            fallbackExecutionId: nr.executionId,
+            fallbackLoopNodeId: nr.nodeId,
+            preloadedRows: parentItems,
+            preloadedExecutionIds: preloadedExecIds,
+          });
+          savedParentNodeOutputs.set(nr.nodeId, hydrated);
+        } else {
+          savedParentNodeOutputs.set(nr.nodeId, parsed);
+        }
       } catch {
         // ignore malformed JSON
       }
@@ -438,7 +693,7 @@ export async function loadRetryParentContext(
     if (it.status === 'failed') parentFailedTopNodeIds.add(it.loopNodeId);
   }
 
-  return { parentFailedTopNodeIds, savedParentNodeOutputs };
+  return { parentFailedTopNodeIds, savedParentNodeOutputs, savedParentLoopSources };
 }
 
 export async function loadResumeAncestorContext(
@@ -447,11 +702,13 @@ export async function loadResumeAncestorContext(
 ): Promise<{
   ancestorSucceededTopNodeIds: Set<string>;
   savedParentNodeOutputs: Map<string, unknown>;
+  savedParentLoopSources: Map<string, SavedLoopSourceRef>;
 }> {
   const ancestorSucceededTopNodeIds = new Set<string>();
   const savedParentNodeOutputs = new Map<string, unknown>();
+  const savedParentLoopSources = new Map<string, SavedLoopSourceRef>();
   if (ancestorExecutionIds.length === 0) {
-    return { ancestorSucceededTopNodeIds, savedParentNodeOutputs };
+    return { ancestorSucceededTopNodeIds, savedParentNodeOutputs, savedParentLoopSources };
   }
 
   const [ancNodeRuns, ancItems] = await Promise.all([
@@ -467,6 +724,7 @@ export async function loadResumeAncestorContext(
       .all(),
   ]);
 
+  const preloadedExecIds = new Set<string>(ancestorExecutionIds);
   const itemStatusesByExecNode = new Map<string, Set<string>>();
   for (const it of ancItems) {
     const key = `${it.executionId}::${it.loopNodeId}`;
@@ -480,15 +738,31 @@ export async function loadResumeAncestorContext(
     for (const nr of ancNodeRuns) {
       if (nr.executionId !== ancId) continue;
       let parsedOut: unknown = undefined;
+      let loopSourceRef: SavedLoopSourceRef | undefined = undefined;
       if (nr.outputJson) {
         try {
-          parsedOut = JSON.parse(nr.outputJson);
+          const rawParsed = JSON.parse(nr.outputJson) as unknown;
+          if (isExternalizedLoopOutput(rawParsed)) {
+            loopSourceRef = {
+              executionId: rawParsed._executionId || nr.executionId,
+              loopNodeId: rawParsed._loopNodeId || nr.nodeId,
+            };
+            parsedOut = await hydrateLoopOutputIfExternalized(ctx, rawParsed, {
+              fallbackExecutionId: nr.executionId,
+              fallbackLoopNodeId: nr.nodeId,
+              preloadedRows: ancItems,
+              preloadedExecutionIds: preloadedExecIds,
+            });
+          } else {
+            parsedOut = rawParsed;
+          }
         } catch {
           // ignore
         }
       }
       if (!savedParentNodeOutputs.has(nr.nodeId) && parsedOut !== undefined) {
         savedParentNodeOutputs.set(nr.nodeId, parsedOut);
+        if (loopSourceRef) savedParentLoopSources.set(nr.nodeId, loopSourceRef);
       }
       const itemStatuses = itemStatusesByExecNode.get(`${ancId}::${nr.nodeId}`);
       const hasSuccessItem = Boolean(itemStatuses?.has('success'));
@@ -501,12 +775,13 @@ export async function loadResumeAncestorContext(
         ancestorSucceededTopNodeIds.add(nr.nodeId);
         if (parsedOut !== undefined) {
           savedParentNodeOutputs.set(nr.nodeId, parsedOut);
+          if (loopSourceRef) savedParentLoopSources.set(nr.nodeId, loopSourceRef);
         }
       }
     }
   }
 
-  return { ancestorSucceededTopNodeIds, savedParentNodeOutputs };
+  return { ancestorSucceededTopNodeIds, savedParentNodeOutputs, savedParentLoopSources };
 }
 
 /**
@@ -575,18 +850,84 @@ export async function listExecutionItemLogs(
   };
 }
 
+async function buildCappedExecutionNodeRun(
+  ctx: DbContext,
+  n: ExecutionNodeRunRowWithBytes
+): Promise<ExecutionNodeRun> {
+  const rawPreview = n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null;
+  const cappedPreviewRes =
+    rawPreview !== null ? capNodeOutputForHydration(rawPreview, { maxBytes: 16 * 1024 }) : null;
+  const outputPreview = cappedPreviewRes ? cappedPreviewRes.output : null;
+  const fullBytes = typeof n.outputFullBytes === 'number' ? n.outputFullBytes : null;
+
+  let output: unknown = null;
+  let outputCapped = false;
+  let outputFullBytes: number | undefined = undefined;
+
+  if (n.outputJson !== null) {
+    // Small stored output_json (<= CAPPED_SQL_INLINE_THRESHOLD_BYTES)
+    const parsed = JSON.parse(n.outputJson) as unknown;
+    const isExt = isExternalizedLoopOutput(parsed);
+    const cappedRes = capNodeOutputForHydration(parsed);
+    output = cappedRes.output;
+    outputCapped = cappedRes.capped || isExt;
+    if (outputCapped && !isExt && fullBytes !== null) {
+      outputFullBytes = fullBytes;
+    }
+  } else if (fullBytes !== null && fullBytes > 0) {
+    // Huge output_json skipped in SQLite — derive bounded output from output_preview_json
+    outputCapped = true;
+    outputFullBytes = fullBytes;
+    if (rawPreview !== null) {
+      const fromPreview = capNodeOutputForHydration(rawPreview, { stripPreviewTotalKeys: true });
+      output = fromPreview.output;
+    } else {
+      // Fallback for synthetic/legacy rows with output_json > 64KB and NULL output_preview_json
+      const rawRow = await ctx.db
+        .select({ outputJson: executionNodeRuns.outputJson })
+        .from(executionNodeRuns)
+        .where(eq(executionNodeRuns.id, n.id))
+        .get();
+      if (rawRow?.outputJson) {
+        const parsed = JSON.parse(rawRow.outputJson) as unknown;
+        const isExt = isExternalizedLoopOutput(parsed);
+        output = capNodeOutputForHydration(parsed).output;
+        if (isExt) outputFullBytes = undefined;
+      }
+    }
+  }
+
+  return {
+    id: n.id,
+    executionId: n.executionId,
+    nodeId: n.nodeId,
+    nodeType: n.nodeType as ExecutionNodeRun['nodeType'],
+    nodeLabel: n.nodeLabel,
+    status: n.status as ExecutionNodeRun['status'],
+    itemCount: n.itemCount,
+    outputPreview,
+    output,
+    ...(outputCapped ? { outputCapped: true } : {}),
+    ...(outputFullBytes !== undefined ? { outputFullBytes } : {}),
+    ...(n.logsJson ? { logs: JSON.parse(n.logsJson) as string[] } : {}),
+    error: n.error,
+    startedAt: n.startedAt,
+    finishedAt: n.finishedAt,
+  };
+}
+
 export async function getExecutionDetail(
   ctx: DbContext,
   executionId: string,
   view: ExecutionDetailViewOptions = {}
 ): Promise<ExecutionDetail | null> {
   const includeItems = view.items !== 'none';
-  const includeOutputs = view.outputs !== 'none';
+  const outputMode: 'full' | 'capped' | 'none' = view.outputs ?? 'full';
   const execRow = await getExecutionRow(ctx, executionId);
   if (!execRow) return null;
 
   const [nodeRows, itemRows, patchesByItemId] = await Promise.all([
-    listExecutionNodeRunRows(ctx, executionId, { includeOutputs }),
+    listExecutionNodeRunRows(ctx, executionId, { outputMode }),
     includeItems
       ? ctx.db
           .select()
@@ -599,7 +940,10 @@ export async function getExecutionDetail(
       : Promise.resolve(new Map() as Awaited<ReturnType<typeof listPatchesByExecutionId>>),
   ]);
 
-  const nodeRuns: ExecutionNodeRun[] = nodeRows.map(rowToExecutionNodeRun);
+  const nodeRuns: ExecutionNodeRun[] =
+    outputMode === 'capped'
+      ? await Promise.all(nodeRows.map((nr) => buildCappedExecutionNodeRun(ctx, nr)))
+      : nodeRows.map(rowToExecutionNodeRun);
 
   const itemLogs: ExecutionItemLog[] = itemRows
     .sort((a, b) => a.itemIndex - b.itemIndex || a.createdAt.localeCompare(b.createdAt))
@@ -627,7 +971,8 @@ export async function getExecutionDetail(
     nodeRuns,
     itemLogs,
     ...(includeItems ? {} : { itemLogsOmitted: true }),
-    ...(includeOutputs ? {} : { nodeOutputsOmitted: true }),
+    ...(outputMode === 'none' ? { nodeOutputsOmitted: true } : {}),
+    ...(outputMode === 'capped' ? { nodeOutputsCapped: true } : {}),
   };
 }
 
