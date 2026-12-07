@@ -6,6 +6,7 @@ import type {
   CodeExecutionMode,
   CodeLanguage,
 } from '@api-ops/shared';
+import { decodeSharedJson, encodeSharedJson } from './codePayloadCodec.js';
 
 const RESULT_MARKER = '__API_OPS_RESULT__:';
 const MAX_OUTPUT_BYTES = 15 * 1024 * 1024;
@@ -75,6 +76,8 @@ const JS_RUNNER_SCRIPT = `
 const fs = require('node:fs');
 const util = require('node:util');
 const vm = require('node:vm');
+
+const decodeSharedJson = ${decodeSharedJson.toString()};
 
 function parseJsError(err) {
   const name = err && err.name ? String(err.name) : 'Error';
@@ -146,7 +149,7 @@ function parseJsError(err) {
 
 async function main() {
   const raw = fs.readFileSync(0, 'utf8');
-  const payload = JSON.parse(raw);
+  const payload = decodeSharedJson(raw);
   const logs = [];
   const pushLog = (level, args) => {
     const line = args.map((a) => (typeof a === 'string' ? a : util.inspect(a, { depth: 4, colors: false }))).join(' ');
@@ -303,13 +306,29 @@ def format_py_error(exc):
         details["snippet"] = snippet
     return headline, details
 
+def decode_shared_json(raw):
+    if not raw.startswith('{"$__enc'):
+        return json.loads(raw)
+    defs = {}
+    def hook(d):
+        if "$__ref" in d:
+            return defs[d["$__ref"]]
+        if "$__def" in d:
+            defs[d["$__def"]] = d["$__val"]
+            return d["$__val"]
+        return d
+    parsed = json.loads(raw, object_hook=hook)
+    if isinstance(parsed, dict) and parsed.get("$__enc") == "shared-v1":
+        return parsed["body"]
+    return parsed
+
 class _SdkUnavailable:
     def __getattr__(self, name):
         raise RuntimeError("sdk is JavaScript-only in this version. See Handbook: sdk/overview")
 
 def main():
     raw = sys.stdin.read()
-    payload = json.loads(raw)
+    payload = decode_shared_json(raw)
     code = payload.get("code", "")
     mode = payload.get("mode", "all_items")
     single_item = bool(payload.get("singleItemMode", False))
@@ -389,6 +408,25 @@ export function detectPythonBinary(): string | null {
   }
   cachedPythonBin = null;
   return null;
+}
+
+/** Exactly what is written to the sandbox child's stdin (reference-sharing JSON, see codePayloadCodec). */
+export function buildCodeStdinPayload(input: CodeRunInput): string {
+  return encodeSharedJson({
+    code: input.code,
+    mode: input.mode,
+    singleItemMode: Boolean(input.singleItemMode),
+    items: input.items ?? [],
+    originalRows: input.originalRows ?? [],
+    item: input.item,
+    index: input.index ?? 0,
+    originalRow: input.originalRow ?? null,
+    nodes: input.nodes ?? {},
+    context: input.context ?? {},
+    params: input.params ?? {},
+    inputs: input.inputs ?? {},
+    sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,
+  });
 }
 
 export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
@@ -551,21 +589,7 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
       }
     });
 
-    const stdinPayload = JSON.stringify({
-      code: input.code,
-      mode: input.mode,
-      singleItemMode: Boolean(input.singleItemMode),
-      items: input.items ?? [],
-      originalRows: input.originalRows ?? [],
-      item: input.item,
-      index: input.index ?? 0,
-      originalRow: input.originalRow ?? null,
-      nodes: input.nodes ?? {},
-      context: input.context ?? {},
-      params: input.params ?? {},
-      inputs: input.inputs ?? {},
-      sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,
-    });
+    const stdinPayload = buildCodeStdinPayload(input);
 
     child.stdin.write(stdinPayload, 'utf8');
     child.stdin.end();
