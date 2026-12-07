@@ -92,6 +92,7 @@ import {
   compactExecutionItemLogSummaryForMcp,
   compactExecutionNodeRunForMcp,
   compactFailureSummaryForMcp,
+  compactLoopOutputForMcp,
   compactSchemaSampleResponse,
   MCP_DB_SCHEMA_COMPACT_THRESHOLD,
   MCP_DB_SCHEMA_SAMPLE_COLUMNS,
@@ -104,6 +105,7 @@ import {
   MCP_NODE_OUTPUT_ALL_MAX_CHARS,
   MCP_NODE_OUTPUT_SINGLE_MAX_CHARS,
   restoreWorkflowGraphFromActive,
+  safeJsonLength,
   sanitizeWorkflowGraphForMcp,
   sanitizeWorkflowNodeForMcp,
   truncateStringWithNote,
@@ -821,16 +823,48 @@ async function buildCompactExecutionForMcp(
     }
   }
 
-  const maxOutputChars = includeNodeOutputs
-    ? MCP_NODE_OUTPUT_ALL_MAX_CHARS
-    : inspectedIds.length > 1
-      ? Math.max(3_000, Math.min(MCP_NODE_OUTPUT_SINGLE_MAX_CHARS, Math.floor(22_000 / inspectedIds.length)))
-      : MCP_NODE_OUTPUT_SINGLE_MAX_CHARS;
   const sourceNodeRuns = omitNodeRuns
     ? []
     : singleNodeOnly
       ? base.nodeRuns.filter((nr) => nr.nodeId === requestedNodeId)
       : base.nodeRuns;
+
+  // Water-filling per-node output budget when inspecting multiple nodes via inspectNodeIds:
+  // small nodes only consume their actual size so remaining budget flows to larger nodes
+  // (e.g. a loop node alongside small code/db nodes) without spurious inner truncation.
+  const maxOutputCharsByNodeId = new Map<string, number>();
+  if (includeNodeOutputs) {
+    for (const nr of sourceNodeRuns) {
+      maxOutputCharsByNodeId.set(nr.nodeId, MCP_NODE_OUTPUT_ALL_MAX_CHARS);
+    }
+  } else if (inspectedIds.length <= 1) {
+    for (const id of inspectedIds) {
+      maxOutputCharsByNodeId.set(id, MCP_NODE_OUTPUT_SINGLE_MAX_CHARS);
+    }
+  } else {
+    const TOTAL_INSPECT_BUDGET = 26_000;
+    const measured = sourceNodeRuns
+      .filter((nr) => inspectedSet.has(nr.nodeId))
+      .map((nr) => {
+        const rawOut = outputByNodeId.get(nr.nodeId) ?? null;
+        const prepared = nr.nodeType === 'loop' ? compactLoopOutputForMcp(rawOut) : rawOut;
+        const estChars = safeJsonLength(prepared);
+        return { nodeId: nr.nodeId, estChars };
+      })
+      .sort((a, b) => a.estChars - b.estChars);
+
+    let remainingBudget = TOTAL_INSPECT_BUDGET;
+    let remainingCount = measured.length;
+    for (const entry of measured) {
+      const fairShare = Math.floor(remainingBudget / Math.max(1, remainingCount));
+      const allowed = Math.min(MCP_NODE_OUTPUT_SINGLE_MAX_CHARS, Math.max(3_000, fairShare));
+      const used = Math.min(entry.estChars, allowed);
+      maxOutputCharsByNodeId.set(entry.nodeId, allowed);
+      remainingBudget = Math.max(0, remainingBudget - used);
+      remainingCount -= 1;
+    }
+  }
+
   const compactNodeRuns = sourceNodeRuns.map((nr) => {
     const includeThis = includeNodeOutputs || inspectedSet.has(nr.nodeId);
     return compactExecutionNodeRunForMcp(
@@ -840,7 +874,7 @@ async function buildCompactExecutionForMcp(
       },
       {
         includeOutput: includeThis,
-        maxOutputChars,
+        maxOutputChars: maxOutputCharsByNodeId.get(nr.nodeId) ?? MCP_NODE_OUTPUT_SINGLE_MAX_CHARS,
         slim: slimNodeRuns,
       }
     );

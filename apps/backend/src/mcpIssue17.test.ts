@@ -511,9 +511,11 @@ describe('Issue #17 — MCP Round-Trip & Context Optimization Suite', () => {
       workflowId: wfId,
       env: 'DEV',
       mode: 'full',
-      inspectNodeIds: ['lp_8'],
+      inspectNodeIds: ['ex_8', 'lp_8'],
     });
     expect(runRes.isError).toBe(false);
+    // Multi-node inspectNodeIds with small upstream node + 8-item loop stays completely untruncated
+    expect(detectInnerTruncation(runRes.data)).toBe(false);
     const execId = (runRes.data as { execution: { id: string } }).execution.id;
 
     // Inspect loop node directly via get_execution_detail(nodeId="lp_8")
