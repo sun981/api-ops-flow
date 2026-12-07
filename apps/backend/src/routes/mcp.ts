@@ -1,10 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { z } from 'zod';
 import {
   applyFieldMappings,
   applyMultiTableFieldMappings,
+  applyWorkflowGraphPatch,
   CodeExecutionModeSchema,
   CodeLanguageSchema,
   ComponentPortSchema,
@@ -13,8 +14,11 @@ import {
   EnvTypeSchema,
   ExcelInputConfigSchema,
   FieldMapperConfigSchema,
+  FlexibleWorkflowEdgeSchema,
+  FlexibleWorkflowGraphSchema,
   ManualFormConfigSchema,
   McpAuditStatusSchema,
+  normalizeFlexibleWorkflowGraph,
   normalizeJoinKey,
   parseDevToolsSnippet,
   ProjectColorSchema,
@@ -27,6 +31,7 @@ import {
   WikiSourceSchema,
   WikiVerificationStatusSchema,
   WorkflowGraphSchema,
+  WorkflowPatchNodeSchema,
   type EnvType,
   type ItemStatus,
   type MapperTableInput,
@@ -84,6 +89,7 @@ import {
   capDiagnosticArray,
   capMcpPayload,
   compactExecutionItemLogForMcp,
+  compactExecutionItemLogSummaryForMcp,
   compactExecutionNodeRunForMcp,
   compactFailureSummaryForMcp,
   compactSchemaSampleResponse,
@@ -139,21 +145,31 @@ interface JsonRpcRequest {
 
 export const MCP_TOOLS_CATALOG = [
   {
-    name: 'list_connections',
+    name: 'get_workspace_context',
     description:
-      'List available HTTP API and Database connections with non-secret metadata (Base URLs, header key names, DB dialect/host/database). Secret values and DB passwords are NEVER exposed.',
+      'Bootstrap workspace in 1 call: non-secret connections, API Wiki shelves with compact page lists (id, title, method, path), Handbook index (incl. sdk/cheatsheet & nodes/reference), custom nodes summary, and workflowCount.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeWorkflows: { type: 'boolean', default: false },
+      },
+    },
+  },
+  {
+    name: 'list_connections',
+    description: 'List HTTP API & Database connections (non-secret metadata only; secrets/passwords never exposed).',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'inspect_db_schema',
     description:
-      'Introspect database tables and columns on DEV or UAT ONLY (PROD is blocked for MCP) using a Database connection ID from list_connections. When table is omitted and >20 tables exist, returns compact table summaries; pass table="<name>" for full column details.',
+      'Introspect DB tables/columns on DEV/UAT only (PROD blocked). Compact summary when >20 tables; pass table for full columns.',
     inputSchema: {
       type: 'object',
       properties: {
-        connectionId: { type: 'string', description: 'Database Connection ID from list_connections' },
+        connectionId: { type: 'string' },
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
-        table: { type: 'string', description: 'Optional specific table name to inspect in full' },
+        table: { type: 'string' },
       },
       required: ['connectionId'],
     },
@@ -161,50 +177,42 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'fetch_schema_sample',
     description:
-      'Safely execute a GET request against DEV or UAT to discover real API target fields and JSON data paths (PROD is blocked for MCP). sampleResponse arrays are trimmed to 2 items for context efficiency.',
+      'Run GET on DEV/UAT (PROD blocked) to discover API target fields & dataPath (sampleResponse arrays trimmed to 2 items).',
     inputSchema: {
       type: 'object',
       properties: {
-        connectionId: { type: 'string', description: 'Connection ID from list_connections' },
+        connectionId: { type: 'string' },
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
-        path: { type: 'string', description: 'GET path, e.g. /api/v1/users?limit=1' },
-        dataPath: { type: 'string', description: 'Optional JSON path, e.g. data.items[0]' },
+        path: { type: 'string' },
+        dataPath: { type: 'string' },
       },
       required: ['path'],
     },
   },
   {
     name: 'list_custom_nodes',
-    description:
-      'List reusable Custom Nodes (approved and pending_review drafts). Returns slim metadata by default (omitting raw code, subGraph, and sampleInput); call get_custom_node(id) or pass includeDetails=true to inspect full code/subGraph.',
+    description: 'List Custom Nodes (slim metadata by default; set includeDetails=true or use get_custom_node for code/subGraph).',
     inputSchema: {
       type: 'object',
       properties: {
         status: { type: 'string', enum: ['pending_review', 'approved', 'rejected'] },
-        includeDetails: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, include full code, subGraph, and sampleInput (default false)',
-        },
+        includeDetails: { type: 'boolean', default: false },
       },
     },
   },
   {
     name: 'get_custom_node',
-    description:
-      'Get full details of a single Custom Node or Composite Component by ID (including full code, subGraph, paramsSchema, ports, and sampleInput).',
+    description: 'Get full details (code, subGraph, ports, paramsSchema, sampleInput) of one Custom Node.',
     inputSchema: {
       type: 'object',
-      properties: {
-        id: { type: 'string', description: 'Custom Node ID from list_custom_nodes' },
-      },
+      properties: { id: { type: 'string' } },
       required: ['id'],
     },
   },
   {
     name: 'create_custom_node_draft',
     description:
-      'Create a new reusable Custom Node — either kind="code" (JS/Python sandbox script) OR kind="composite" (ComfyUI-style multi-node Component with inputPorts, outputPorts, paramsSchema, and internal subGraph containing DB/HTTP/If/Code nodes). Always created as pending_review for human approval. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
+      'Create Custom Node draft (kind="code" JS/Python or "composite" subGraph; always pending_review). JS has global sdk.*: read get_handbook_page(\'sdk/cheatsheet\') or get_handbook_page(\'sdk/overview\') first.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -216,42 +224,11 @@ export const MCP_TOOLS_CATALOG = [
         language: { type: 'string', enum: ['javascript', 'python'], default: 'javascript' },
         mode: { type: 'string', enum: ['all_items', 'per_item'], default: 'all_items' },
         timeoutMs: { type: 'number', default: 15000 },
-        paramsSchema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              name: { type: 'string' },
-              label: { type: 'string' },
-              type: { type: 'string', enum: ['string', 'number', 'boolean', 'select', 'json'] },
-              required: { type: 'boolean' },
-              defaultValue: { type: 'string' },
-              description: { type: 'string' },
-              options: { type: 'array', items: { type: 'string' } },
-            },
-            required: ['name'],
-          },
-        },
-        code: {
-          type: 'string',
-          description:
-            'Required for kind="code". Handler body with `return ...`. Available variables: items/item, params, nodes, context.',
-        },
-        inputPorts: {
-          type: 'array',
-          description: 'Named input ports for kind="composite" (default: [{ id: "in", label: "In" }])',
-          items: { type: 'object' },
-        },
-        outputPorts: {
-          type: 'array',
-          description:
-            'Named output ports for kind="composite" (e.g. [{ id: "success", label: "Inserted" }, { id: "error", label: "Error" }])',
-          items: { type: 'object' },
-        },
-        subGraph: {
-          type: 'object',
-          description: 'Internal WorkflowGraph (nodes & edges) for kind="composite"',
-        },
+        paramsSchema: { type: 'array', items: { type: 'object' } },
+        code: { type: 'string', description: 'JS/Python body for kind="code" (return ...)' },
+        inputPorts: { type: 'array', items: { type: 'object' } },
+        outputPorts: { type: 'array', items: { type: 'object' } },
+        subGraph: { type: 'object' },
         sampleInput: { type: 'array', items: {} },
       },
       required: ['name'],
@@ -260,7 +237,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'update_custom_node_draft',
     description:
-      'Update an existing Custom Node or Composite Component (code, subGraph, ports, description, or paramsSchema). Automatically resets reviewStatus to pending_review for human verification. JavaScript Code nodes have a built-in `sdk` global (dates incl. Buddhist era/Excel serials, numbers, strings, arrays, objects); call get_handbook_page(\'sdk/overview\') before writing Code nodes and prefer sdk.* over hand-written helpers. Python Code nodes do not have sdk yet.',
+      'Update Custom Node/Composite draft (resets reviewStatus=pending_review). JS has global sdk.*: read get_handbook_page(\'sdk/cheatsheet\') or get_handbook_page(\'sdk/overview\').',
     inputSchema: {
       type: 'object',
       properties: {
@@ -282,8 +259,7 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'test_custom_node',
-    description:
-      'Run a Custom Node (JS/Python sandbox) or Composite Component (on DEV/UAT only, or dryRun=true) against sample items and params to self-verify before human review.',
+    description: 'Test a Custom Node (sandbox) or Composite Component (DEV/UAT only or dryRun=true) before human review.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -299,18 +275,17 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'list_projects',
-    description: 'List workflow projects (folders/groups) with their IDs, names, colors, and workflow counts.',
+    description: 'List workflow projects with workflow counts.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'create_project',
-    description:
-      'Create a new workflow Project (folder/group) to organize workflows and filter audit logs. Connections and Custom Nodes remain globally shared.',
+    description: 'Create a workflow Project (folder/group).',
     inputSchema: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Unique project name (1-80 chars)' },
-        description: { type: 'string', description: 'Optional project description' },
+        name: { type: 'string' },
+        description: { type: 'string' },
         color: {
           type: 'string',
           enum: ['indigo', 'emerald', 'sky', 'amber', 'rose', 'violet', 'cyan', 'slate'],
@@ -322,50 +297,25 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'list_workflows',
-    description: 'List saved workflows with their IDs, names, projectId, defaultEnv, and reviewStatus.',
+    description: 'List saved workflows (optional projectId or "__unassigned__" filter).',
     inputSchema: {
       type: 'object',
-      properties: {
-        projectId: {
-          type: 'string',
-          description: 'Optional project ID filter (use "__unassigned__" for workflows without a project)',
-        },
-      },
+      properties: { projectId: { type: 'string' } },
     },
   },
   {
     name: 'get_workflow',
     description:
-      'Get Workflow Graph JSON (nodes & edges, including per-node data.note) AND threaded nodeComments grouped by nodeId. By default (includeDataRows=false), excel_input rows are omitted (returning _rowsOmitted, _rowCount, _sampleRows) and large pinnedOutput/sampleResponse fields are summarized to save context; pass summaryOnly=true to survey nodes/edges/comment counts without config blobs, nodeId to inspect a single node + its edges, draftId to inspect a specific change draft, or includeDataRows=true for raw rows.',
+      'Get Workflow Graph + nodeComments. Default omits excel_input rows (_sampleRows); use summaryOnly=true for slim overview, nodeId for 1 node, or draftId for a change draft.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string' },
-        draftId: {
-          type: 'string',
-          description:
-            'Optional change draft ID (must belong to workflow id) to inspect that draft graph instead of the active workflow',
-        },
-        summaryOnly: {
-          type: 'boolean',
-          default: false,
-          description:
-            'If true, return workflow metadata, slim nodes ([{ id, type, label, note, disabled }]), edges, and nodeCommentCounts with zero node config blobs',
-        },
-        nodeId: {
-          type: 'string',
-          description: 'Optional node ID to return only that single node in detail plus incoming/outgoing edges',
-        },
-        includeDataRows: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, include full excel_input rows and unsummarized pinnedOutput/sampleResponse (default false)',
-        },
-        sampleRowLimit: {
-          type: 'number',
-          default: 3,
-          description: 'Number of _sampleRows included per excel_input when includeDataRows=false (0-20, default 3)',
-        },
+        draftId: { type: 'string' },
+        summaryOnly: { type: 'boolean', default: false },
+        nodeId: { type: 'string' },
+        includeDataRows: { type: 'boolean', default: false },
+        sampleRowLimit: { type: 'number', default: 3 },
       },
       required: ['id'],
     },
@@ -373,41 +323,22 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'create_or_update_workflow_draft',
     description:
-      'Create a new workflow or submit/update an AI Change Draft (reviewStatus=pending_review, defaultEnv=DEV; PROD blocked until human approval). Updating with id auto-preserves existing excel_input rows when _rowsOmitted=true or rows is empty (unless clearRows=true). BEFORE AUTHORING: call get_handbook_page(\'nodes/reference\') for exact config & output schemas of all node types (http_request, db_operation, excel_input, field_mapper, sql_query, export_excel, etc.) instead of reverse-engineering old workflows; check API Wiki (search_wiki_pages/get_wiki_page) and set config.wikiPageId on http_request; call get_handbook_page(\'sdk/overview\') before writing JS Code nodes (prefer sdk.*). Key rules: Code nodes declare explicit config.inputs: [{ name, value: "{{...}}" }], read inputs.<name> (JS) / inputs.get("<name>") (Python), return plain JSON object/array, and document fields in node.data.note. Loop uses sourceHandle="item" (body) and sourceHandle="done" (post-loop); if_condition uses sourceHandle="true"|"false"; collect per-iteration outputs via merge ({ mode: "collect", includeOriginalRow: false, extraFields: [{ key, expression }] }) and read {{loop_id.items}} (each entry has .extra; filter empty {}).',
+      'Create workflow or save AI Change Draft (pending_review; PROD blocked; preserves excel_input rows when omitted/empty unless clearRows=true). Omit node.position & edge.id for backend auto-layout. Read get_handbook_page(ids=[\'nodes/reference\',\'sdk/cheatsheet\']) (or get_handbook_page(\'nodes/reference\') & get_handbook_page(\'sdk/overview\')). Code: config.inputs -> inputs.<name>. Loop: sourceHandle="item" & sourceHandle="done"; collect via merge (mode: "collect", extraFields) -> {{loop_id.items}}[].extra.',
     inputSchema: {
       type: 'object',
       properties: {
-        id: {
-          type: 'string',
-          description:
-            'Optional existing workflow ID to propose changes for. IMPORTANT: Passing id creates/updates a SEPARATE reviewable AI Draft without mutating the active workflow until a human approves it.',
-        },
-        draftId: {
-          type: 'string',
-          description: 'Optional existing change draft ID to revise when updating an existing workflow draft',
-        },
+        id: { type: 'string', description: 'Existing workflow ID (saves separate draft without mutating active)' },
+        draftId: { type: 'string' },
         name: { type: 'string' },
         description: { type: 'string' },
-        aiSummary: {
-          type: 'string',
-          description: 'Short explanation from the AI describing what changed and why (shown separately from the system-verified diff)',
-        },
-        changeSummary: {
-          type: 'string',
-          description: 'Alias for aiSummary',
-        },
-        defaultEnv: {
-          type: 'string',
-          enum: ['DEV', 'UAT', 'PROD'],
-          description: 'Optional target default environment proposed by the draft (PROD still requires human approval & confirmation; MCP can never run PROD)',
-        },
-        projectId: {
-          type: ['string', 'null'],
-          description: 'Optional Project ID to assign this workflow to (null for Unassigned)',
-        },
+        aiSummary: { type: 'string' },
+        changeSummary: { type: 'string' },
+        defaultEnv: { type: 'string', enum: ['DEV', 'UAT', 'PROD'] },
+        projectId: { type: ['string', 'null'] },
+        autoLayout: { type: 'boolean', default: false },
         graph: {
           type: 'object',
-          description: 'Valid WorkflowGraph with nodes[] and edges[]',
+          description: '{ nodes, edges } (node.position & edge.id optional)',
           properties: {
             nodes: { type: 'array', items: { type: 'object' } },
             edges: { type: 'array', items: { type: 'object' } },
@@ -419,51 +350,52 @@ export const MCP_TOOLS_CATALOG = [
     },
   },
   {
-    name: 'preview_field_mapper',
+    name: 'patch_workflow_draft',
     description:
-      'Pure zero-HTTP preview of a field_mapper node (including Multi-CSV joins by Reference ID) without creating an execution log or calling any external API. Returns up to limit payloads (default 5, max 50) or a single referenceId, plus capped diagnostics (max 20 per array with total counts), fatalKeyErrors, and validationErrors.',
+      'Surgically patch an existing workflow or pending draftId without resending the full graph. Upserts/removes nodes & edges (auto-removes dangling edges, shallow-merges data/config on existing nodes, preserves excel_input rows, auto-fills missing position & edge.id), and saves as pending_review draft.',
     inputSchema: {
       type: 'object',
       properties: {
-        workflowId: { type: 'string', description: 'Target workflow ID' },
-        nodeId: {
-          type: 'string',
-          description: 'Optional field_mapper node ID (auto-detected if the workflow has exactly one field_mapper node)',
-        },
-        referenceId: {
-          type: 'string',
-          description: 'Optional exact primary key / Reference ID (e.g. "REF-001" or "00127") to inspect one payload in full',
-        },
-        limit: {
-          type: 'number',
-          default: 5,
-          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-50, default 5)',
-        },
+        workflowId: { type: 'string' },
+        draftId: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        defaultEnv: { type: 'string', enum: ['DEV', 'UAT', 'PROD'] },
+        aiSummary: { type: 'string' },
+        changeSummary: { type: 'string' },
+        upsertNodes: { type: 'array', items: { type: 'object' } },
+        removeNodeIds: { type: 'array', items: { type: 'string' } },
+        upsertEdges: { type: 'array', items: { type: 'object' } },
+        removeEdgeIds: { type: 'array', items: { type: 'string' } },
+        autoLayout: { type: 'boolean', default: false },
+      },
+      required: ['workflowId'],
+    },
+  },
+  {
+    name: 'preview_field_mapper',
+    description: 'Zero-HTTP preview of a field_mapper node (incl. Multi-CSV joins) with capped diagnostics.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string' },
+        nodeId: { type: 'string' },
+        referenceId: { type: 'string' },
+        limit: { type: 'number', default: 5 },
       },
       required: ['workflowId'],
     },
   },
   {
     name: 'preview_sql_query',
-    description:
-      'Pure zero-HTTP preview of a sql_query node in an isolated read-only in-memory SQLite sandbox without creating an execution log or calling any external API. Returns up to limit payloads (default 5, max 50) or a single referenceId, plus capped availableReferenceIds & diagnostics (max 20 per array with total counts) and fatalKeyErrors.',
+    description: 'Zero-HTTP preview of a sql_query node in read-only in-memory SQLite sandbox with capped diagnostics.',
     inputSchema: {
       type: 'object',
       properties: {
-        workflowId: { type: 'string', description: 'Target workflow ID' },
-        nodeId: {
-          type: 'string',
-          description: 'Optional sql_query node ID (auto-detected if the workflow has exactly one sql_query node)',
-        },
-        referenceId: {
-          type: 'string',
-          description: 'Optional exact primary key / Reference ID (e.g. "REF-001" or "00127") to inspect one payload in full',
-        },
-        limit: {
-          type: 'number',
-          default: 5,
-          description: 'Maximum number of preview payloads returned when referenceId is omitted (1-50, default 5)',
-        },
+        workflowId: { type: 'string' },
+        nodeId: { type: 'string' },
+        referenceId: { type: 'string' },
+        limit: { type: 'number', default: 5 },
       },
       required: ['workflowId'],
     },
@@ -471,36 +403,27 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'run_workflow_dev',
     description:
-      'Execute a workflow or specific node on DEV or UAT ONLY (PROD is strictly blocked, including PROD parentExecutionId). Supports modes: run_to_node, test_first_row, full, retry_failed (replays leading succeeded HTTP/DB steps before the failing node to avoid duplicate POSTs), resume_incomplete (skips already-succeeded rows across ancestor runs), dry_run (zero HTTP calls). Optional pauseOnError=true pauses in-place when failures occur. Waits by default and returns an ultra-compact summary (slim nodeRuns without outputPreview; omits itemLogs when 0 failures, or includes failureSummary + up to 3 compact failed items when paused/failed); drill into specific nodes/items via get_execution_detail.',
+      'Run workflow/draft on DEV/UAT only (PROD blocked). Pass inspectNodeIds[] to return capped outputs + Code logs[] directly in this response (saves a follow-up get_execution_detail turn).',
     inputSchema: {
       type: 'object',
       properties: {
         workflowId: { type: 'string' },
-        draftId: {
-          type: 'string',
-          description: 'Optional change draft ID to test on DEV/UAT without touching the active workflow',
-        },
+        draftId: { type: 'string' },
         env: { type: 'string', enum: ['DEV', 'UAT'], default: 'DEV' },
         mode: {
           type: 'string',
           enum: ['run_to_node', 'test_first_row', 'full', 'retry_failed', 'dry_run', 'resume_incomplete'],
           default: 'run_to_node',
         },
-        targetNodeId: { type: 'string', description: 'Required when mode=run_to_node' },
-        parentExecutionId: {
-          type: 'string',
-          description: 'Required when mode=retry_failed or mode=resume_incomplete (must be a non-PROD execution of the same workflow)',
+        targetNodeId: { type: 'string' },
+        inspectNodeIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Node IDs to include capped output & Code logs[] directly in response',
         },
-        pauseOnError: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, pause execution in-place (status="paused") when failures reach pauseAfterFailures so you can patch failed rows and call resume_execution.',
-        },
-        pauseAfterFailures: {
-          type: 'number',
-          default: 1,
-          description: 'Number of failed rows before pausing when pauseOnError=true (default: 1)',
-        },
+        parentExecutionId: { type: 'string' },
+        pauseOnError: { type: 'boolean', default: false },
+        pauseAfterFailures: { type: 'number', default: 1 },
         waitForCompletion: { type: 'boolean', default: true },
       },
       required: ['workflowId'],
@@ -509,132 +432,70 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_execution_detail',
     description:
-      'Inspect a compact result of a DEV/UAT workflow execution (PROD is blocked). Pass nodeId to return ONLY that single node with its capped output (plus Code console.log lines if any) and no sibling previews. When paginating itemLogs via itemFilter ("failed"|"sample"|"all"), nodeRuns are automatically slimmed (no outputPreview bloat), or pass omitNodeRuns=true to skip nodeRuns completely. For grouped error analysis on large runs, prefer get_failure_summary.',
+      'Inspect DEV/UAT execution (PROD blocked). Pass nodeId for 1 node output+logs; itemFilter/itemLimit/itemOffset + itemView="summary"|"full" to inspect itemLogs; omitNodeRuns=true to skip nodeRuns.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
-        nodeId: {
-          type: 'string',
-          description:
-            'Optional node ID to return ONLY that single node in nodeRuns with its capped output & logs (omitting sibling previews; defaults itemFilter to "none" unless explicitly set)',
-        },
-        includeNodeOutputs: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, include capped outputs for all nodeRuns (default false)',
-        },
-        omitNodeRuns: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, omit nodeRuns completely (useful when paginating itemLogs to minimize context)',
-        },
-        itemFilter: {
-          type: 'string',
-          enum: ['none', 'failed', 'sample', 'all'],
-          default: 'failed',
-          description:
-            'Which itemLogs to return: "failed" (default when nodeId is omitted; falls back to sample items if 0 failed), "sample", "all" (paginated), or "none" (default when nodeId is specified)',
-        },
-        itemLimit: {
-          type: 'number',
-          default: 5,
-          description: 'Maximum itemLogs returned (1-50, default 5)',
-        },
-        itemOffset: {
-          type: 'number',
-          default: 0,
-          description: 'Offset for paginating itemLogs (default 0)',
-        },
+        nodeId: { type: 'string' },
+        includeNodeOutputs: { type: 'boolean', default: false },
+        omitNodeRuns: { type: 'boolean', default: false },
+        itemFilter: { type: 'string', enum: ['none', 'failed', 'sample', 'all'], default: 'failed' },
+        itemView: { type: 'string', enum: ['summary', 'full'], default: 'full' },
+        itemLimit: { type: 'number', default: 5 },
+        itemOffset: { type: 'number', default: 0 },
       },
       required: ['executionId'],
     },
   },
   {
     name: 'get_failure_summary',
-    description:
-      'Return a compact, token-efficient grouped summary of failed items for a DEV/UAT execution (PROD is blocked). Groups errors by failing node, HTTP status, error code/field, and normalized message (e.g. "400 INVALID_EMAIL (5 rows) — Invalid email \\"<value>\\""), returning all itemIds per group and sample items for quick root-cause analysis and batch patching.',
+    description: 'Grouped error summary (by node, HTTP status, code/field, message) with itemIds & samples for DEV/UAT.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
-        sampleSize: {
-          type: 'number',
-          default: 3,
-          description: 'Number of sample failed items included per error group (1-20, default 3)',
-        },
-        maxItemIdsPerGroup: {
-          type: 'number',
-          default: 200,
-          description: 'Maximum itemIds listed per group (1-1000, default 200)',
-        },
+        sampleSize: { type: 'number', default: 3 },
+        maxItemIdsPerGroup: { type: 'number', default: 200 },
       },
       required: ['executionId'],
     },
   },
   {
     name: 'wait_for_execution',
-    description:
-      'Wait (event-driven, no busy polling) until a DEV/UAT execution finishes, pauses (pauseOnError), hits stopOnFailCount failures, or times out — then immediately returns status and a grouped failureSummary in one call. Strictly rejects PROD executions.',
+    description: 'Event-driven wait until DEV/UAT execution finishes, pauses, hits stopOnFailCount, or times out.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
-        timeoutMs: {
-          type: 'number',
-          default: 30000,
-          description: 'Max milliseconds to wait (100-120000, default 30000)',
-        },
-        stopOnFailCount: {
-          type: 'number',
-          description: 'Optional failure count threshold to wake up early while still running (e.g. 5)',
-        },
-        stopExecutionOnThreshold: {
-          type: 'boolean',
-          default: false,
-          description: 'If true and stopOnFailCount is reached, also send stop signal to the execution',
-        },
-        sampleSize: {
-          type: 'number',
-          default: 3,
-          description: 'Number of sample failed items per failure group (1-20, default 3)',
-        },
+        timeoutMs: { type: 'number', default: 30000 },
+        stopOnFailCount: { type: 'number' },
+        stopExecutionOnThreshold: { type: 'boolean', default: false },
+        sampleSize: { type: 'number', default: 3 },
       },
       required: ['executionId'],
     },
   },
   {
     name: 'list_active_executions',
-    description:
-      'List currently running, paused, and recently finished non-PROD workflow executions with live node progress, row counters, and trigger source.',
+    description: 'List active, paused, and recently finished non-PROD executions.',
     inputSchema: {
       type: 'object',
-      properties: {
-        workflowId: { type: 'string', description: 'Optional workflow ID filter' },
-      },
+      properties: { workflowId: { type: 'string' } },
     },
   },
   {
     name: 'patch_execution_item',
     description:
-      'Fix a single failed DEV/UAT execution item prior to calling run_workflow_dev(mode="retry_failed") or resume_execution. IMPORTANT: mappedPayload / setFields edits the LOOP ITEM INPUT (`loop.item` / `{{input}}` entering the loop body), NOT the raw rendered HTTP requestBody — if the error comes from a node expression/mapping bug rather than row data, fix the workflow draft instead. Requires a non-empty reason and permanently records previousPayload, nextPayload, changedPaths, reason, and patchedBy="mcp" in audit history. Blocks PROD and already-succeeded items.',
+      'Patch 1 failed DEV/UAT loop item input (loop.item via mappedPayload or setFields) with audit reason before retry_failed/resume_execution. Blocks PROD & succeeded items.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
         itemId: { type: 'string' },
-        mappedPayload: {
-          type: 'object',
-          description: 'Full replacement object for the loop item input (`loop.item`). Mutually exclusive with setFields.',
-        },
-        setFields: {
-          type: 'object',
-          description: 'Partial field updates merged into the existing loop item input (`loop.item`), supporting dot-paths like {"profile.firstName": "Somchai"}. Mutually exclusive with mappedPayload.',
-        },
-        reason: {
-          type: 'string',
-          description: 'REQUIRED explanation of why this payload was changed (stored permanently in audit history).',
-        },
+        mappedPayload: { type: 'object' },
+        setFields: { type: 'object' },
+        reason: { type: 'string' },
       },
       required: ['executionId', 'itemId', 'reason'],
     },
@@ -642,15 +503,12 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'patch_execution_items',
     description:
-      'Atomically fix multiple failed DEV/UAT execution items (1-500 rows) in a single call before retry_failed or resume_execution. IMPORTANT: mappedPayload / setFields edits the LOOP ITEM INPUT (`loop.item` / `{{input}}` entering the loop body), NOT the raw rendered HTTP requestBody. Requires a non-empty reason and permanently records previousPayload, nextPayload, changedPaths, reason, and patchedBy="mcp" for every row in audit history. Blocks PROD and already-succeeded items.',
+      'Atomically patch 1-500 failed DEV/UAT loop item inputs (loop.item) with audit reason before retry_failed/resume_execution. Blocks PROD & succeeded items.',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
-        reason: {
-          type: 'string',
-          description: 'REQUIRED shared reason explaining why these rows are being patched (can be overridden per item).',
-        },
+        reason: { type: 'string' },
         patches: {
           type: 'array',
           minItems: 1,
@@ -658,19 +516,10 @@ export const MCP_TOOLS_CATALOG = [
           items: {
             type: 'object',
             properties: {
-              itemId: { type: 'string', description: 'Failed item ID from get_failure_summary or get_execution_detail' },
-              mappedPayload: {
-                type: 'object',
-                description: 'Full replacement loop item input (`loop.item`). Mutually exclusive with setFields.',
-              },
-              setFields: {
-                type: 'object',
-                description: 'Partial field updates (supports dot-paths) merged into existing loop item input (`loop.item`). Mutually exclusive with mappedPayload.',
-              },
-              reason: {
-                type: 'string',
-                description: 'Optional per-item reason overriding the batch reason',
-              },
+              itemId: { type: 'string' },
+              mappedPayload: { type: 'object' },
+              setFields: { type: 'object' },
+              reason: { type: 'string' },
             },
             required: ['itemId'],
           },
@@ -681,27 +530,14 @@ export const MCP_TOOLS_CATALOG = [
   },
   {
     name: 'resume_execution',
-    description:
-      'Resume a DEV/UAT execution currently in status="paused" (started with pauseOnError=true) in-place within the same execution. By default retries the failed row(s) that triggered the pause (loading any patched payloads and replaying leading succeeded HTTP/DB steps to avoid duplicate POSTs) before continuing remaining rows. Strictly blocks PROD executions.',
+    description: 'Resume a paused DEV/UAT execution in-place (retries patched failed items by default; PROD blocked).',
     inputSchema: {
       type: 'object',
       properties: {
         executionId: { type: 'string' },
-        retryFailed: {
-          type: 'boolean',
-          default: true,
-          description: 'If true (default), retry the failed item(s) that triggered the pause using their latest patched payloads before continuing remaining rows.',
-        },
-        waitForCompletion: {
-          type: 'boolean',
-          default: true,
-          description: 'If true (default), wait until the execution finishes or pauses again and return failureSummary.',
-        },
-        timeoutMs: {
-          type: 'number',
-          default: 60000,
-          description: 'Max milliseconds to wait when waitForCompletion=true (100-120000, default 60000)',
-        },
+        retryFailed: { type: 'boolean', default: true },
+        waitForCompletion: { type: 'boolean', default: true },
+        timeoutMs: { type: 'number', default: 60000 },
       },
       required: ['executionId'],
     },
@@ -709,101 +545,75 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'upload_spreadsheet_to_node',
     description:
-      'Parse and upload a spreadsheet (.xlsx, .xls, .csv, .tsv) directly into a workflow excel_input node via base64 content or raw csvText. Supports optional sheet selection and append mode for multi-batch data loading. Automatically sets reviewStatus=pending_review.',
+      'Parse & load .xlsx/.xls/.csv/.tsv (contentBase64 or csvText) into an excel_input node (sets pending_review).',
     inputSchema: {
       type: 'object',
       properties: {
-        workflowId: { type: 'string', description: 'Target workflow ID' },
-        nodeId: {
-          type: 'string',
-          description: 'Optional excel_input node ID (auto-detected if the workflow has exactly one excel_input node)',
-        },
-        fileName: { type: 'string', description: 'Spreadsheet file name, e.g. users_batch1.xlsx or data.csv' },
-        contentBase64: {
-          type: 'string',
-          description: 'Base64-encoded file bytes (or data URI). Use for .xlsx/.xls or binary-encoded CSV.',
-        },
-        csvText: {
-          type: 'string',
-          description: 'Raw UTF-8 CSV or TSV text string (alternative to contentBase64 for text files).',
-        },
-        sheet: { type: 'string', description: 'Optional Excel worksheet name' },
-        append: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, append parsed rows to existing rows in the node instead of replacing.',
-        },
+        workflowId: { type: 'string' },
+        nodeId: { type: 'string' },
+        fileName: { type: 'string' },
+        contentBase64: { type: 'string' },
+        csvText: { type: 'string' },
+        sheet: { type: 'string' },
+        append: { type: 'boolean', default: false },
       },
       required: ['workflowId', 'fileName'],
     },
   },
   {
     name: 'upload_file',
-    description:
-      'Upload a binary or text file (PDF, image, Excel, ZIP, etc.) into the API Ops Flow file vault and return its fileId for use in http_request multipart/form-data file uploads.',
+    description: 'Upload a file (contentBase64, max 50 MB) to File Vault and return fileId for multipart http_request.',
     inputSchema: {
       type: 'object',
       properties: {
-        fileName: { type: 'string', description: 'Original file name with extension, e.g. invoice.pdf' },
-        contentBase64: { type: 'string', description: 'Base64-encoded file bytes (or data:mime;base64,... URI)' },
-        mimeType: { type: 'string', description: 'Optional MIME type (auto-inferred from fileName if omitted)' },
+        fileName: { type: 'string' },
+        contentBase64: { type: 'string' },
+        mimeType: { type: 'string' },
       },
       required: ['fileName', 'contentBase64'],
     },
   },
   {
     name: 'list_uploaded_files',
-    description:
-      'List files currently stored in the server uploaded file vault (id, originalName, mimeType, sizeBytes, uploadedBy) for attaching to http_request multipart uploads.',
+    description: 'List files in the File Vault.',
     inputSchema: {
       type: 'object',
-      properties: {
-        limit: { type: 'number', default: 50 },
-      },
+      properties: { limit: { type: 'number', default: 50 } },
     },
   },
   {
     name: 'list_wiki_shelves',
-    description:
-      'List all API Wiki bookshelves (vendor/system categories such as "Kissflow API", "ERP Internal") with page counts, unverified counts, linked connectionId, and global overviewNotes. Call this FIRST to scope API documentation lookups without burning context tokens.',
+    description: 'List API Wiki shelves (prefer get_workspace_context to fetch shelves + pages in 1 call).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'create_wiki_shelf',
-    description:
-      'Create a new API Wiki bookshelf (vendor/system category) to isolate endpoints and guides for a specific API provider. Optionally link to an existing Connection ID. Deleting shelves via MCP is blocked.',
+    description: 'Create an API Wiki bookshelf (deleting shelves via MCP is blocked).',
     inputSchema: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Unique shelf name, e.g. "Kissflow API"' },
+        name: { type: 'string' },
         description: { type: 'string' },
         color: {
           type: 'string',
           enum: ['indigo', 'emerald', 'sky', 'amber', 'rose', 'violet', 'cyan', 'slate'],
           default: 'indigo',
         },
-        connectionId: {
-          type: ['string', 'null'],
-          description: 'Optional Connection ID from list_connections to link Base URL & headers',
-        },
-        overviewNotes: {
-          type: 'string',
-          description: 'Short high-level notes for this API vendor (auth, rate limits, global gotchas)',
-        },
+        connectionId: { type: ['string', 'null'] },
+        overviewNotes: { type: 'string' },
       },
       required: ['name'],
     },
   },
   {
     name: 'search_wiki_pages',
-    description:
-      'Search API Wiki pages (both official docs and reverse-engineered Network Capture endpoints) and return lightweight summaries (id, shelfId, title, section, method, path, source, verificationStatus, tags). Follow up with get_wiki_page(id) for full payload samples & Markdown notes.',
+    description: 'Search API Wiki pages by shelf, query, section, type, method, tag, or status.',
     inputSchema: {
       type: 'object',
       properties: {
-        shelfId: { type: 'string', description: 'Filter by bookshelf ID from list_wiki_shelves' },
-        query: { type: 'string', description: 'Keyword search across title, path, tags, and notes' },
-        section: { type: 'string', description: 'Optional section/subgroup name, e.g. "Process", "Users"' },
+        shelfId: { type: 'string' },
+        query: { type: 'string' },
+        section: { type: 'string' },
         pageType: { type: 'string', enum: ['guide', 'endpoint'] },
         source: { type: 'string', enum: ['official_docs', 'network_capture', 'agent_discovered', 'other'] },
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] },
@@ -816,102 +626,90 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'get_wiki_page',
     description:
-      'Read the full API Wiki page including Markdown notes/gotchas, HTTP method, path, queryParams, requiredHeaders (secret-masked), requestSampleJson, and responseSampleJson. Omits usages[] by default for context efficiency (pass includeUsages=true if you need referencing workflows).',
+      'Read 1 Wiki page (id) or batch up to 10 pages (ids[]) with Markdown, samples, headers/params (usages omitted unless includeUsages=true).',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Wiki page ID from search_wiki_pages' },
-        includeUsages: {
-          type: 'boolean',
-          default: false,
-          description: 'If true, include up to 15 workflows referencing this Wiki page (default false)',
-        },
+        id: { type: 'string' },
+        ids: { type: 'array', items: { type: 'string' }, maxItems: 10 },
+        includeUsages: { type: 'boolean', default: false },
       },
-      required: ['id'],
     },
   },
   {
     name: 'list_handbook_pages',
-    description:
-      'List the built-in, read-only Handbook: Workflow Nodes config/output reference (nodes/reference), generated Code SDK reference (sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj), and Code node guides (code-node/getting-started, code-node/sdk-recipes). Read pages with get_handbook_page.',
+    description: 'List Built-in Handbook pages (nodes/reference, sdk/cheatsheet, sdk/overview, sdk/<ns>, code-node/*).',
     inputSchema: {
       type: 'object',
-      properties: {
-        group: {
-          type: 'string',
-          description: 'Optional group filter, e.g. "Workflow Nodes", "Code SDK", or "Code Node"',
-        },
-      },
+      properties: { group: { type: 'string' } },
     },
   },
   {
     name: 'get_handbook_page',
     description:
-      'Read one built-in Handbook page as Markdown. Common ids: sdk/overview, sdk/str, sdk/num, sdk/to, sdk/date, sdk/arr, sdk/obj, code-node/getting-started, code-node/sdk-recipes. Every SDK example shown is executed as a test, so it is safe to copy.',
+      'Read 1 Handbook page (id) or batch up to 10 pages (ids[]), e.g. ids=["nodes/reference","sdk/cheatsheet"].',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Handbook page id, e.g. "sdk/date"' },
+        id: { type: 'string' },
+        ids: { type: 'array', items: { type: 'string' }, maxItems: 10 },
       },
-      required: ['id'],
     },
   },
   {
     name: 'create_or_update_wiki_page',
     description:
-      'Create a new API Wiki page (Guide or Endpoint Spec) or update an existing page (provide id). Immediately searchable with verificationStatus="ai_draft" (new) or "updated_by_ai" (edit, previous snapshot auto-saved for human review/revert). Sensitive credential headers are auto-masked. Deleting pages via MCP is blocked. Optionally pass rawDevToolsSnippet (Copy as cURL or Copy as fetch) to auto-extract method/path/headers/body.',
+      'Create/update API Wiki page (auto-masks secrets, flags ai_draft/updated_by_ai, supports rawDevToolsSnippet cURL/fetch; delete blocked).',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Optional existing Wiki page ID to update' },
-        shelfId: { type: 'string', description: 'Required when creating a new page' },
-        title: { type: 'string', description: 'Page title (required when creating unless rawDevToolsSnippet is given)' },
-        section: { type: 'string', description: 'Optional subgroup inside shelf, e.g. "Process", "Users"' },
+        id: { type: 'string' },
+        shelfId: { type: 'string' },
+        title: { type: 'string' },
+        section: { type: 'string' },
         pageType: { type: 'string', enum: ['guide', 'endpoint'], default: 'endpoint' },
         source: {
           type: 'string',
           enum: ['official_docs', 'network_capture', 'agent_discovered', 'other'],
           default: 'agent_discovered',
         },
-        httpMethod: { type: ['string', 'null'], enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', null] },
-        path: { type: 'string', description: 'Endpoint path, e.g. /api/v1/users/{{input.id}}' },
+        httpMethod: {
+          type: ['string', 'null'],
+          enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', null],
+        },
+        path: { type: 'string' },
         queryParams: { type: 'array', items: { type: 'object' } },
         requiredHeaders: { type: 'array', items: { type: 'object' } },
-        requestSampleJson: { type: 'string', description: 'Pretty JSON string of sample request body' },
-        responseSampleJson: { type: 'string', description: 'Pretty JSON string of sample response body' },
+        requestSampleJson: { type: 'string' },
+        responseSampleJson: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
-        content: { type: 'string', description: 'Markdown guide, gotchas, prerequisites, and field notes' },
-        rawDevToolsSnippet: {
-          type: 'string',
-          description: 'Optional Chrome DevTools "Copy as cURL" or "Copy as fetch" snippet to auto-parse (secrets auto-redacted)',
-        },
-        changeSummary: { type: 'string', description: 'Short explanation of what changed (recorded in revision history)' },
+        content: { type: 'string' },
+        rawDevToolsSnippet: { type: 'string' },
+        changeSummary: { type: 'string' },
       },
     },
   },
   {
     name: 'list_node_comments',
-    description:
-      'List threaded Human and AI Agent comments attached to nodes in a workflow (optionally filtered to a single nodeId).',
+    description: 'List comments on workflow nodes (optional nodeId filter).',
     inputSchema: {
       type: 'object',
       properties: {
         workflowId: { type: 'string' },
-        nodeId: { type: 'string', description: 'Optional specific node ID to filter comments' },
+        nodeId: { type: 'string' },
       },
       required: ['workflowId'],
     },
   },
   {
     name: 'add_node_comment',
-    description:
-      'Post an AI Agent comment on a specific workflow node (explaining behavior, quirks, or DEV debugging findings). Stored in workflow_node_comments — does NOT modify executable graphJson and does NOT invalidate PROD approval status.',
+    description: 'Add an AI comment on a workflow node (does NOT modify graphJson or PROD approval).',
     inputSchema: {
       type: 'object',
       properties: {
         workflowId: { type: 'string' },
-        nodeId: { type: 'string', description: 'Node ID inside the workflow graph' },
-        body: { type: 'string', description: 'Clear, concise comment explaining what the node does or important warnings' },
+        nodeId: { type: 'string' },
+        body: { type: 'string' },
         pinned: { type: 'boolean', default: false },
         author: { type: 'string', default: 'AI Agent' },
       },
@@ -921,12 +719,43 @@ export const MCP_TOOLS_CATALOG = [
 ];
 
 type McpExecutionItemFilter = 'none' | 'failed' | 'sample' | 'all';
+type McpExecutionItemView = 'summary' | 'full';
+
+async function listSafeConnectionsForMcp(ctx: DbContext) {
+  const conns = await listConnections(ctx, true);
+  const summarizeEnv = (envCfg: (typeof conns)[number]['envs']['DEV'], kind: string) =>
+    kind === 'database'
+      ? {
+          dialect: envCfg.dbConfig?.dialect ?? null,
+          host: envCfg.dbConfig?.host ?? '',
+          port: envCfg.dbConfig?.port ?? null,
+          database: envCfg.dbConfig?.database ?? '',
+          ssl: Boolean(envCfg.dbConfig?.ssl),
+        }
+      : {
+          baseUrl: envCfg.baseUrl,
+          headerKeys: envCfg.headers.filter((h) => h.enabled).map((h) => h.key),
+        };
+  // Strip all secret values, DB passwords, and connectionStrings!
+  return conns.map((c) => ({
+    id: c.id,
+    name: c.name,
+    description: c.description,
+    kind: c.kind ?? 'http',
+    envs: {
+      DEV: summarizeEnv(c.envs.DEV, c.kind ?? 'http'),
+      UAT: summarizeEnv(c.envs.UAT, c.kind ?? 'http'),
+      PROD: summarizeEnv(c.envs.PROD, c.kind ?? 'http'),
+    },
+  }));
+}
 
 async function buildCompactExecutionForMcp(
   ctx: DbContext,
   executionId: string,
   options: {
     nodeId?: string;
+    inspectNodeIds?: string[];
     includeNodeOutputs?: boolean;
     /** When true (run_workflow_dev or itemLogs pagination), omit outputPreview on non-target nodeRuns. */
     slimNodeRuns?: boolean;
@@ -935,6 +764,7 @@ async function buildCompactExecutionForMcp(
     /** When true (get_execution_detail with nodeId), return ONLY the target node in nodeRuns. */
     singleNodeOnly?: boolean;
     itemFilter?: McpExecutionItemFilter;
+    itemView?: McpExecutionItemView;
     itemLimit?: number;
     itemOffset?: number;
   } = {}
@@ -946,14 +776,24 @@ async function buildCompactExecutionForMcp(
   }
 
   const requestedNodeId = options.nodeId?.trim() || undefined;
+  const inspectedIds = Array.from(
+    new Set(
+      [
+        ...(requestedNodeId ? [requestedNodeId] : []),
+        ...(options.inspectNodeIds ?? []).map((s) => s.trim()).filter(Boolean),
+      ]
+    )
+  );
+  const inspectedSet = new Set(inspectedIds);
+
   const includeNodeOutputs = options.includeNodeOutputs === true;
   const slimNodeRuns = options.slimNodeRuns === true;
-  const omitNodeRuns = options.omitNodeRuns === true && !requestedNodeId && !includeNodeOutputs;
+  const omitNodeRuns = options.omitNodeRuns === true && inspectedSet.size === 0 && !includeNodeOutputs;
   const singleNodeOnly = options.singleNodeOnly === true && Boolean(requestedNodeId);
 
   // Targeted node output query ONLY when requested (never load unused huge output blobs)
   const outputByNodeId = new Map<string, unknown>();
-  if (!omitNodeRuns && (includeNodeOutputs || requestedNodeId)) {
+  if (!omitNodeRuns && (includeNodeOutputs || inspectedIds.length > 0)) {
     const outRows = includeNodeOutputs
       ? await ctx.db
           .select({
@@ -972,7 +812,7 @@ async function buildCompactExecutionForMcp(
           .where(
             and(
               eq(executionNodeRuns.executionId, executionId),
-              eq(executionNodeRuns.nodeId, requestedNodeId!)
+              inArray(executionNodeRuns.nodeId, inspectedIds)
             )
           )
           .all();
@@ -983,15 +823,16 @@ async function buildCompactExecutionForMcp(
 
   const maxOutputChars = includeNodeOutputs
     ? MCP_NODE_OUTPUT_ALL_MAX_CHARS
-    : MCP_NODE_OUTPUT_SINGLE_MAX_CHARS;
+    : inspectedIds.length > 1
+      ? Math.max(3_000, Math.min(MCP_NODE_OUTPUT_SINGLE_MAX_CHARS, Math.floor(22_000 / inspectedIds.length)))
+      : MCP_NODE_OUTPUT_SINGLE_MAX_CHARS;
   const sourceNodeRuns = omitNodeRuns
     ? []
     : singleNodeOnly
       ? base.nodeRuns.filter((nr) => nr.nodeId === requestedNodeId)
       : base.nodeRuns;
   const compactNodeRuns = sourceNodeRuns.map((nr) => {
-    const includeThis =
-      includeNodeOutputs || (Boolean(requestedNodeId) && nr.nodeId === requestedNodeId);
+    const includeThis = includeNodeOutputs || inspectedSet.has(nr.nodeId);
     return compactExecutionNodeRunForMcp(
       {
         ...nr,
@@ -1009,6 +850,9 @@ async function buildCompactExecutionForMcp(
   const itemLimit = Math.min(50, Math.max(1, Math.floor(options.itemLimit ?? 5)));
   const itemOffset = Math.max(0, Math.floor(options.itemOffset ?? 0));
   const explicitFilter = options.itemFilter;
+  const itemView: McpExecutionItemView = options.itemView === 'summary' ? 'summary' : 'full';
+  const formatItem =
+    itemView === 'summary' ? compactExecutionItemLogSummaryForMcp : compactExecutionItemLogForMcp;
 
   let appliedFilter: McpExecutionItemFilter = explicitFilter ?? 'failed';
   let compactItems: Record<string, unknown>[] = [];
@@ -1039,7 +883,7 @@ async function buildCompactExecutionForMcp(
       totalAll = page.totalAll;
       matchingTotal = page.total;
       statusCounts = page.statusCounts;
-      compactItems = page.items.map(compactExecutionItemLogForMcp);
+      compactItems = page.items.map(formatItem);
     }
   } else if (explicitFilter === 'failed') {
     const page = await listExecutionItemLogs(ctx, executionId, {
@@ -1051,7 +895,7 @@ async function buildCompactExecutionForMcp(
       totalAll = page.totalAll;
       matchingTotal = page.total;
       statusCounts = page.statusCounts;
-      compactItems = page.items.map(compactExecutionItemLogForMcp);
+      compactItems = page.items.map(formatItem);
     }
   } else {
     // Default ("failed", or if 0 failed, up to itemLimit sample items)
@@ -1066,7 +910,7 @@ async function buildCompactExecutionForMcp(
       if ((failedPage.statusCounts.failed ?? 0) > 0) {
         appliedFilter = 'failed';
         matchingTotal = failedPage.total;
-        compactItems = failedPage.items.map(compactExecutionItemLogForMcp);
+        compactItems = failedPage.items.map(formatItem);
       } else if (failedPage.totalAll > 0) {
         const samplePage = await listExecutionItemLogs(ctx, executionId, {
           offset: itemOffset,
@@ -1074,7 +918,7 @@ async function buildCompactExecutionForMcp(
         });
         appliedFilter = 'sample';
         matchingTotal = samplePage?.total ?? 0;
-        compactItems = (samplePage?.items ?? []).map(compactExecutionItemLogForMcp);
+        compactItems = (samplePage?.items ?? []).map(formatItem);
       } else {
         appliedFilter = 'failed';
         matchingTotal = 0;
@@ -1097,8 +941,12 @@ async function buildCompactExecutionForMcp(
     itemLogs: compactItems,
     nodeOutputsOmitted: !includeNodeOutputs && !singleNodeOnly,
     ...(requestedNodeId ? { outputIncludedForNodeId: requestedNodeId } : {}),
+    ...(options.inspectNodeIds && options.inspectNodeIds.length > 0
+      ? { outputIncludedForNodeIds: inspectedIds }
+      : {}),
     ...(appliedFilter === 'none' ? { itemLogsOmitted: true } : {}),
     itemFilter: appliedFilter,
+    ...(itemView === 'summary' ? { itemView } : {}),
     itemOffset,
     itemLimit,
     totalItemLogs: totalAll,
@@ -1115,34 +963,94 @@ async function executeMcpTool(
   args: Record<string, unknown>
 ): Promise<unknown> {
   switch (toolName) {
-    case 'list_connections': {
-      const conns = await listConnections(ctx, true);
-      const summarizeEnv = (envCfg: (typeof conns)[number]['envs']['DEV'], kind: string) =>
-        kind === 'database'
-          ? {
-              dialect: envCfg.dbConfig?.dialect ?? null,
-              host: envCfg.dbConfig?.host ?? '',
-              port: envCfg.dbConfig?.port ?? null,
-              database: envCfg.dbConfig?.database ?? '',
-              ssl: Boolean(envCfg.dbConfig?.ssl),
-            }
-          : {
-              baseUrl: envCfg.baseUrl,
-              headerKeys: envCfg.headers.filter((h) => h.enabled).map((h) => h.key),
-            };
-      // Strip all secret values, DB passwords, and connectionStrings!
+    case 'get_workspace_context': {
+      const includeWorkflows = args.includeWorkflows === true;
+      const [safeConns, shelves, allWikiPages, customNodes, wfRows] = await Promise.all([
+        listSafeConnectionsForMcp(ctx),
+        listWikiShelves(ctx),
+        searchWikiPages(ctx, { limit: 200 }),
+        listCustomNodes(ctx),
+        includeWorkflows
+          ? ctx.db
+              .select({
+                id: workflows.id,
+                name: workflows.name,
+                projectId: workflows.projectId,
+                defaultEnv: workflows.defaultEnv,
+                reviewStatus: workflows.reviewStatus,
+              })
+              .from(workflows)
+              .orderBy(desc(workflows.updatedAt))
+              .all()
+          : ctx.db.select({ id: workflows.id }).from(workflows).all(),
+      ]);
+
+      const pagesByShelf = new Map<string, typeof allWikiPages>();
+      for (const p of allWikiPages) {
+        const list = pagesByShelf.get(p.shelfId) ?? [];
+        list.push(p);
+        pagesByShelf.set(p.shelfId, list);
+      }
+
+      const MAX_PAGES_PER_SHELF = 50;
+      const compactShelves = shelves.map((s) => {
+        const shelfPages = pagesByShelf.get(s.id) ?? [];
+        const sliced = shelfPages.slice(0, MAX_PAGES_PER_SHELF);
+        return {
+          id: s.id,
+          name: s.name,
+          connectionId: s.connectionId,
+          connectionName: s.connectionName,
+          ...(s.overviewNotes ? { overviewNotes: truncateStringWithNote(s.overviewNotes, 400) } : {}),
+          pageCount: s.pageCount,
+          unverifiedCount: s.unverifiedCount,
+          pages: sliced.map((p) => ({
+            id: p.id,
+            title: p.title,
+            ...(p.section ? { section: p.section } : {}),
+            pageType: p.pageType,
+            ...(p.httpMethod ? { httpMethod: p.httpMethod } : {}),
+            ...(p.path ? { path: p.path } : {}),
+            verificationStatus: p.verificationStatus,
+          })),
+          ...(shelfPages.length > MAX_PAGES_PER_SHELF
+            ? { pagesTruncated: true, omittedPages: shelfPages.length - MAX_PAGES_PER_SHELF }
+            : {}),
+        };
+      });
+
+      const handbookPages = listHandbookPages().map((p) => ({
+        id: p.id,
+        title: p.title,
+        group: p.group,
+      }));
+
+      const MAX_CUSTOM_NODES = 30;
+      const compactCustomNodes = customNodes.slice(0, MAX_CUSTOM_NODES).map((n) => ({
+        id: n.id,
+        name: n.name,
+        kind: n.kind,
+        category: n.category,
+        reviewStatus: n.reviewStatus,
+      }));
+
       return {
-        connections: conns.map((c) => ({
-          id: c.id,
-          name: c.name,
-          description: c.description,
-          kind: c.kind ?? 'http',
-          envs: {
-            DEV: summarizeEnv(c.envs.DEV, c.kind ?? 'http'),
-            UAT: summarizeEnv(c.envs.UAT, c.kind ?? 'http'),
-            PROD: summarizeEnv(c.envs.PROD, c.kind ?? 'http'),
-          },
-        })),
+        connections: safeConns,
+        wikiShelves: compactShelves,
+        handbookPages,
+        recommendedHandbookIds: ['nodes/reference', 'sdk/cheatsheet'],
+        customNodes: compactCustomNodes,
+        totalCustomNodes: customNodes.length,
+        workflowCount: wfRows.length,
+        ...(includeWorkflows ? { workflows: wfRows.slice(0, 30) } : {}),
+        nextStep:
+          'Batch-read get_handbook_page({ ids: ["nodes/reference", "sdk/cheatsheet"] }) and get_wiki_page({ ids: [...] }) in parallel before authoring.',
+      };
+    }
+
+    case 'list_connections': {
+      return {
+        connections: await listSafeConnectionsForMcp(ctx),
       };
     }
 
@@ -1595,7 +1503,8 @@ async function executeMcpTool(
           changeSummary: z.string().optional(),
           defaultEnv: EnvTypeSchema.optional(),
           projectId: z.string().nullable().optional(),
-          graph: WorkflowGraphSchema,
+          autoLayout: z.boolean().optional().default(false),
+          graph: FlexibleWorkflowGraphSchema,
         })
         .parse(args);
 
@@ -1621,10 +1530,24 @@ async function executeMcpTool(
         if (!existing) throw new Error(`Workflow "${parsed.id}" not found`);
 
         const activeGraph = JSON.parse(existing.graphJson) as WorkflowGraph;
+        const activePosById = new Map(activeGraph.nodes.map((n) => [n.id, n.position]));
+        const graphWithInheritedPos = parsed.autoLayout
+          ? parsed.graph
+          : {
+              ...parsed.graph,
+              nodes: parsed.graph.nodes.map((n) => ({
+                ...n,
+                position: n.position ?? activePosById.get(n.id),
+              })),
+            };
+        const laidOutGraph = normalizeFlexibleWorkflowGraph(graphWithInheritedPos, {
+          autoLayout: parsed.autoLayout,
+        });
         const { graph: normalizedGraph, restoredExcelRowCounts } = restoreWorkflowGraphFromActive(
-          parsed.graph,
+          laidOutGraph,
           activeGraph
         );
+        const validatedGraph = WorkflowGraphSchema.parse(normalizedGraph);
 
         const draft = await submitWorkflowChangeDraft(ctx, {
           workflowId: parsed.id,
@@ -1632,7 +1555,7 @@ async function executeMcpTool(
           name: parsed.name,
           description: parsed.description,
           defaultEnv: parsed.defaultEnv,
-          graph: normalizedGraph,
+          graph: validatedGraph,
           aiSummary: aiSummary || 'Proposed changes by AI Agent via MCP',
           createdBy: 'mcp-agent',
           actorType: 'agent',
@@ -1655,11 +1578,15 @@ async function executeMcpTool(
             ? { preservedExcelRowCounts: restoredExcelRowCounts }
             : {}),
           message:
-            'AI Change Draft saved separately for human review (active workflow was NOT modified). Open "Review AI Changes" in API Ops Flow UI to inspect visual diff, preview trace, and approve or request changes.',
+            'AI Change Draft saved separately for human review (active workflow was NOT modified). Test via run_workflow_dev(workflowId, draftId) or open "Review AI Changes" in API Ops Flow UI.',
         };
       }
 
-      const { graph: cleanNewGraph } = restoreWorkflowGraphFromActive(parsed.graph, null);
+      const laidOutNewGraph = normalizeFlexibleWorkflowGraph(parsed.graph, {
+        autoLayout: parsed.autoLayout,
+      });
+      const { graph: cleanNewGraph } = restoreWorkflowGraphFromActive(laidOutNewGraph, null);
+      const validatedNewGraph = WorkflowGraphSchema.parse(cleanNewGraph);
       const id = `wf_${nanoid(10)}`;
       const initialEnv: EnvType = parsed.defaultEnv ?? 'DEV';
       await ctx.db
@@ -1669,7 +1596,7 @@ async function executeMcpTool(
           name: parsed.name,
           description: parsed.description,
           projectId: parsed.projectId ?? null,
-          graphJson: JSON.stringify(cleanNewGraph),
+          graphJson: JSON.stringify(validatedNewGraph),
           isLocked: false,
           defaultEnv: initialEnv,
           reviewStatus: 'pending_review',
@@ -1685,7 +1612,7 @@ async function executeMcpTool(
         name: parsed.name,
         description: parsed.description,
         defaultEnv: initialEnv,
-        graph: cleanNewGraph,
+        graph: validatedNewGraph,
         aiSummary: aiSummary || 'Initial workflow created by AI Agent via MCP',
         createdBy: 'mcp-agent',
         actorType: 'agent',
@@ -1707,6 +1634,119 @@ async function executeMcpTool(
         projectId: parsed.projectId ?? null,
         reviewStatus: 'pending_review',
         message: 'Workflow created as AI Draft. Open API Ops Flow UI to visually inspect, test on DEV, and approve.',
+      };
+    }
+
+    case 'patch_workflow_draft': {
+      const parsed = z
+        .object({
+          workflowId: z.string().trim().min(1),
+          draftId: z.string().trim().min(1).optional(),
+          name: z.string().trim().min(1).optional(),
+          description: z.string().optional(),
+          defaultEnv: EnvTypeSchema.optional(),
+          aiSummary: z.string().optional(),
+          changeSummary: z.string().optional(),
+          upsertNodes: z.array(WorkflowPatchNodeSchema).optional().default([]),
+          removeNodeIds: z.array(z.string()).optional().default([]),
+          upsertEdges: z.array(FlexibleWorkflowEdgeSchema).optional().default([]),
+          removeEdgeIds: z.array(z.string()).optional().default([]),
+          autoLayout: z.boolean().optional().default(false),
+        })
+        .parse(args);
+
+      const existing = await ctx.db
+        .select()
+        .from(workflows)
+        .where(eq(workflows.id, parsed.workflowId))
+        .get();
+      if (!existing) throw new Error(`Workflow "${parsed.workflowId}" not found`);
+
+      let baseName = existing.name;
+      let baseDescription = existing.description;
+      let baseDefaultEnv = (existing.defaultEnv || 'DEV') as EnvType;
+      let baseGraph = JSON.parse(existing.graphJson) as WorkflowGraph;
+
+      if (parsed.draftId) {
+        const draftRow = await ctx.db
+          .select()
+          .from(workflowChangeDrafts)
+          .where(eq(workflowChangeDrafts.id, parsed.draftId))
+          .get();
+        if (!draftRow || draftRow.workflowId !== parsed.workflowId) {
+          throw new Error(`Draft "${parsed.draftId}" not found for workflow "${parsed.workflowId}"`);
+        }
+        const snap = JSON.parse(draftRow.draftSnapshotJson) as {
+          name?: string;
+          description?: string;
+          defaultEnv?: EnvType;
+          graph: WorkflowGraph;
+        };
+        baseName = snap.name ?? existing.name;
+        baseDescription = snap.description ?? existing.description;
+        baseDefaultEnv = (snap.defaultEnv ?? existing.defaultEnv ?? 'DEV') as EnvType;
+        baseGraph = snap.graph;
+      }
+
+      const patchResult = applyWorkflowGraphPatch(baseGraph, {
+        upsertNodes: parsed.upsertNodes,
+        removeNodeIds: parsed.removeNodeIds,
+        upsertEdges: parsed.upsertEdges,
+        removeEdgeIds: parsed.removeEdgeIds,
+        autoLayout: parsed.autoLayout,
+      });
+
+      const { graph: normalizedGraph, restoredExcelRowCounts } = restoreWorkflowGraphFromActive(
+        patchResult.graph,
+        baseGraph
+      );
+      const validatedGraph = WorkflowGraphSchema.parse(normalizedGraph);
+
+      const nextName = parsed.name ?? baseName;
+      const nextDescription = parsed.description ?? baseDescription;
+      const nextDefaultEnv = parsed.defaultEnv ?? baseDefaultEnv;
+      const aiSummary = (parsed.aiSummary ?? parsed.changeSummary ?? '').trim();
+
+      const draft = await submitWorkflowChangeDraft(ctx, {
+        workflowId: parsed.workflowId,
+        draftId: parsed.draftId,
+        name: nextName,
+        description: nextDescription,
+        defaultEnv: nextDefaultEnv,
+        graph: validatedGraph,
+        aiSummary: aiSummary || 'Surgical workflow patch by AI Agent via MCP',
+        createdBy: 'mcp-agent',
+        actorType: 'agent',
+      });
+
+      return {
+        id: parsed.workflowId,
+        draftId: draft.id,
+        draftRevision: draft.draftRevision,
+        baseVersionNumber: draft.baseVersionNumber,
+        status: draft.status,
+        reviewStatus: draft.status,
+        name: nextName,
+        projectId: existing.projectId ?? null,
+        aiSummary: draft.aiSummary,
+        activeWorkflowModified: false,
+        patchSummary: {
+          addedNodeIds: patchResult.addedNodeIds,
+          updatedNodeIds: patchResult.updatedNodeIds,
+          removedNodeIds: patchResult.removedNodeIds,
+          addedEdgeIds: patchResult.addedEdgeIds,
+          updatedEdgeIds: patchResult.updatedEdgeIds,
+          removedEdgeIds: patchResult.removedEdgeIds,
+          removedDanglingEdgeIds: patchResult.removedDanglingEdgeIds,
+          totalNodes: validatedGraph.nodes.length,
+          totalEdges: validatedGraph.edges.length,
+        },
+        envChange: draft.diff?.envChange,
+        riskAlerts: draft.diff?.riskAlerts ?? [],
+        ...(Object.keys(restoredExcelRowCounts).length > 0
+          ? { preservedExcelRowCounts: restoredExcelRowCounts }
+          : {}),
+        message: `Surgical patch saved to Change Draft "${draft.id}" (rev #${draft.draftRevision}, active workflow unmodified). Test on DEV via run_workflow_dev(workflowId="${parsed.workflowId}", draftId="${draft.id}").`,
       };
     }
 
@@ -2204,6 +2244,16 @@ async function executeMcpTool(
         };
       }
 
+      const inspectNodeIds = Array.isArray(args.inspectNodeIds)
+        ? Array.from(
+            new Set(
+              args.inspectNodeIds
+                .map((x) => (typeof x === 'string' ? x.trim() : ''))
+                .filter(Boolean)
+            )
+          ).slice(0, 10)
+        : undefined;
+
       const waited = await waitForExecutionProgress(ctx, summary.id, {
         timeoutMs: 60_000,
         forbidProd: true,
@@ -2216,6 +2266,7 @@ async function executeMcpTool(
           mode === 'run_to_node' && typeof args.targetNodeId === 'string'
             ? args.targetNodeId
             : undefined,
+        inspectNodeIds,
         includeNodeOutputs: false,
         slimNodeRuns: true,
         // Avoid duplicating failed items in BOTH execution.itemLogs and failureSummary.groups[].sampleItems
@@ -2251,6 +2302,8 @@ async function executeMcpTool(
         mode === 'run_to_node' && typeof args.targetNodeId === 'string' && args.targetNodeId.trim()
           ? args.targetNodeId.trim()
           : null;
+      const inspectedListText =
+        inspectNodeIds && inspectNodeIds.length > 0 ? inspectNodeIds.join(', ') : null;
       return {
         execution: detail ?? summary,
         ...(hasFailures
@@ -2258,7 +2311,9 @@ async function executeMcpTool(
           : {
               hint: targetNodeForHint
                 ? `Execution completed with 0 failures; target node "${targetNodeForHint}" output is included above (other node outputs and itemLogs omitted). Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect other nodes.`
-                : `Execution completed with 0 failures; node outputs and itemLogs omitted. Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect details.`,
+                : inspectedListText
+                  ? `Execution completed with 0 failures; inspected node outputs (${inspectedListText}) are included above (other node outputs and itemLogs omitted). Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") for other details.`
+                  : `Execution completed with 0 failures; node outputs and itemLogs omitted. Call get_execution_detail(executionId="${summary.id}", nodeId="<id>" | itemFilter="sample") to inspect details.`,
             }),
       };
     }
@@ -2271,6 +2326,11 @@ async function executeMcpTool(
       if (rawFilter !== undefined && !ALLOWED_FILTERS.includes(rawFilter as McpExecutionItemFilter)) {
         throw new Error(`Invalid itemFilter "${rawFilter}". Allowed: ${ALLOWED_FILTERS.join(', ')}`);
       }
+      const rawItemView = typeof args.itemView === 'string' ? args.itemView.trim() : undefined;
+      if (rawItemView !== undefined && rawItemView !== 'summary' && rawItemView !== 'full') {
+        throw new Error(`Invalid itemView "${rawItemView}". Allowed: summary, full`);
+      }
+      const itemView: McpExecutionItemView = rawItemView === 'summary' ? 'summary' : 'full';
       const itemLimit =
         typeof args.itemLimit === 'number' && Number.isFinite(args.itemLimit)
           ? Math.floor(args.itemLimit)
@@ -2301,6 +2361,7 @@ async function executeMcpTool(
         slimNodeRuns: isItemPaginationMode,
         singleNodeOnly: Boolean(requestedNodeId),
         itemFilter: effectiveItemFilter,
+        itemView,
         itemLimit,
         itemOffset,
       });
@@ -2635,22 +2696,44 @@ async function executeMcpTool(
     }
 
     case 'get_wiki_page': {
-      const id = String(args.id ?? '').trim();
-      if (!id) throw new Error('id is required');
       const includeUsages = args.includeUsages === true;
-      const page = await getWikiPageById(ctx, id, { includeUsages });
-      if (!page) throw new Error(`Wiki page "${id}" not found`);
-      if (includeUsages && Array.isArray(page.usages) && page.usages.length > 15) {
-        return {
-          page: {
+      const capPageUsages = (page: NonNullable<Awaited<ReturnType<typeof getWikiPageById>>>) => {
+        if (includeUsages && Array.isArray(page.usages) && page.usages.length > 15) {
+          return {
             ...page,
             usages: page.usages.slice(0, 15),
             totalUsages: page.usages.length,
             usagesTruncated: true,
-          },
+          };
+        }
+        return page;
+      };
+
+      if (Array.isArray(args.ids)) {
+        const requestedIds = Array.from(
+          new Set(args.ids.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean))
+        );
+        if (requestedIds.length === 0) throw new Error('ids must contain at least one wiki page id');
+        if (requestedIds.length > 10) throw new Error('get_wiki_page accepts at most 10 ids per batch');
+        const pages = [];
+        const missingIds: string[] = [];
+        for (const pid of requestedIds) {
+          const p = await getWikiPageById(ctx, pid, { includeUsages });
+          if (p) pages.push(capPageUsages(p));
+          else missingIds.push(pid);
+        }
+        return {
+          pages,
+          count: pages.length,
+          ...(missingIds.length > 0 ? { missingIds } : {}),
         };
       }
-      return { page };
+
+      const id = String(args.id ?? '').trim();
+      if (!id) throw new Error('id or ids is required');
+      const page = await getWikiPageById(ctx, id, { includeUsages });
+      if (!page) throw new Error(`Wiki page "${id}" not found`);
+      return { page: capPageUsages(page) };
     }
 
     case 'list_handbook_pages': {
@@ -2660,6 +2743,28 @@ async function executeMcpTool(
     }
 
     case 'get_handbook_page': {
+      if (Array.isArray(args.ids)) {
+        const requestedIds = Array.from(
+          new Set(args.ids.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean))
+        );
+        if (requestedIds.length === 0) throw new Error('ids must contain at least one handbook page id');
+        if (requestedIds.length > 10) throw new Error('get_handbook_page accepts at most 10 ids per batch');
+        const pages = [];
+        const missingIds: string[] = [];
+        for (const pid of requestedIds) {
+          const p = getHandbookPage(pid);
+          if (p) pages.push({ id: p.id, title: p.title, markdown: p.markdown });
+          else missingIds.push(pid);
+        }
+        return {
+          pages,
+          count: pages.length,
+          ...(missingIds.length > 0
+            ? { missingIds, validIds: listHandbookPages().map((p) => p.id) }
+            : {}),
+        };
+      }
+
       const id = String(args.id ?? '').trim();
       const page = id ? getHandbookPage(id) : null;
       if (!page) {
@@ -3033,7 +3138,7 @@ export function registerMcpRoutes(app: FastifyInstance, ctx: DbContext) {
           version: '1.0.0',
         },
         instructions:
-          'API Ops Flow MCP Server: 1) Call get_handbook_page(\'nodes/reference\') for exact node config & output schemas instead of inspecting old workflows. 2) Browse API Wiki (list_wiki_shelves, search_wiki_pages, get_wiki_page) and discover DEV/UAT API & DB schemas BEFORE building workflows; contribute discoveries via create_or_update_wiki_page. 3) Call get_handbook_page(\'sdk/overview\') before writing JS Code nodes and prefer global sdk.* over hand-written helpers (Python has no sdk yet). 4) Author reusable Custom Nodes & Workflow drafts with node.data.note and self-test on DEV/UAT (all drafts require human approval before PROD).',
+          'API Ops Flow MCP: 1) Start with get_workspace_context() for connections, API Wiki shelves+pages, and Handbook index in 1 call. 2) Batch-read get_handbook_page({ids:[\'nodes/reference\',\'sdk/cheatsheet\']}) (or get_handbook_page(\'sdk/overview\') for rules) + get_wiki_page({ids:[...]}) in parallel before authoring; prefer global sdk.* in JS Code nodes (Python has no sdk yet). 3) Author with create_or_update_workflow_draft (omit node.position & edge.id for backend auto-layout) and fix surgically with patch_workflow_draft. 4) Self-test on DEV/UAT with run_workflow_dev({inspectNodeIds:[...]}) to run & verify outputs + Code logs[] in 1 turn (PROD requires human approval).',
       };
       const initText = JSON.stringify(initResult);
       const { sanitizedJson: reqJson, originalChars: reqChars } = sanitizeMcpArgsForAudit(

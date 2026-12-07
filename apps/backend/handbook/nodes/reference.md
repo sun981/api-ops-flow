@@ -1,8 +1,9 @@
 # Workflow Nodes: Config & Output Reference
 
-Compact schema reference for authoring workflow graphs via `create_or_update_workflow_draft`. Every node has shape `{ id, type, position: { x, y }, data: { label, note?, config } }`, and every edge has `{ id, source, target, sourceHandle?, targetHandle? }`.
+Compact schema reference for authoring workflow graphs via `create_or_update_workflow_draft` or surgical edits via `patch_workflow_draft`. Every node has shape `{ id, type, position?: { x, y }, data: { label, note?, config } }`, and every edge has `{ id?, source, target, sourceHandle?, targetHandle? }` (`position` and `edge.id` are optional — omitted coordinates are auto-laid out cleanly and omitted edge IDs are auto-generated).
 
 > **Expressions:** `{{input}}` (upstream flow), `{{loop.item}}` (immutable current loop item), `{{nodeId.field}}` (specific upstream node), and pipe filters like `{{input.email | trim | lower}}`.
+> **Code SDK:** Read `sdk/cheatsheet` for all 36 `sdk.*` signatures in one page (`sdk/<ns>` for examples).
 
 ---
 

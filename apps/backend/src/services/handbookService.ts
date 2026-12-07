@@ -82,6 +82,21 @@ export function renderSdkDirective(id: string): string | null {
   return entry ? renderFunction(entry) : null;
 }
 
+function oneLineSdkSummary(description: string): string {
+  const clean = description.replace(/\s+/g, ' ').trim();
+  // Take first sentence (do not split on abbreviations like "incl.", "e.g.", or Thai "น.")
+  const sentence = clean.split(/(?<!\bincl)(?<!\be\.g)(?<!น)\.\s+/)[0].replace(/\.$/, '');
+  const noParens =
+    sentence.length > 48
+      ? sentence.replace(/\s*\([^)]*\)/g, '').replace(/\s+/g, ' ').trim()
+      : sentence;
+  const candidate = noParens.length <= 48 ? noParens : noParens.split(/;\s+/)[0];
+  if (candidate.length <= 48) return candidate;
+  const cut = candidate.slice(0, 47);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp > 24 ? cut.slice(0, sp) : cut).replace(/[,:(\s-]+$/, '')}…`;
+}
+
 // ---------- Generated SDK pages ----------
 
 function generatedSdkPages(): HandbookPage[] {
@@ -95,7 +110,7 @@ function generatedSdkPages(): HandbookPage[] {
     markdown: [
       '# Code SDK Overview',
       '',
-      `JavaScript Code nodes have a built-in \`sdk\` global (version ${SDK_VERSION}) with helpers for cleaning strings, parsing numbers, casting values, reading messy dates and reshaping arrays/objects. No import is needed: write \`sdk.date.parse(value)\`.`,
+      `JavaScript Code nodes have a built-in \`sdk\` global (version ${SDK_VERSION}) with helpers for cleaning strings, parsing numbers, casting values, reading messy dates and reshaping arrays/objects. No import is needed: write \`sdk.date.parse(value)\`. For a single-page summary of all ${SDK_MANIFEST.length} signatures, read \`sdk/cheatsheet\`.`,
       '',
       '## Rules',
       '',
@@ -128,12 +143,34 @@ function generatedSdkPages(): HandbookPage[] {
     ].join('\n'),
   };
 
+  const cheatsheetLines: string[] = [
+    '# Code SDK Cheatsheet',
+    '',
+    `JS-only \`sdk\` (v${SDK_VERSION}, ${SDK_MANIFEST.length} fns); bad data returns \`null\`. Dates default to ${SDK_DEFAULT_TZ}; years ≥2400 = BE (−543); 2-digit years need \`{ twoDigitYear: 'BE'|'CE' }\`; Excel serials & Thai digits/฿/บาท supported. Examples: \`sdk/<ns>\`.`,
+  ];
+  for (const ns of SDK_NAMESPACES) {
+    cheatsheetLines.push('', `## sdk.${ns}`);
+    for (const e of SDK_MANIFEST.filter((entry) => entry.ns === ns)) {
+      cheatsheetLines.push(`- \`${e.signature}\` — ${oneLineSdkSummary(e.description)}`);
+    }
+  }
+
+  const cheatsheet: HandbookPage = {
+    id: 'sdk/cheatsheet',
+    group: SDK_GROUP,
+    title: 'Code SDK Cheatsheet',
+    tags: ['sdk', 'cheatsheet', 'code', 'javascript'],
+    order: 1,
+    generated: true,
+    markdown: cheatsheetLines.join('\n'),
+  };
+
   const nsPages = SDK_NAMESPACES.map<HandbookPage>((ns, i) => ({
     id: `sdk/${ns}`,
     group: SDK_GROUP,
     title: `sdk.${ns}: ${NAMESPACE_TITLES[ns]}`,
     tags: ['sdk', ns],
-    order: i + 1,
+    order: i + 2,
     generated: true,
     markdown: [
       `# sdk.${ns}: ${NAMESPACE_TITLES[ns]}`,
@@ -144,7 +181,7 @@ function generatedSdkPages(): HandbookPage[] {
     ].join('\n'),
   }));
 
-  return [overview, ...nsPages];
+  return [overview, cheatsheet, ...nsPages];
 }
 
 // ---------- Markdown pages ----------
