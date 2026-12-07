@@ -1,9 +1,7 @@
-import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { and, asc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
-  analyzeLoopScopes,
   applyFieldMappings,
   applyMultiTableFieldMappings,
   buildExecutionFailureSummary,
@@ -31,7 +29,6 @@ import {
   resolveCodeInputs,
   resolveExpressionValue,
   resolveJsonTemplate,
-  resolveNodeNumbers,
   resolveTemplatePreservingType,
   resolveTemplateString,
   sanitizeSqlAlias,
@@ -40,21 +37,15 @@ import {
   SwitchConfigSchema,
   WaitConfigSchema,
   type ActiveExecutionSnapshot,
-  type ActiveTasksStreamEvent,
   type CustomNodeDefinition,
   type DbDialect,
   type DbOperationConfig,
   type DbOperationType,
   type EnvType,
   type ExecutionDetail,
-  type ExecutionDetailViewOptions,
   type ExecutionFailureSummary,
   type ExecutionItemLog,
-  type ExecutionItemLogPage,
-  type ExecutionItemLogPageQuery,
-  type ExecutionItemPatch,
   type ExecutionMode,
-  type ExecutionNodeRun,
   type ExecutionStepLog,
   type ExecutionStreamEvent,
   type ExecutionSummary,
@@ -68,13 +59,7 @@ import {
   type WorkflowNode,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import {
-  customNodes as customNodesTable,
-  executionItemLogs,
-  executionNodeRuns,
-  executions,
-  workflows,
-} from '../db/schema.js';
+import { customNodes as customNodesTable, workflows } from '../db/schema.js';
 import {
   buildFullUrl,
   resolveConnectionForExecution,
@@ -95,369 +80,88 @@ import {
   readUploadedFile,
 } from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
-import { getPatchedItemLogIds, listPatchesByExecutionId } from '../services/executionPatchService.js';
+import { getPatchedItemLogIds } from '../services/executionPatchService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
+import { runRegistry } from './runRegistry.js';
+import {
+  getActiveRiskNodeIds,
+  partitionIncomingEdges,
+  planCompositeSubGraph,
+  planLoopBodyGraph,
+  planWorkflowExecutionGraph,
+} from './graphPlanner.js';
+import {
+  collectAncestorExecutionIds,
+  getExecutionDetail,
+  getExecutionItemLogRowById,
+  getExecutionRow,
+  insertExecutionRecord,
+  insertItemLog,
+  insertNodeRun,
+  listExecutionItemLogRowsByExecutionIds,
+  loadResumeAncestorContext,
+  loadRetryParentContext,
+  safeJsonStringify,
+  updateExecutionRecord,
+  updateNodeRun,
+} from './executionStore.js';
 
-export type PauseResumeDecision =
-  | { action: 'resume'; retryFailed: boolean }
-  | { action: 'stop' };
-
-interface ActiveRunHandle {
-  emitter: EventEmitter;
-  abortController: AbortController;
-  /** SSE replay buffer (event index = SSE id). Emptied EVENTS_RELEASE_AFTER_FINISH_MS after finish. */
-  events: ExecutionStreamEvent[];
-  /** True once `events` was dropped after finish; late subscribers get only the terminal summary. */
-  eventsReleased: boolean;
-  finished: boolean;
-  paused: boolean;
-  pauseReason: string | null;
-  pauseResolve: ((decision: PauseResumeDecision) => void) | null;
-  pauseTimer: ReturnType<typeof setTimeout> | null;
-  snapshot: ActiveExecutionSnapshot;
-  itemLoggedCount: number;
-  itemSuccessCount: number;
-  itemFailedCount: number;
-  lastBroadcastMs: number;
-  throttleTimer: ReturnType<typeof setTimeout> | null;
-  cleanupTimer: ReturnType<typeof setTimeout> | null;
-  releaseEventsTimer: ReturnType<typeof setTimeout> | null;
-}
-
-/**
- * How long a finished run keeps its full SSE replay buffer. The buffer holds every item:logged event
- * (full request/response bodies) plus full node outputs, i.e. ~5 KB per bulk row. Clients reconnect
- * with exponential backoff capped at 10s, so 30s covers a reconnect around finish; after that a
- * subscriber gets only `execution:finished` and loads details from the DB like any past run.
- */
-const EVENTS_RELEASE_AFTER_FINISH_MS = 30 * 1000;
-/** How long a finished run stays in the Current Tasks "recent" list (snapshot only). */
-const FINISHED_TASK_RETENTION_MS = 5 * 60 * 1000;
-
-function cloneSnapshot(s: ActiveExecutionSnapshot): ActiveExecutionSnapshot {
-  return {
-    ...s,
-    execution: { ...s.execution },
-  };
-}
-
-class RunRegistry {
-  private runs = new Map<string, ActiveRunHandle>();
-  private globalEmitter = new EventEmitter();
-
-  constructor() {
-    this.globalEmitter.setMaxListeners(100);
-  }
-
-  create(summary: ExecutionSummary): ActiveRunHandle {
-    const now = new Date().toISOString();
-    const handle: ActiveRunHandle = {
-      emitter: new EventEmitter(),
-      abortController: new AbortController(),
-      events: [],
-      eventsReleased: false,
-      finished: false,
-      paused: false,
-      pauseReason: null,
-      pauseResolve: null,
-      pauseTimer: null,
-      snapshot: {
-        execution: { ...summary },
-        currentNodeId: null,
-        currentNodeLabel: null,
-        currentRowText: null,
-        currentDataPreview: null,
-        completedItems: 0,
-        totalItems: summary.totalItems,
-        successCount: summary.successCount,
-        failedCount: summary.failedCount,
-        updatedAt: now,
-      },
-      itemLoggedCount: 0,
-      itemSuccessCount: 0,
-      itemFailedCount: 0,
-      lastBroadcastMs: 0,
-      throttleTimer: null,
-      cleanupTimer: null,
-      releaseEventsTimer: null,
-    };
-    handle.emitter.setMaxListeners(50);
-    this.runs.set(summary.id, handle);
-    return handle;
-  }
-
-  private broadcastUpsert(handle: ActiveRunHandle, immediate: boolean): void {
-    const nowMs = Date.now();
-    const minIntervalMs = 100;
-
-    if (immediate || nowMs - handle.lastBroadcastMs >= minIntervalMs) {
-      if (handle.throttleTimer) {
-        clearTimeout(handle.throttleTimer);
-        handle.throttleTimer = null;
-      }
-      handle.lastBroadcastMs = nowMs;
-      this.globalEmitter.emit('global', {
-        type: 'active:upsert',
-        task: cloneSnapshot(handle.snapshot),
-      } satisfies ActiveTasksStreamEvent);
-      return;
-    }
-
-    if (!handle.throttleTimer) {
-      const waitMs = Math.max(10, minIntervalMs - (nowMs - handle.lastBroadcastMs));
-      handle.throttleTimer = setTimeout(() => {
-        handle.throttleTimer = null;
-        handle.lastBroadcastMs = Date.now();
-        this.globalEmitter.emit('global', {
-          type: 'active:upsert',
-          task: cloneSnapshot(handle.snapshot),
-        } satisfies ActiveTasksStreamEvent);
-      }, waitMs);
-      handle.throttleTimer.unref?.();
-    }
-  }
-
-  emit(executionId: string, event: ExecutionStreamEvent): void {
-    const handle = this.runs.get(executionId);
-    if (!handle) return;
-    handle.events.push(event);
-    handle.emitter.emit('event', event);
-
-    const now = new Date().toISOString();
-    const snap = handle.snapshot;
-    let immediate = false;
-
-    switch (event.type) {
-      case 'execution:started':
-        snap.execution = { ...event.execution };
-        snap.totalItems = event.execution.totalItems;
-        snap.successCount = event.execution.successCount;
-        snap.failedCount = event.execution.failedCount;
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-      case 'node:started':
-        snap.currentNodeId = event.nodeId;
-        snap.currentNodeLabel = event.nodeLabel;
-        snap.currentRowText = null;
-        snap.currentDataPreview = null;
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-      case 'node:completed':
-        if (snap.currentNodeId === event.nodeId) {
-          snap.currentDataPreview = event.dataPreview ?? `${event.itemCount} item(s)`;
-        }
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-      case 'loop:node_step':
-        snap.currentNodeId = event.nodeId;
-        snap.currentNodeLabel = event.nodeLabel;
-        snap.currentRowText = event.iterationPath || `Row ${event.itemIndex + 1}/${event.total}`;
-        snap.currentDataPreview = event.dataPreview ?? null;
-        if ((event.loopDepth ?? 0) === 0) {
-          snap.totalItems = Math.max(snap.totalItems, event.total);
-          snap.execution.totalItems = snap.totalItems;
-        }
-        snap.updatedAt = now;
-        break;
-      case 'loop:progress':
-        if ((event.loopDepth ?? 0) === 0) {
-          handle.itemSuccessCount = event.successCount;
-          handle.itemFailedCount = event.failedCount;
-          snap.completedItems = Math.max(snap.completedItems, event.completed);
-          snap.totalItems = Math.max(
-            snap.totalItems,
-            event.total,
-            event.successCount + event.failedCount
-          );
-          snap.successCount = event.successCount;
-          snap.failedCount = event.failedCount;
-          snap.execution.totalItems = snap.totalItems;
-          snap.execution.successCount = snap.successCount;
-          snap.execution.failedCount = snap.failedCount;
-        }
-        snap.updatedAt = now;
-        break;
-      case 'item:logged':
-        if (
-          (event.loopDepth ?? 0) === 0 &&
-          (event.item.status === 'success' || event.item.status === 'failed')
-        ) {
-          handle.itemLoggedCount += 1;
-          if (event.item.status === 'success') handle.itemSuccessCount += 1;
-          else if (event.item.status === 'failed') handle.itemFailedCount += 1;
-          snap.completedItems = Math.max(snap.completedItems, handle.itemLoggedCount);
-          snap.totalItems = Math.max(snap.totalItems, handle.itemLoggedCount);
-          snap.successCount = Math.max(snap.successCount, handle.itemSuccessCount);
-          snap.failedCount = Math.max(snap.failedCount, handle.itemFailedCount);
-          snap.execution.totalItems = snap.totalItems;
-          snap.execution.successCount = snap.successCount;
-          snap.execution.failedCount = snap.failedCount;
-        }
-        snap.updatedAt = now;
-        break;
-      case 'execution:paused':
-        handle.paused = true;
-        handle.pauseReason = event.reason;
-        snap.execution = { ...event.execution };
-        snap.totalItems = event.execution.totalItems;
-        snap.successCount = event.execution.successCount;
-        snap.failedCount = event.execution.failedCount;
-        snap.currentDataPreview = event.reason;
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-      case 'execution:resumed':
-        handle.paused = false;
-        handle.pauseReason = null;
-        snap.execution = { ...event.execution };
-        snap.currentDataPreview = event.retryFailed
-          ? 'Resumed (retrying failed rows)'
-          : 'Resumed (continuing remaining rows)';
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-      case 'execution:finished':
-        handle.finished = true;
-        handle.paused = false;
-        handle.pauseReason = null;
-        if (handle.pauseTimer) {
-          clearTimeout(handle.pauseTimer);
-          handle.pauseTimer = null;
-        }
-        snap.execution = { ...event.execution };
-        snap.totalItems = event.execution.totalItems;
-        snap.successCount = event.execution.successCount;
-        snap.failedCount = event.execution.failedCount;
-        snap.completedItems = Math.max(
-          snap.completedItems,
-          event.execution.successCount + event.execution.failedCount
-        );
-        snap.updatedAt = now;
-        immediate = true;
-        break;
-    }
-
-    this.broadcastUpsert(handle, immediate);
-
-    if (event.type === 'execution:finished') {
-      if (handle.releaseEventsTimer) clearTimeout(handle.releaseEventsTimer);
-      handle.releaseEventsTimer = setTimeout(() => {
-        handle.releaseEventsTimer = null;
-        handle.events = [];
-        handle.eventsReleased = true;
-      }, EVENTS_RELEASE_AFTER_FINISH_MS);
-      handle.releaseEventsTimer.unref?.();
-
-      if (handle.cleanupTimer) clearTimeout(handle.cleanupTimer);
-      handle.cleanupTimer = setTimeout(() => {
-        if (handle.throttleTimer) {
-          clearTimeout(handle.throttleTimer);
-          handle.throttleTimer = null;
-        }
-        if (handle.releaseEventsTimer) {
-          clearTimeout(handle.releaseEventsTimer);
-          handle.releaseEventsTimer = null;
-        }
-        handle.events = [];
-        handle.eventsReleased = true;
-        this.runs.delete(executionId);
-        this.globalEmitter.emit('global', {
-          type: 'active:removed',
-          executionId,
-        } satisfies ActiveTasksStreamEvent);
-      }, FINISHED_TASK_RETENTION_MS);
-      handle.cleanupTimer.unref?.();
-    }
-  }
-
-  get(executionId: string): ActiveRunHandle | undefined {
-    return this.runs.get(executionId);
-  }
-
-  getSnapshot(executionId: string): ActiveExecutionSnapshot | undefined {
-    const handle = this.runs.get(executionId);
-    return handle ? cloneSnapshot(handle.snapshot) : undefined;
-  }
-
-  listTasks(): { active: ActiveExecutionSnapshot[]; recent: ActiveExecutionSnapshot[] } {
-    const active: ActiveExecutionSnapshot[] = [];
-    const recent: ActiveExecutionSnapshot[] = [];
-    for (const handle of this.runs.values()) {
-      const snap = cloneSnapshot(handle.snapshot);
-      if (handle.finished) recent.push(snap);
-      else active.push(snap);
-    }
-    active.sort((a, b) => b.execution.startedAt.localeCompare(a.execution.startedAt));
-    recent.sort((a, b) =>
-      (b.execution.finishedAt ?? b.updatedAt).localeCompare(a.execution.finishedAt ?? a.updatedAt)
-    );
-    return { active, recent: recent.slice(0, 20) };
-  }
-
-  subscribeGlobal(listener: (event: ActiveTasksStreamEvent) => void): () => void {
-    this.globalEmitter.on('global', listener);
-    return () => {
-      this.globalEmitter.off('global', listener);
-    };
-  }
-
-  waitForPauseDecision(executionId: string, timeoutMs = 30 * 60 * 1000): Promise<PauseResumeDecision> {
-    const handle = this.runs.get(executionId);
-    if (!handle || handle.finished || handle.abortController.signal.aborted) {
-      return Promise.resolve({ action: 'stop' });
-    }
-    return new Promise<PauseResumeDecision>((resolve) => {
-      let settled = false;
-      const finish = (decision: PauseResumeDecision) => {
-        if (settled) return;
-        settled = true;
-        if (handle.pauseTimer) {
-          clearTimeout(handle.pauseTimer);
-          handle.pauseTimer = null;
-        }
-        handle.pauseResolve = null;
-        resolve(decision);
-      };
-      handle.pauseResolve = finish;
-      const safeTimeout = Math.max(100, Math.min(24 * 60 * 60 * 1000, timeoutMs));
-      handle.pauseTimer = setTimeout(() => {
-        handle.abortController.abort();
-        finish({ action: 'stop' });
-      }, safeTimeout);
-      handle.pauseTimer.unref?.();
-    });
-  }
-
-  resume(executionId: string, options?: { retryFailed?: boolean }): boolean {
-    const handle = this.runs.get(executionId);
-    if (!handle || handle.finished || !handle.paused || !handle.pauseResolve) {
-      return false;
-    }
-    const resolve = handle.pauseResolve;
-    handle.paused = false;
-    handle.pauseReason = null;
-    resolve({ action: 'resume', retryFailed: options?.retryFailed !== false });
-    return true;
-  }
-
-  stop(executionId: string): boolean {
-    const handle = this.runs.get(executionId);
-    if (!handle || handle.finished) return false;
-    handle.abortController.abort();
-    if (handle.pauseResolve) {
-      const resolve = handle.pauseResolve;
-      handle.paused = false;
-      handle.pauseReason = null;
-      resolve({ action: 'stop' });
-    }
-    return true;
-  }
-}
-
-export const runRegistry = new RunRegistry();
+export {
+  EVENTS_RELEASE_AFTER_FINISH_MS,
+  FINISHED_TASK_RETENTION_MS,
+  RunRegistry,
+  runRegistry,
+  type ActiveRunHandle,
+  type PauseResumeDecision,
+  type RunRegistryOptions,
+} from './runRegistry.js';
+export {
+  buildDuplicateLabelHelper,
+  extractExecutableGraph,
+  getActiveRiskNodeIds,
+  getUpstreamAncestors,
+  partitionIncomingEdges,
+  planCompositeSubGraph,
+  planLoopBodyGraph,
+  planWorkflowExecutionGraph,
+  topologicalOrder,
+  type CompositeSubGraphPlan,
+  type DuplicateLabelHelper,
+  type LoopBodyPlan,
+  type WorkflowExecutionPlan,
+} from './graphPlanner.js';
+export {
+  collectAncestorExecutionIds,
+  getExecutionDetail,
+  getExecutionFailureSummary,
+  getExecutionItemLogRowById,
+  getExecutionRow,
+  getExecutionSummary,
+  insertExecutionRecord,
+  insertItemLog,
+  insertNodeRun,
+  ITEM_LOG_PAGE_DEFAULT_LIMIT,
+  ITEM_LOG_PAGE_MAX_LIMIT,
+  listExecutionItemLogRowsByExecutionIds,
+  listExecutionItemLogs,
+  listExecutionNodeRunRows,
+  listExecutions,
+  loadResumeAncestorContext,
+  loadRetryParentContext,
+  rowToExecutionItemLog,
+  rowToExecutionNodeRun,
+  rowToExecutionSummary,
+  safeJsonStringify,
+  updateExecutionRecord,
+  updateNodeRun,
+  type ExecutionItemLogRow,
+  type ExecutionNodeRunRow,
+  type ExecutionRow,
+  type InsertNodeRunInput,
+  type ListExecutionsQuery,
+  type UpdateExecutionPatch,
+  type UpdateNodeRunPatch,
+} from './executionStore.js';
 
 export interface StartExecutionParams {
   workflowId: string;
@@ -540,14 +244,6 @@ interface ItemInputEntry {
   priorSteps?: ExecutionStepLog[];
 }
 
-function safeJsonStringify(val: unknown): string {
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
-}
-
 function summarizeDataPreview(val: unknown): string {
   if (val === null || val === undefined) return '';
   if (typeof val === 'string') return val.slice(0, 60);
@@ -623,62 +319,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function getUpstreamAncestors(graph: WorkflowGraph, targetNodeId: string): Set<string> {
-  const included = new Set<string>([targetNodeId]);
-  const queue = [targetNodeId];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    for (const edge of graph.edges) {
-      if (edge.target === curr && !included.has(edge.source)) {
-        included.add(edge.source);
-        queue.push(edge.source);
-      }
-    }
-  }
-  return included;
-}
-
-function topologicalOrder(nodes: WorkflowNode[], edges: WorkflowGraph['edges']): WorkflowNode[] {
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const inDegree = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-
-  for (const n of nodes) {
-    inDegree.set(n.id, 0);
-    adj.set(n.id, []);
-  }
-
-  for (const e of edges) {
-    if (nodeMap.has(e.source) && nodeMap.has(e.target) && e.source !== e.target) {
-      adj.get(e.source)!.push(e.target);
-      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
-    }
-  }
-
-  const queue: string[] = [];
-  for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
-  }
-
-  const ordered: WorkflowNode[] = [];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    const node = nodeMap.get(id);
-    if (node) ordered.push(node);
-    for (const next of adj.get(id) ?? []) {
-      const nextDeg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, nextDeg);
-      if (nextDeg === 0) queue.push(next);
-    }
-  }
-
-  // Fallback for any disconnected/cyclic remnants
-  for (const n of nodes) {
-    if (!ordered.some((o) => o.id === n.id)) ordered.push(n);
-  }
-  return ordered;
-}
-
 export interface ProdRiskAction {
   nodeId: string;
   label: string;
@@ -694,13 +334,7 @@ export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targe
       estimatedRows: 0,
     };
   }
-  let activeIds = new Set(
-    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
-  );
-  if (mode === 'run_to_node' && targetNodeId) {
-    const ancestors = getUpstreamAncestors(graph, targetNodeId);
-    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
-  }
+  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
 
   const mutatingActions: ProdRiskAction[] = [];
   for (const n of graph.nodes) {
@@ -763,13 +397,7 @@ export async function inspectProdRiskDeep(
   const base = inspectProdRisk(graph, mode, targetNodeId);
   if (mode === 'dry_run') return base;
 
-  let activeIds = new Set(
-    graph.nodes.filter((n) => n.type !== 'sticky_note' && !n.data.disabled).map((n) => n.id)
-  );
-  if (mode === 'run_to_node' && targetNodeId) {
-    const ancestors = getUpstreamAncestors(graph, targetNodeId);
-    activeIds = new Set(Array.from(ancestors).filter((id) => activeIds.has(id)));
-  }
+  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
 
   const actions: ProdRiskAction[] = [...base.mutatingActions];
 
@@ -889,11 +517,7 @@ export async function startWorkflowExecution(
     if (!parentId) {
       throw new Error(`parentExecutionId is required when mode is "${params.mode}"`);
     }
-    const parentExec = await ctx.db
-      .select()
-      .from(executions)
-      .where(eq(executions.id, parentId))
-      .get();
+    const parentExec = await getExecutionRow(ctx, parentId);
     if (!parentExec) {
       throw new Error(`Parent execution "${parentId}" not found`);
     }
@@ -969,29 +593,7 @@ export async function startWorkflowExecution(
     finishedAt: null,
   };
 
-  await ctx.db
-    .insert(executions)
-    .values({
-      id: summary.id,
-      workflowId: summary.workflowId,
-      workflowName: summary.workflowName,
-      env: summary.env,
-      mode: summary.mode,
-      targetNodeId: summary.targetNodeId,
-      parentExecutionId: summary.parentExecutionId,
-      triggeredBy,
-      triggerType,
-      status: summary.status,
-      totalItems: 0,
-      successCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      exportFileName: null,
-      error: null,
-      startedAt,
-      finishedAt: null,
-    })
-    .run();
+  await insertExecutionRecord(ctx, summary);
 
   const handle = runRegistry.create(summary);
   runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
@@ -1636,64 +1238,6 @@ function dbOutToStepLog(
   };
 }
 
-function buildDuplicateLabelHelper(nodes: WorkflowNode[], edges: WorkflowGraph['edges']) {
-  const labelCounts = new Map<string, number>();
-  const labelById = new Map<string, string>();
-  for (const n of nodes) {
-    labelById.set(n.id, n.data.label);
-    labelCounts.set(n.data.label, (labelCounts.get(n.data.label) ?? 0) + 1);
-  }
-  const duplicateLabels = new Set<string>();
-  for (const [lbl, cnt] of labelCounts.entries()) {
-    if (cnt > 1) duplicateLabels.add(lbl);
-  }
-  const upstreamCache = new Map<string, string[]>();
-  const getNearestUpstreamIds = (targetId: string): string[] => {
-    const cached = upstreamCache.get(targetId);
-    if (cached) return cached;
-    const ordered: string[] = [];
-    const visited = new Set<string>([targetId]);
-    const queue: string[] = [targetId];
-    while (queue.length > 0) {
-      const curr = queue.shift()!;
-      for (const e of edges) {
-        if (e.target === curr && !visited.has(e.source)) {
-          visited.add(e.source);
-          ordered.push(e.source);
-          queue.push(e.source);
-        }
-      }
-    }
-    upstreamCache.set(targetId, ordered);
-    return ordered;
-  };
-  const scopeDollarNode = (
-    targetNodeId: string,
-    baseDollarNode: Record<string, unknown>,
-    outputsByNodeId: Record<string, unknown>
-  ): Record<string, unknown> => {
-    if (duplicateLabels.size === 0) return baseDollarNode;
-    const scoped: Record<string, unknown> = { ...baseDollarNode };
-    const nearestUpstream = getNearestUpstreamIds(targetNodeId);
-    for (const dupLabel of duplicateLabels) {
-      let resolved: unknown = undefined;
-      for (const uid of nearestUpstream) {
-        if (labelById.get(uid) === dupLabel && uid in outputsByNodeId) {
-          resolved = outputsByNodeId[uid];
-          break;
-        }
-      }
-      if (resolved !== undefined) {
-        scoped[dupLabel] = resolved;
-      } else {
-        delete scoped[dupLabel];
-      }
-    }
-    return scoped;
-  };
-  return { duplicateLabels, scopeDollarNode };
-}
-
 const MAX_COMPONENT_DEPTH = 6;
 
 export interface CompositeComponentExecResult {
@@ -1769,22 +1313,13 @@ async function executeCompositeComponentNode(
   const nextVisited = new Set(options.visitedComponentIds);
   nextVisited.add(def.id);
 
-  const subNodes = subGraph.nodes.filter((n) => n.type !== 'sticky_note');
-  const subNodeIds = new Set(subNodes.map((n) => n.id));
-  const subEdges = subGraph.edges.filter(
-    (e) => subNodeIds.has(e.source) && subNodeIds.has(e.target)
-  );
-  const subDupHelper = buildDuplicateLabelHelper(subNodes, subEdges);
-  const subNumMap = resolveNodeNumbers(
-    subNodes.map((n) => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      nodeNumber: n.data.nodeNumber,
-    })),
-    subEdges
-  );
-  const orderedSubNodes = topologicalOrder(subNodes, subEdges);
+  const {
+    subNodes,
+    subEdges,
+    dupHelper: subDupHelper,
+    nodeNumberById: subNumMap,
+    orderedNodes: orderedSubNodes,
+  } = planCompositeSubGraph(subGraph);
 
   const subOutputs: Record<string, unknown> = {};
   const subDollarNode: Record<string, unknown> = {};
@@ -1839,9 +1374,11 @@ async function executeCompositeComponentNode(
     }
     if (subSkipped.has(sNode.id)) continue;
 
-    const incoming = subEdges.filter((e) => e.target === sNode.id);
-    const activeIncoming = incoming.filter(
-      (e) => !subSkipped.has(e.source) && !subDisabledEdges.has(e.id)
+    const { incoming, activeIncoming } = partitionIncomingEdges(
+      subEdges,
+      sNode.id,
+      subSkipped,
+      subDisabledEdges
     );
     if (incoming.length > 0 && activeIncoming.length === 0) {
       subSkipped.add(sNode.id);
@@ -2343,32 +1880,6 @@ export async function testCompositeCustomNode(
   };
 }
 
-async function collectAncestorExecutionIds(
-  ctx: DbContext,
-  startParentId: string,
-  workflowId: string
-): Promise<string[]> {
-  const result: string[] = [];
-  const visited = new Set<string>();
-  let currId: string | null = startParentId;
-  while (currId && !visited.has(currId) && result.length < 50) {
-    visited.add(currId);
-    const row = await ctx.db
-      .select({
-        id: executions.id,
-        workflowId: executions.workflowId,
-        parentExecutionId: executions.parentExecutionId,
-      })
-      .from(executions)
-      .where(eq(executions.id, currId))
-      .get();
-    if (!row || row.workflowId !== workflowId) break;
-    result.push(row.id);
-    currId = row.parentExecutionId;
-  }
-  return result;
-}
-
 interface CollectionCarry {
   output: unknown;
   sourceNodeId: string;
@@ -2402,23 +1913,21 @@ async function executeGraphAsync(
   const topCollectionOutputs = new Map<string, CollectionCarry>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
   const allItemLogs: ExecutionItemLog[] = [];
-  const executableNodes = graph.nodes.filter((n) => n.type !== 'sticky_note');
-  const executableNodeIds = new Set(executableNodes.map((n) => n.id));
-  const executableEdges = graph.edges.filter(
-    (e) => executableNodeIds.has(e.source) && executableNodeIds.has(e.target)
-  );
-  const execGraph: WorkflowGraph = { nodes: executableNodes, edges: executableEdges };
-  const nodeById = new Map(executableNodes.map((n) => [n.id, n]));
-  const graphDupHelper = buildDuplicateLabelHelper(executableNodes, executableEdges);
-  const nodeNumberById = resolveNodeNumbers(
-    executableNodes.map((n) => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      nodeNumber: n.data.nodeNumber,
-    })),
-    executableEdges
-  );
+  const graphPlan = planWorkflowExecutionGraph(graph, {
+    mode: summary.mode,
+    targetNodeId: summary.targetNodeId,
+  });
+  const {
+    executableEdges,
+    execGraph,
+    nodeById,
+    dupHelper: graphDupHelper,
+    nodeNumberById,
+    loopScopeMap,
+    allowedNodeIds,
+    topLevelEdges,
+    orderedTopNodes,
+  } = graphPlan;
 
   const buildTopContext = (flowInput: unknown, targetNodeId?: string): Record<string, unknown> => ({
     ...nodeOutputs,
@@ -2458,114 +1967,19 @@ async function executeGraphAsync(
       (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete')
         ? await collectAncestorExecutionIds(ctx, summary.parentExecutionId, summary.workflowId)
         : [];
-    const parentFailedTopNodeIds = new Set<string>();
-    const ancestorSucceededTopNodeIds = new Set<string>();
-    const savedParentNodeOutputs = new Map<string, unknown>();
+    let parentFailedTopNodeIds = new Set<string>();
+    let ancestorSucceededTopNodeIds = new Set<string>();
+    let savedParentNodeOutputs = new Map<string, unknown>();
 
     if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
-      const [parentNodeRuns, parentItems] = await Promise.all([
-        ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, summary.parentExecutionId))
-          .all(),
-        ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
-          .all(),
-      ]);
-      for (const nr of parentNodeRuns) {
-        if (nr.status === 'failed') parentFailedTopNodeIds.add(nr.nodeId);
-        if (nr.outputJson) {
-          try {
-            savedParentNodeOutputs.set(nr.nodeId, JSON.parse(nr.outputJson));
-          } catch {
-            // ignore malformed JSON
-          }
-        }
-      }
-      for (const it of parentItems) {
-        if (it.status === 'failed') parentFailedTopNodeIds.add(it.loopNodeId);
-      }
+      const retryCtx = await loadRetryParentContext(ctx, summary.parentExecutionId);
+      parentFailedTopNodeIds = retryCtx.parentFailedTopNodeIds;
+      savedParentNodeOutputs = retryCtx.savedParentNodeOutputs;
     } else if (summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
-      const [ancNodeRuns, ancItems] = await Promise.all([
-        ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(inArray(executionNodeRuns.executionId, ancestorExecutionIds))
-          .all(),
-        ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
-          .all(),
-      ]);
-      const itemStatusesByExecNode = new Map<string, Set<string>>();
-      for (const it of ancItems) {
-        const key = `${it.executionId}::${it.loopNodeId}`;
-        const set = itemStatusesByExecNode.get(key) ?? new Set<string>();
-        set.add(it.status);
-        itemStatusesByExecNode.set(key, set);
-      }
-      // Process ancestors newest-first (ancestorExecutionIds[0] is direct parent)
-      for (const ancId of ancestorExecutionIds) {
-        for (const nr of ancNodeRuns) {
-          if (nr.executionId !== ancId) continue;
-          let parsedOut: unknown = undefined;
-          if (nr.outputJson) {
-            try {
-              parsedOut = JSON.parse(nr.outputJson);
-            } catch {
-              // ignore
-            }
-          }
-          if (!savedParentNodeOutputs.has(nr.nodeId) && parsedOut !== undefined) {
-            savedParentNodeOutputs.set(nr.nodeId, parsedOut);
-          }
-          const itemStatuses = itemStatusesByExecNode.get(`${ancId}::${nr.nodeId}`);
-          const hasSuccessItem = Boolean(itemStatuses?.has('success'));
-          const hasBadItem = Boolean(itemStatuses?.has('failed') || itemStatuses?.has('stopped'));
-          const outNotFailed =
-            !parsedOut ||
-            typeof parsedOut !== 'object' ||
-            (parsedOut as { ok?: unknown }).ok !== false;
-          if (
-            hasSuccessItem ||
-            (nr.status === 'success' && !hasBadItem && outNotFailed)
-          ) {
-            ancestorSucceededTopNodeIds.add(nr.nodeId);
-            if (parsedOut !== undefined) {
-              savedParentNodeOutputs.set(nr.nodeId, parsedOut);
-            }
-          }
-        }
-      }
+      const resumeCtx = await loadResumeAncestorContext(ctx, ancestorExecutionIds);
+      ancestorSucceededTopNodeIds = resumeCtx.ancestorSucceededTopNodeIds;
+      savedParentNodeOutputs = resumeCtx.savedParentNodeOutputs;
     }
-    // Analyze Loop scope hierarchy (supports both sequential and nested loops L0 -> L1 -> L2...)
-    const loopScopes = analyzeLoopScopes(
-      executableNodes.map((n) => ({
-        id: n.id,
-        type: n.type,
-        label: n.data.label,
-        config: n.data.config,
-      })),
-      executableEdges
-    );
-    const loopScopeMap = new Map(loopScopes.map((s) => [s.loopNodeId, s]));
-    const allLoopBodyNodeIds = new Set<string>();
-    for (const s of loopScopes) {
-      for (const id of s.bodyNodeIds) {
-        allLoopBodyNodeIds.add(id);
-      }
-    }
-
-    // If run_to_node, compute allowed node set (works both top-level and inside loops!)
-    const allowedNodeIds =
-      summary.mode === 'run_to_node' && summary.targetNodeId
-        ? getUpstreamAncestors(execGraph, summary.targetNodeId)
-        : new Set(executableNodes.map((n) => n.id));
-
     // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
       string,
@@ -2608,11 +2022,9 @@ async function executeGraphAsync(
       let entries: ItemInputEntry[] = [];
 
       if (depth === 0 && summary.mode === 'retry_failed' && summary.parentExecutionId) {
-        const prevLogs = await ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
-          .all();
+        const prevLogs = await listExecutionItemLogRowsByExecutionIds(ctx, [
+          summary.parentExecutionId,
+        ]);
         // Strictly match THIS loopNodeId and take the latest attempt per itemIndex
         // (so items retried & succeeded during an in-place paused run are not re-failed).
         const latestByIndex = new Map<number, (typeof prevLogs)[number]>();
@@ -2666,11 +2078,7 @@ async function executeGraphAsync(
         // Checkpoint Resume: walk full ancestor execution chain and strictly match THIS loopNodeId
         if (depth === 0 && summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
           const [prevLogs, patchedLogIds] = await Promise.all([
-            ctx.db
-              .select()
-              .from(executionItemLogs)
-              .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
-              .all(),
+            listExecutionItemLogRowsByExecutionIds(ctx, ancestorExecutionIds),
             getPatchedItemLogIds(ctx, ancestorExecutionIds),
           ]);
           const successRows = prevLogs.filter(
@@ -2716,11 +2124,7 @@ async function executeGraphAsync(
           const skippedNow = beforeCount - entries.length;
           if (skippedNow > 0) {
             summary.skippedCount += skippedNow;
-            await ctx.db
-              .update(executions)
-              .set({ skippedCount: summary.skippedCount })
-              .where(eq(executions.id, executionId))
-              .run();
+            await updateExecutionRecord(ctx, executionId, { skippedCount: summary.skippedCount });
           }
         }
       }
@@ -2738,25 +2142,10 @@ async function executeGraphAsync(
       // Only depth-0 loops own execution-level totalItems (nested loops report sub-item totals in their own output)
       if (depth === 0) {
         summary.totalItems += entries.length;
-        await ctx.db
-          .update(executions)
-          .set({ totalItems: summary.totalItems })
-          .where(eq(executions.id, executionId))
-          .run();
+        await updateExecutionRecord(ctx, executionId, { totalItems: summary.totalItems });
       }
 
-      const directBodyIds = new Set(scope?.directBodyNodeIds ?? []);
-      const bodyNodes = executableNodes.filter(
-        (n) => directBodyIds.has(n.id) && allowedNodeIds.has(n.id)
-      );
-      const bodyEdges = executableEdges.filter(
-        (e) =>
-          directBodyIds.has(e.source) &&
-          directBodyIds.has(e.target) &&
-          allowedNodeIds.has(e.source) &&
-          allowedNodeIds.has(e.target)
-      );
-      const orderedBodyNodes = topologicalOrder(bodyNodes, bodyEdges);
+      const { bodyEdges, orderedBodyNodes } = planLoopBodyGraph(execGraph, scope, allowedNodeIds);
 
       const collectedResults: unknown[] = [];
       let completed = 0;
@@ -2863,10 +2252,8 @@ async function executeGraphAsync(
           const directFromLoop = executableEdges.some(
             (e) => e.source === loopNode.id && e.sourceHandle !== 'done' && e.target === bNode.id
           );
-          const incomingInBody = bodyEdges.filter((e) => e.target === bNode.id);
-          const activeIncomingInBody = incomingInBody.filter(
-            (e) => !iterSkipped.has(e.source) && !iterDisabledEdges.has(e.id)
-          );
+          const { incoming: incomingInBody, activeIncoming: activeIncomingInBody } =
+            partitionIncomingEdges(bodyEdges, bNode.id, iterSkipped, iterDisabledEdges);
           if (
             !directFromLoop &&
             incomingInBody.length > 0 &&
@@ -4011,18 +3398,14 @@ async function executeGraphAsync(
               : `Paused after ${failedSnap.length} failed item(s) (latest row #${failedSnap[failedSnap.length - 1].itemIndex + 1})`;
           summary.status = 'paused';
           summary.error = reason;
-          await ctx.db
-            .update(executions)
-            .set({
-              status: 'paused',
-              error: reason,
-              totalItems: summary.totalItems,
-              successCount: summary.successCount,
-              failedCount: summary.failedCount,
-              skippedCount: summary.skippedCount,
-            })
-            .where(eq(executions.id, executionId))
-            .run();
+          await updateExecutionRecord(ctx, executionId, {
+            status: 'paused',
+            error: reason,
+            totalItems: summary.totalItems,
+            successCount: summary.successCount,
+            failedCount: summary.failedCount,
+            skippedCount: summary.skippedCount,
+          });
           runRegistry.emit(executionId, {
             type: 'execution:paused',
             execution: { ...summary },
@@ -4038,11 +3421,7 @@ async function executeGraphAsync(
 
           summary.status = 'running';
           summary.error = null;
-          await ctx.db
-            .update(executions)
-            .set({ status: 'running', error: null })
-            .where(eq(executions.id, executionId))
-            .run();
+          await updateExecutionRecord(ctx, executionId, { status: 'running', error: null });
           runRegistry.emit(executionId, {
             type: 'execution:resumed',
             execution: { ...summary },
@@ -4055,11 +3434,7 @@ async function executeGraphAsync(
           if (decision.retryFailed) {
             for (const failedLog of failedSnap) {
               if (signal.aborted) return 'stop';
-              const latestDbRow = await ctx.db
-                .select()
-                .from(executionItemLogs)
-                .where(eq(executionItemLogs.id, failedLog.id))
-                .get();
+              const latestDbRow = await getExecutionItemLogRowById(ctx, failedLog.id);
               const patchedItem = latestDbRow?.mappedPayloadJson
                 ? JSON.parse(latestDbRow.mappedPayloadJson)
                 : failedLog.mappedPayload;
@@ -4193,22 +3568,19 @@ async function executeGraphAsync(
           topDollarNode[bNode.data.label] = bOut;
           topDollarNode[`#${nodeNumberById[bNode.id]}`] = bOut;
 
-          await ctx.db
-            .insert(executionNodeRuns)
-            .values({
-              id: `nr_${nanoid(10)}`,
-              executionId,
-              nodeId: bNode.id,
-              nodeType: bNode.type,
-              nodeLabel: bNode.data.label,
-              status: bStatus,
-              itemCount: runCount,
-              outputPreviewJson: safeJsonStringify(makePreview(bOut)),
-              outputJson: safeJsonStringify(bOut),
-              startedAt: loopStartedAt,
-              finishedAt: new Date().toISOString(),
-            })
-            .run();
+          await insertNodeRun(ctx, {
+            id: `nr_${nanoid(10)}`,
+            executionId,
+            nodeId: bNode.id,
+            nodeType: bNode.type,
+            nodeLabel: bNode.data.label,
+            status: bStatus,
+            itemCount: runCount,
+            outputPreview: makePreview(bOut),
+            output: bOut,
+            startedAt: loopStartedAt,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: bNode.id,
@@ -4232,19 +3604,6 @@ async function executeGraphAsync(
       };
     };
 
-    const topLevelNodes = executableNodes.filter(
-      (n) => !allLoopBodyNodeIds.has(n.id) && allowedNodeIds.has(n.id)
-    );
-    const topLevelEdges = executableEdges.filter(
-      (e) =>
-        !allLoopBodyNodeIds.has(e.source) &&
-        !allLoopBodyNodeIds.has(e.target) &&
-        allowedNodeIds.has(e.source) &&
-        allowedNodeIds.has(e.target)
-    );
-
-    const orderedTopNodes = topologicalOrder(topLevelNodes, topLevelEdges);
-
     // Track disabled branches from top-level If/Switch nodes (transitive branch pruning)
     const skippedNodeIds = new Set<string>();
     const disabledTopEdgeIds = new Set<string>();
@@ -4256,11 +3615,9 @@ async function executeGraphAsync(
       }
       if (skippedNodeIds.has(node.id)) continue;
 
-      const incomingTop = topLevelEdges.filter((e) => e.target === node.id);
-      if (
-        incomingTop.length > 0 &&
-        incomingTop.every((e) => skippedNodeIds.has(e.source) || disabledTopEdgeIds.has(e.id))
-      ) {
+      const { incoming: incomingTop, activeIncoming: activeIncomingTop } =
+        partitionIncomingEdges(topLevelEdges, node.id, skippedNodeIds, disabledTopEdgeIds);
+      if (incomingTop.length > 0 && activeIncomingTop.length === 0) {
         skippedNodeIds.add(node.id);
         continue;
       }
@@ -4269,19 +3626,16 @@ async function executeGraphAsync(
       const nodeStartedMs = Date.now();
       const nodeStartedAt = new Date(nodeStartedMs).toISOString();
 
-      await ctx.db
-        .insert(executionNodeRuns)
-        .values({
-          id: nodeRunId,
-          executionId,
-          nodeId: node.id,
-          nodeType: node.type,
-          nodeLabel: node.data.label,
-          status: 'running',
-          itemCount: 0,
-          startedAt: nodeStartedAt,
-        })
-        .run();
+      await insertNodeRun(ctx, {
+        id: nodeRunId,
+        executionId,
+        nodeId: node.id,
+        nodeType: node.type,
+        nodeLabel: node.data.label,
+        status: 'running',
+        itemCount: 0,
+        startedAt: nodeStartedAt,
+      });
 
       runRegistry.emit(executionId, {
         type: 'node:started',
@@ -4348,17 +3702,13 @@ async function executeGraphAsync(
             topCollectionOutputs.set(node.id, primaryCollection);
           }
           const preview = makePreview(output);
-          await ctx.db
-            .update(executionNodeRuns)
-            .set({
-              status: 'skipped',
-              itemCount: 0,
-              outputPreviewJson: safeJsonStringify(preview),
-              outputJson: safeJsonStringify(output),
-              finishedAt: new Date().toISOString(),
-            })
-            .where(eq(executionNodeRuns.id, nodeRunId))
-            .run();
+          await updateNodeRun(ctx, nodeRunId, {
+            status: 'skipped',
+            itemCount: 0,
+            outputPreview: preview,
+            output,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: node.id,
@@ -4445,17 +3795,13 @@ async function executeGraphAsync(
               }
             }
             const preview = makePreview(replayed);
-            await ctx.db
-              .update(executionNodeRuns)
-              .set({
-                status: 'skipped',
-                itemCount: 0,
-                outputPreviewJson: safeJsonStringify(preview),
-                outputJson: safeJsonStringify(replayed),
-                finishedAt: new Date().toISOString(),
-              })
-              .where(eq(executionNodeRuns.id, nodeRunId))
-              .run();
+            await updateNodeRun(ctx, nodeRunId, {
+              status: 'skipped',
+              itemCount: 0,
+              outputPreview: preview,
+              output: replayed,
+              finishedAt: new Date().toISOString(),
+            });
             runRegistry.emit(executionId, {
               type: 'node:completed',
               nodeId: node.id,
@@ -4497,17 +3843,13 @@ async function executeGraphAsync(
           );
           topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
           const preview = makePreview(output);
-          await ctx.db
-            .update(executionNodeRuns)
-            .set({
-              status: 'success',
-              itemCount,
-              outputPreviewJson: safeJsonStringify(preview),
-              outputJson: safeJsonStringify(output),
-              finishedAt: new Date().toISOString(),
-            })
-            .where(eq(executionNodeRuns.id, nodeRunId))
-            .run();
+          await updateNodeRun(ctx, nodeRunId, {
+            status: 'success',
+            itemCount,
+            outputPreview: preview,
+            output,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: node.id,
@@ -5513,18 +4855,14 @@ async function executeGraphAsync(
         const preview = makePreview(output);
         const nodeFinishedAt = new Date().toISOString();
 
-        await ctx.db
-          .update(executionNodeRuns)
-          .set({
-            status: 'success',
-            itemCount,
-            outputPreviewJson: safeJsonStringify(preview),
-            outputJson: safeJsonStringify(output),
-            logsJson: nodeLogs ? safeJsonStringify(nodeLogs) : null,
-            finishedAt: nodeFinishedAt,
-          })
-          .where(eq(executionNodeRuns.id, nodeRunId))
-          .run();
+        await updateNodeRun(ctx, nodeRunId, {
+          status: 'success',
+          itemCount,
+          outputPreview: preview,
+          output,
+          logs: nodeLogs,
+          finishedAt: nodeFinishedAt,
+        });
 
         runRegistry.emit(executionId, {
           type: 'node:completed',
@@ -5538,15 +4876,11 @@ async function executeGraphAsync(
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        await ctx.db
-          .update(executionNodeRuns)
-          .set({
-            status: 'failed',
-            error: errMsg,
-            finishedAt: new Date().toISOString(),
-          })
-          .where(eq(executionNodeRuns.id, nodeRunId))
-          .run();
+        await updateNodeRun(ctx, nodeRunId, {
+          status: 'failed',
+          error: errMsg,
+          finishedAt: new Date().toISOString(),
+        });
 
         runRegistry.emit(executionId, {
           type: 'node:completed',
@@ -5582,269 +4916,20 @@ async function executeGraphAsync(
       abortController.abort();
     }
     summary.finishedAt = new Date().toISOString();
-    await ctx.db
-      .update(executions)
-      .set({
-        status: summary.status,
-        totalItems: summary.totalItems,
-        successCount: summary.successCount,
-        failedCount: summary.failedCount,
-        skippedCount: summary.skippedCount,
-        exportFileName: summary.exportFileName,
-        error: summary.error,
-        finishedAt: summary.finishedAt,
-      })
-      .where(eq(executions.id, executionId))
-      .run();
+    await updateExecutionRecord(ctx, executionId, {
+      status: summary.status,
+      totalItems: summary.totalItems,
+      successCount: summary.successCount,
+      failedCount: summary.failedCount,
+      skippedCount: summary.skippedCount,
+      exportFileName: summary.exportFileName,
+      error: summary.error,
+      finishedAt: summary.finishedAt,
+    });
 
     runRegistry.emit(executionId, { type: 'execution:finished', execution: summary });
     void sendExecutionNotification(ctx, summary);
   }
-}
-
-async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Promise<void> {
-  await ctx.db
-    .insert(executionItemLogs)
-    .values({
-      id: item.id,
-      executionId: item.executionId,
-      loopNodeId: item.loopNodeId,
-      itemIndex: item.itemIndex,
-      status: item.status,
-      originalRowJson: item.originalRow ? safeJsonStringify(item.originalRow) : null,
-      mappedPayloadJson: item.mappedPayload !== undefined ? safeJsonStringify(item.mappedPayload) : null,
-      httpMethod: item.httpMethod,
-      requestUrl: item.requestUrl,
-      maskedHeadersJson: item.maskedHeaders ? safeJsonStringify(item.maskedHeaders) : null,
-      requestBodyJson: item.requestBody !== undefined ? safeJsonStringify(item.requestBody) : null,
-      httpStatus: item.httpStatus,
-      responseBodyJson: item.responseBody !== undefined ? safeJsonStringify(item.responseBody) : null,
-      errorMessage: item.errorMessage,
-      durationMs: item.durationMs,
-      stepsJson: item.steps && item.steps.length > 0 ? safeJsonStringify(item.steps) : null,
-      createdAt: item.createdAt,
-    })
-    .run();
-}
-
-function rowToExecutionItemLog(
-  r: typeof executionItemLogs.$inferSelect,
-  patches: ExecutionItemPatch[] | undefined
-): ExecutionItemLog {
-  return {
-    id: r.id,
-    executionId: r.executionId,
-    loopNodeId: r.loopNodeId,
-    itemIndex: r.itemIndex,
-    status: r.status as ExecutionItemLog['status'],
-    originalRow: r.originalRowJson ? JSON.parse(r.originalRowJson) : null,
-    mappedPayload: r.mappedPayloadJson ? JSON.parse(r.mappedPayloadJson) : null,
-    ...(patches && patches.length > 0
-      ? {
-          originalMappedPayload: patches[0].previousPayload,
-          patches,
-        }
-      : {}),
-    httpMethod: r.httpMethod,
-    requestUrl: r.requestUrl,
-    maskedHeaders: r.maskedHeadersJson ? JSON.parse(r.maskedHeadersJson) : null,
-    requestBody: r.requestBodyJson ? JSON.parse(r.requestBodyJson) : null,
-    httpStatus: r.httpStatus,
-    responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
-    errorMessage: r.errorMessage,
-    durationMs: r.durationMs,
-    steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
-    createdAt: r.createdAt,
-  };
-}
-
-export const ITEM_LOG_PAGE_DEFAULT_LIMIT = 200;
-export const ITEM_LOG_PAGE_MAX_LIMIT = 1000;
-
-/**
- * One page of an execution's item logs (same ordering as `getExecutionDetail`: itemIndex, then createdAt),
- * optionally filtered by status, plus per-status counts over ALL item logs of the execution.
- * Lets the Drawer / Audit Logs show bulk runs without loading every row (20k rows ≈ 60 MB of JSON).
- * Returns null when the execution does not exist.
- */
-export async function listExecutionItemLogs(
-  ctx: DbContext,
-  executionId: string,
-  query: ExecutionItemLogPageQuery = {}
-): Promise<ExecutionItemLogPage | null> {
-  const execRow = await ctx.db
-    .select({ id: executions.id })
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
-  if (!execRow) return null;
-
-  const offset = Math.max(0, Math.floor(query.offset ?? 0));
-  const limit = Math.min(
-    ITEM_LOG_PAGE_MAX_LIMIT,
-    Math.max(1, Math.floor(query.limit ?? ITEM_LOG_PAGE_DEFAULT_LIMIT))
-  );
-  const where = query.status
-    ? and(eq(executionItemLogs.executionId, executionId), eq(executionItemLogs.status, query.status))
-    : eq(executionItemLogs.executionId, executionId);
-
-  const [countRows, pageRows] = await Promise.all([
-    ctx.db
-      .select({ status: executionItemLogs.status, n: drizzleSql<number>`count(*)` })
-      .from(executionItemLogs)
-      .where(eq(executionItemLogs.executionId, executionId))
-      .groupBy(executionItemLogs.status)
-      .all(),
-    ctx.db
-      .select()
-      .from(executionItemLogs)
-      .where(where)
-      .orderBy(asc(executionItemLogs.itemIndex), asc(executionItemLogs.createdAt))
-      .limit(limit)
-      .offset(offset)
-      .all(),
-  ]);
-
-  const statusCounts: Partial<Record<ItemStatus, number>> = {};
-  let totalAll = 0;
-  for (const c of countRows) {
-    const n = Number(c.n) || 0;
-    statusCounts[c.status as ItemStatus] = n;
-    totalAll += n;
-  }
-  const total = query.status ? (statusCounts[query.status] ?? 0) : totalAll;
-
-  const patchesByItemId =
-    pageRows.length > 0 ? await listPatchesByExecutionId(ctx, executionId) : new Map();
-
-  return {
-    items: pageRows.map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id))),
-    total,
-    totalAll,
-    offset,
-    limit,
-    statusCounts,
-  };
-}
-
-export async function getExecutionDetail(
-  ctx: DbContext,
-  executionId: string,
-  view: ExecutionDetailViewOptions = {}
-): Promise<ExecutionDetail | null> {
-  const includeItems = view.items !== 'none';
-  const includeOutputs = view.outputs !== 'none';
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
-  if (!execRow) return null;
-
-  const [nodeRows, itemRows, patchesByItemId] = await Promise.all([
-    includeOutputs
-      ? ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, executionId))
-          .all()
-      : ctx.db
-          .select({
-            id: executionNodeRuns.id,
-            executionId: executionNodeRuns.executionId,
-            nodeId: executionNodeRuns.nodeId,
-            nodeType: executionNodeRuns.nodeType,
-            nodeLabel: executionNodeRuns.nodeLabel,
-            status: executionNodeRuns.status,
-            itemCount: executionNodeRuns.itemCount,
-            outputPreviewJson: executionNodeRuns.outputPreviewJson,
-            outputJson: drizzleSql<string | null>`NULL`,
-            logsJson: executionNodeRuns.logsJson,
-            error: executionNodeRuns.error,
-            startedAt: executionNodeRuns.startedAt,
-            finishedAt: executionNodeRuns.finishedAt,
-          })
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, executionId))
-          .all(),
-    includeItems
-      ? ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, executionId))
-          .all()
-      : Promise.resolve([] as Array<typeof executionItemLogs.$inferSelect>),
-    includeItems
-      ? listPatchesByExecutionId(ctx, executionId)
-      : Promise.resolve(new Map() as Awaited<ReturnType<typeof listPatchesByExecutionId>>),
-  ]);
-
-  const nodeRuns: ExecutionNodeRun[] = nodeRows.map((n) => ({
-    id: n.id,
-    executionId: n.executionId,
-    nodeId: n.nodeId,
-    nodeType: n.nodeType as ExecutionNodeRun['nodeType'],
-    nodeLabel: n.nodeLabel,
-    status: n.status as ExecutionNodeRun['status'],
-    itemCount: n.itemCount,
-    outputPreview: n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null,
-    output: n.outputJson ? JSON.parse(n.outputJson) : null,
-    ...(n.logsJson ? { logs: JSON.parse(n.logsJson) as string[] } : {}),
-    error: n.error,
-    startedAt: n.startedAt,
-    finishedAt: n.finishedAt,
-  }));
-
-  const itemLogs: ExecutionItemLog[] = itemRows
-    .sort((a, b) => a.itemIndex - b.itemIndex || a.createdAt.localeCompare(b.createdAt))
-    .map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id)));
-
-  return {
-    id: execRow.id,
-    workflowId: execRow.workflowId,
-    workflowName: execRow.workflowName,
-    env: execRow.env as EnvType,
-    mode: execRow.mode as ExecutionMode,
-    targetNodeId: execRow.targetNodeId,
-    parentExecutionId: execRow.parentExecutionId,
-    triggeredBy: execRow.triggeredBy,
-    triggerType: (execRow.triggerType || 'manual') as TriggerType,
-    status: execRow.status as ExecutionDetail['status'],
-    totalItems: execRow.totalItems,
-    successCount: execRow.successCount,
-    failedCount: execRow.failedCount,
-    skippedCount: execRow.skippedCount,
-    exportFileName: execRow.exportFileName,
-    error: execRow.error,
-    startedAt: execRow.startedAt,
-    finishedAt: execRow.finishedAt,
-    nodeRuns,
-    itemLogs,
-    ...(includeItems ? {} : { itemLogsOmitted: true }),
-    ...(includeOutputs ? {} : { nodeOutputsOmitted: true }),
-  };
-}
-
-export async function getExecutionFailureSummary(
-  ctx: DbContext,
-  executionId: string,
-  options: {
-    forbidProd?: boolean;
-    sampleSize?: number;
-    maxItemIdsPerGroup?: number;
-  } = {}
-): Promise<ExecutionFailureSummary> {
-  const detail = await getExecutionDetail(ctx, executionId);
-  if (!detail) {
-    throw new Error(`Execution "${executionId}" not found`);
-  }
-  if (options.forbidProd && detail.env === 'PROD') {
-    throw new Error('MCP security guardrail: Cannot inspect PROD execution failures via MCP.');
-  }
-  return buildExecutionFailureSummary(detail, {
-    sampleSize: options.sampleSize,
-    maxItemIdsPerGroup: options.maxItemIdsPerGroup,
-  });
 }
 
 export async function resumePausedExecution(
@@ -5855,11 +4940,7 @@ export async function resumePausedExecution(
     forbidProd?: boolean;
   } = {}
 ): Promise<{ ok: true; executionId: string; retryFailed: boolean }> {
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
+  const execRow = await getExecutionRow(ctx, executionId);
   if (!execRow) {
     throw new Error(`Execution "${executionId}" not found`);
   }
@@ -5904,11 +4985,7 @@ export async function waitForExecutionProgress(
     maxItemIdsPerGroup?: number;
   } = {}
 ): Promise<WaitForExecutionResult> {
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
+  const execRow = await getExecutionRow(ctx, executionId);
   if (!execRow) {
     throw new Error(`Execution "${executionId}" not found`);
   }

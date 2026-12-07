@@ -1,9 +1,12 @@
 ---
 title: Execution Engine & Nested Loops
 type: concept
-updated: 2026-12-01
+updated: 2026-12-07
 source_files:
   - apps/backend/src/engine/executor.ts
+  - apps/backend/src/engine/runRegistry.ts
+  - apps/backend/src/engine/graphPlanner.ts
+  - apps/backend/src/engine/executionStore.ts
   - apps/backend/src/services/dbDriverService.ts
   - packages/shared/src/loopScope.ts
   - packages/shared/src/conditionEvaluator.ts
@@ -12,7 +15,14 @@ source_files:
 
 # Execution Engine & Nested Loops
 
-Execution Engine อยู่ที่ `apps/backend/src/engine/executor.ts` ทำงานแบบ Asynchronous background run พร้อมส่งสถานะสดผ่าน Server-Sent Events (SSE) และบันทึกลง SQLite ถาวรทุกขั้น
+Execution Engine อยู่ที่ `apps/backend/src/engine/` ทำงานแบบ Asynchronous background run พร้อมส่งสถานะสดผ่าน Server-Sent Events (SSE) และบันทึกลง SQLite ถาวรทุกขั้น โดยแยกออกเป็นโมดูลย่อยแบบ acyclic (ทุก public API re-export ผ่าน `executor.ts` เพื่อความเข้ากันได้ 100%):
+
+| Module | Responsibility |
+| :--- | :--- |
+| `apps/backend/src/engine/executor.ts` | Orchestrator หลัก (`startWorkflowExecution`, `executeGraphAsync`, `executeLoopRecursive`, node runners, PROD safety guardrails, `resumePausedExecution`, `waitForExecutionProgress`) และ re-export public API ทั้งหมด |
+| `apps/backend/src/engine/runRegistry.ts` | `RunRegistry` class + singleton `runRegistry`, `ActiveRunHandle`, global SSE upsert throttling, pause/resume/stop control, และ 30s replay buffer release / 5m finished task retention timers |
+| `apps/backend/src/engine/graphPlanner.ts` | Pure DAG planning & traversal (`extractExecutableGraph`, `getUpstreamAncestors`, `topologicalOrder`, `buildDuplicateLabelHelper`, `getActiveRiskNodeIds`, `partitionIncomingEdges`, `planWorkflowExecutionGraph`, `planLoopBodyGraph`, `planCompositeSubGraph`) |
+| `apps/backend/src/engine/executionStore.ts` | SQLite persistence & history queries (`insertExecutionRecord`, `updateExecutionRecord`, `insertNodeRun`, `updateNodeRun`, `insertItemLog`, `listExecutions`, `getExecutionDetail`, `listExecutionItemLogs`, `getExecutionFailureSummary`, retry/resume ancestor loaders และ row serializers) |
 
 ---
 
@@ -78,7 +88,7 @@ flowchart TD
 
 ## 4. Real-Time SSE Event Contract (`GET /api/executions/:id/stream`)
 
-`RunRegistry` เก็บ event buffer (replay) ไว้ในหน่วยความจำระหว่างรัน และ **30 วินาทีหลังจบงาน** (`EVENTS_RELEASE_AFTER_FINISH_MS` — ครอบ reconnect backoff สูงสุด 10 วิ) จากนั้นทิ้ง buffer (`eventsReleased = true`) เพราะ buffer ถือ `item:logged` พร้อม request/response body ทุกแถว + node output เต็ม (~5 KB/แถว, 20k แถว ≈ 85 MB heap) — subscriber ที่มาหลังจากนั้นได้แค่ `execution:finished` (เป็น `ExecutionSummary` เสมอ ไม่ใช่ detail พร้อม itemLogs) แล้วโหลดรายละเอียดจาก DB เหมือนงานในอดีต; snapshot ของงานยังอยู่ในรายการ `recent` ของ Current Tasks 5 นาที (`FINISHED_TASK_RETENTION_MS`) ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
+`RunRegistry` (`apps/backend/src/engine/runRegistry.ts`, singleton re-exported จาก `executor.ts`) เก็บ event buffer (replay) ไว้ในหน่วยความจำระหว่างรัน และ **30 วินาทีหลังจบงาน** (`EVENTS_RELEASE_AFTER_FINISH_MS` — ครอบ reconnect backoff สูงสุด 10 วิ) จากนั้นทิ้ง buffer (`eventsReleased = true`) เพราะ buffer ถือ `item:logged` พร้อม request/response body ทุกแถว + node output เต็ม (~5 KB/แถว, 20k แถว ≈ 85 MB heap) — subscriber ที่มาหลังจากนั้นได้แค่ `execution:finished` (เป็น `ExecutionSummary` เสมอ ไม่ใช่ detail พร้อม itemLogs) แล้วโหลดรายละเอียดจาก DB เหมือนงานในอดีต; snapshot ของงานยังอยู่ในรายการ `recent` ของ Current Tasks 5 นาที (`FINISHED_TASK_RETENTION_MS`) ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
 
 | Event `type` | Emitted When | Key Payload |
 | :--- | :--- | :--- |
