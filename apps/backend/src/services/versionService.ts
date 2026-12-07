@@ -21,6 +21,18 @@ function rowToVersion(row: typeof workflowVersions.$inferSelect): WorkflowVersio
   };
 }
 
+export async function getLatestWorkflowVersionNumber(
+  ctx: DbContext,
+  workflowId: string
+): Promise<number> {
+  const row = await ctx.db
+    .select({ max: sql<number | null>`max(${workflowVersions.versionNumber})` })
+    .from(workflowVersions)
+    .where(eq(workflowVersions.workflowId, workflowId))
+    .get();
+  return row?.max ?? 0;
+}
+
 export async function createWorkflowVersion(
   ctx: DbContext,
   params: {
@@ -31,14 +43,7 @@ export async function createWorkflowVersion(
     createdBy?: string | null;
   }
 ): Promise<WorkflowVersion> {
-  const existing = await ctx.db
-    .select()
-    .from(workflowVersions)
-    .where(eq(workflowVersions.workflowId, params.workflowId))
-    .orderBy(desc(workflowVersions.versionNumber))
-    .all();
-
-  const nextVersion = existing.length > 0 ? existing[0].versionNumber + 1 : 1;
+  const nextVersion = (await getLatestWorkflowVersionNumber(ctx, params.workflowId)) + 1;
   const id = `wfv_${nanoid(12)}`;
   const now = new Date().toISOString();
 
@@ -56,12 +61,16 @@ export async function createWorkflowVersion(
     })
     .run();
 
-  const created = await ctx.db
-    .select()
-    .from(workflowVersions)
-    .where(eq(workflowVersions.id, id))
-    .get();
-  return rowToVersion(created!);
+  return {
+    id,
+    workflowId: params.workflowId,
+    versionNumber: nextVersion,
+    name: params.name,
+    graph: params.graph,
+    changeSummary: params.changeSummary ?? '',
+    createdBy: params.createdBy ?? 'human',
+    createdAt: now,
+  };
 }
 
 export async function listWorkflowVersions(
