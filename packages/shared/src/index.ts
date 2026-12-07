@@ -5,6 +5,7 @@ export * from './fieldMapperEngine.js';
 export * from './sqlQueryUtils.js';
 export * from './conditionEvaluator.js';
 export * from './loopScope.js';
+export * from './graphLayout.js';
 export * from './upstreamContext.js';
 export * from './graphValidator.js';
 export * from './csvParser.js';

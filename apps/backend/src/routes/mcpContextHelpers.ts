@@ -22,7 +22,7 @@ export const MCP_WORKFLOW_PINNED_OUTPUT_MAX_CHARS = 1_500;
 export const MCP_WORKFLOW_SAMPLE_RESPONSE_MAX_CHARS = 1_000;
 export const MCP_WORKFLOW_STRING_FIELD_MAX_CHARS = 4_000;
 export const MCP_WORKFLOW_CODE_FIELD_MAX_CHARS = 16_000;
-export const MCP_NODE_OUTPUT_SINGLE_MAX_CHARS = 10_000;
+export const MCP_NODE_OUTPUT_SINGLE_MAX_CHARS = 12_000;
 export const MCP_NODE_OUTPUT_ALL_MAX_CHARS = 3_000;
 
 const CODE_LIKE_CONFIG_KEYS = new Set(['code', 'sql', 'rawSql']);
@@ -786,35 +786,83 @@ export function compactOutputPreviewForMcp(outputPreview: unknown, nodeType?: st
   }).value;
 }
 
-function compactLoopOutputForMcp(output: unknown): unknown {
+/**
+ * Compact summary view of an ExecutionItemLog for `get_execution_detail(itemView="summary")`:
+ * returns concise per-item status, HTTP metadata, timing, errors, `extra`, and condensed steps
+ * without verbose `originalRow`/`mappedPayload`/`requestBody`/`responseBody` blobs.
+ */
+export function compactExecutionItemLogSummaryForMcp(
+  item: ExecutionItemLog & { extra?: unknown }
+): Record<string, unknown> {
+  const condensedSteps = Array.isArray(item.steps)
+    ? item.steps.slice(0, MCP_ITEM_MAX_STEPS).map((s) => ({
+        nodeId: s.nodeId,
+        nodeType: s.nodeType,
+        ok: s.ok,
+        ...(s.httpStatus !== null && s.httpStatus !== undefined ? { httpStatus: s.httpStatus } : {}),
+        ...(s.errorMessage ? { errorMessage: truncateStringWithNote(s.errorMessage, 300) } : {}),
+        durationMs: s.durationMs,
+        ...(s.replayed ? { replayed: true } : {}),
+      }))
+    : undefined;
+
+  return {
+    id: item.id,
+    loopNodeId: item.loopNodeId,
+    itemIndex: item.itemIndex,
+    status: item.status,
+    ...(item.httpMethod !== null && item.httpMethod !== undefined ? { httpMethod: item.httpMethod } : {}),
+    ...(item.httpStatus !== null && item.httpStatus !== undefined ? { httpStatus: item.httpStatus } : {}),
+    durationMs: item.durationMs,
+    ...(item.errorMessage ? { errorMessage: truncateStringWithNote(item.errorMessage, 500) } : {}),
+    ...(item.extra !== undefined && item.extra !== null ? { extra: item.extra } : {}),
+    ...(condensedSteps && condensedSteps.length > 0 ? { steps: condensedSteps } : {}),
+  };
+}
+
+export function compactLoopOutputForMcp(output: unknown): unknown {
   if (!isPlainObject(output) || !Array.isArray(output.items)) return output;
   const compactItems = output.items.map((raw) => {
     if (!isPlainObject(raw)) return raw;
     const deduped = dedupePreviewRecord(raw) as Record<string, unknown>;
-    // Slim repetitive step fields inside loop items (steps are also in itemLogs)
+
+    // Condense items[].steps[] to summary fields only (full request/response bodies live in itemLogs)
     if (Array.isArray(deduped.steps)) {
       deduped.steps = deduped.steps.slice(0, MCP_ITEM_MAX_STEPS).map((s) => {
         if (!isPlainObject(s)) return s;
-        const copy: Record<string, unknown> = { ...s };
-        delete copy.maskedHeaders;
-        if (
-          copy.requestBody !== undefined &&
-          raw.requestBody !== undefined &&
-          jsonDeepEqual(copy.requestBody, raw.requestBody)
-        ) {
-          copy.requestBody = '(same as item.requestBody)';
-        }
-        if (
-          copy.responseBody !== undefined &&
-          raw.responseBody !== undefined &&
-          jsonDeepEqual(copy.responseBody, raw.responseBody)
-        ) {
-          copy.responseBody = '(same as item.responseBody)';
-        }
-        return copy;
+        return {
+          nodeId: s.nodeId,
+          nodeType: s.nodeType,
+          ok: s.ok,
+          ...(s.httpStatus !== null && s.httpStatus !== undefined ? { httpStatus: s.httpStatus } : {}),
+          ...(s.errorMessage
+            ? { errorMessage: truncateStringWithNote(String(s.errorMessage), 300) }
+            : {}),
+          ...(typeof s.durationMs === 'number' ? { durationMs: s.durationMs } : {}),
+          ...(s.replayed === true ? { replayed: true } : {}),
+        };
       });
     }
+
+    // Strip redundant envelope/header fields already available via itemLogs & parent execution
+    delete deduped.executionId;
+    delete deduped.loopNodeId;
     delete deduped.maskedHeaders;
+    delete deduped.responseHeaders;
+    delete deduped.createdAt;
+    for (const nullableKey of [
+      'httpMethod',
+      'requestUrl',
+      'requestBody',
+      'httpStatus',
+      'responseBody',
+      'errorMessage',
+    ]) {
+      if (deduped[nullableKey] === null || deduped[nullableKey] === undefined) {
+        delete deduped[nullableKey];
+      }
+    }
+
     return deduped;
   });
   return {
