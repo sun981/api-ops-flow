@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { and, asc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
   applyFieldMappings,
@@ -43,14 +43,9 @@ import {
   type DbOperationType,
   type EnvType,
   type ExecutionDetail,
-  type ExecutionDetailViewOptions,
   type ExecutionFailureSummary,
   type ExecutionItemLog,
-  type ExecutionItemLogPage,
-  type ExecutionItemLogPageQuery,
-  type ExecutionItemPatch,
   type ExecutionMode,
-  type ExecutionNodeRun,
   type ExecutionStepLog,
   type ExecutionStreamEvent,
   type ExecutionSummary,
@@ -64,13 +59,7 @@ import {
   type WorkflowNode,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import {
-  customNodes as customNodesTable,
-  executionItemLogs,
-  executionNodeRuns,
-  executions,
-  workflows,
-} from '../db/schema.js';
+import { customNodes as customNodesTable, workflows } from '../db/schema.js';
 import {
   buildFullUrl,
   resolveConnectionForExecution,
@@ -91,7 +80,7 @@ import {
   readUploadedFile,
 } from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
-import { getPatchedItemLogIds, listPatchesByExecutionId } from '../services/executionPatchService.js';
+import { getPatchedItemLogIds } from '../services/executionPatchService.js';
 import { maskHeadersForAudit } from '../security/crypto.js';
 import { runRegistry } from './runRegistry.js';
 import {
@@ -101,6 +90,21 @@ import {
   planLoopBodyGraph,
   planWorkflowExecutionGraph,
 } from './graphPlanner.js';
+import {
+  collectAncestorExecutionIds,
+  getExecutionDetail,
+  getExecutionItemLogRowById,
+  getExecutionRow,
+  insertExecutionRecord,
+  insertItemLog,
+  insertNodeRun,
+  listExecutionItemLogRowsByExecutionIds,
+  loadResumeAncestorContext,
+  loadRetryParentContext,
+  safeJsonStringify,
+  updateExecutionRecord,
+  updateNodeRun,
+} from './executionStore.js';
 
 export {
   EVENTS_RELEASE_AFTER_FINISH_MS,
@@ -126,6 +130,38 @@ export {
   type LoopBodyPlan,
   type WorkflowExecutionPlan,
 } from './graphPlanner.js';
+export {
+  collectAncestorExecutionIds,
+  getExecutionDetail,
+  getExecutionFailureSummary,
+  getExecutionItemLogRowById,
+  getExecutionRow,
+  getExecutionSummary,
+  insertExecutionRecord,
+  insertItemLog,
+  insertNodeRun,
+  ITEM_LOG_PAGE_DEFAULT_LIMIT,
+  ITEM_LOG_PAGE_MAX_LIMIT,
+  listExecutionItemLogRowsByExecutionIds,
+  listExecutionItemLogs,
+  listExecutionNodeRunRows,
+  listExecutions,
+  loadResumeAncestorContext,
+  loadRetryParentContext,
+  rowToExecutionItemLog,
+  rowToExecutionNodeRun,
+  rowToExecutionSummary,
+  safeJsonStringify,
+  updateExecutionRecord,
+  updateNodeRun,
+  type ExecutionItemLogRow,
+  type ExecutionNodeRunRow,
+  type ExecutionRow,
+  type InsertNodeRunInput,
+  type ListExecutionsQuery,
+  type UpdateExecutionPatch,
+  type UpdateNodeRunPatch,
+} from './executionStore.js';
 
 export interface StartExecutionParams {
   workflowId: string;
@@ -206,14 +242,6 @@ interface ItemInputEntry {
   item: unknown;
   originalRow: Record<string, unknown> | null;
   priorSteps?: ExecutionStepLog[];
-}
-
-function safeJsonStringify(val: unknown): string {
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
 }
 
 function summarizeDataPreview(val: unknown): string {
@@ -489,11 +517,7 @@ export async function startWorkflowExecution(
     if (!parentId) {
       throw new Error(`parentExecutionId is required when mode is "${params.mode}"`);
     }
-    const parentExec = await ctx.db
-      .select()
-      .from(executions)
-      .where(eq(executions.id, parentId))
-      .get();
+    const parentExec = await getExecutionRow(ctx, parentId);
     if (!parentExec) {
       throw new Error(`Parent execution "${parentId}" not found`);
     }
@@ -569,29 +593,7 @@ export async function startWorkflowExecution(
     finishedAt: null,
   };
 
-  await ctx.db
-    .insert(executions)
-    .values({
-      id: summary.id,
-      workflowId: summary.workflowId,
-      workflowName: summary.workflowName,
-      env: summary.env,
-      mode: summary.mode,
-      targetNodeId: summary.targetNodeId,
-      parentExecutionId: summary.parentExecutionId,
-      triggeredBy,
-      triggerType,
-      status: summary.status,
-      totalItems: 0,
-      successCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      exportFileName: null,
-      error: null,
-      startedAt,
-      finishedAt: null,
-    })
-    .run();
+  await insertExecutionRecord(ctx, summary);
 
   const handle = runRegistry.create(summary);
   runRegistry.emit(executionId, { type: 'execution:started', execution: summary });
@@ -1878,32 +1880,6 @@ export async function testCompositeCustomNode(
   };
 }
 
-async function collectAncestorExecutionIds(
-  ctx: DbContext,
-  startParentId: string,
-  workflowId: string
-): Promise<string[]> {
-  const result: string[] = [];
-  const visited = new Set<string>();
-  let currId: string | null = startParentId;
-  while (currId && !visited.has(currId) && result.length < 50) {
-    visited.add(currId);
-    const row = await ctx.db
-      .select({
-        id: executions.id,
-        workflowId: executions.workflowId,
-        parentExecutionId: executions.parentExecutionId,
-      })
-      .from(executions)
-      .where(eq(executions.id, currId))
-      .get();
-    if (!row || row.workflowId !== workflowId) break;
-    result.push(row.id);
-    currId = row.parentExecutionId;
-  }
-  return result;
-}
-
 interface CollectionCarry {
   output: unknown;
   sourceNodeId: string;
@@ -1991,89 +1967,18 @@ async function executeGraphAsync(
       (summary.mode === 'retry_failed' || summary.mode === 'resume_incomplete')
         ? await collectAncestorExecutionIds(ctx, summary.parentExecutionId, summary.workflowId)
         : [];
-    const parentFailedTopNodeIds = new Set<string>();
-    const ancestorSucceededTopNodeIds = new Set<string>();
-    const savedParentNodeOutputs = new Map<string, unknown>();
+    let parentFailedTopNodeIds = new Set<string>();
+    let ancestorSucceededTopNodeIds = new Set<string>();
+    let savedParentNodeOutputs = new Map<string, unknown>();
 
     if (summary.mode === 'retry_failed' && summary.parentExecutionId) {
-      const [parentNodeRuns, parentItems] = await Promise.all([
-        ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, summary.parentExecutionId))
-          .all(),
-        ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
-          .all(),
-      ]);
-      for (const nr of parentNodeRuns) {
-        if (nr.status === 'failed') parentFailedTopNodeIds.add(nr.nodeId);
-        if (nr.outputJson) {
-          try {
-            savedParentNodeOutputs.set(nr.nodeId, JSON.parse(nr.outputJson));
-          } catch {
-            // ignore malformed JSON
-          }
-        }
-      }
-      for (const it of parentItems) {
-        if (it.status === 'failed') parentFailedTopNodeIds.add(it.loopNodeId);
-      }
+      const retryCtx = await loadRetryParentContext(ctx, summary.parentExecutionId);
+      parentFailedTopNodeIds = retryCtx.parentFailedTopNodeIds;
+      savedParentNodeOutputs = retryCtx.savedParentNodeOutputs;
     } else if (summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
-      const [ancNodeRuns, ancItems] = await Promise.all([
-        ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(inArray(executionNodeRuns.executionId, ancestorExecutionIds))
-          .all(),
-        ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
-          .all(),
-      ]);
-      const itemStatusesByExecNode = new Map<string, Set<string>>();
-      for (const it of ancItems) {
-        const key = `${it.executionId}::${it.loopNodeId}`;
-        const set = itemStatusesByExecNode.get(key) ?? new Set<string>();
-        set.add(it.status);
-        itemStatusesByExecNode.set(key, set);
-      }
-      // Process ancestors newest-first (ancestorExecutionIds[0] is direct parent)
-      for (const ancId of ancestorExecutionIds) {
-        for (const nr of ancNodeRuns) {
-          if (nr.executionId !== ancId) continue;
-          let parsedOut: unknown = undefined;
-          if (nr.outputJson) {
-            try {
-              parsedOut = JSON.parse(nr.outputJson);
-            } catch {
-              // ignore
-            }
-          }
-          if (!savedParentNodeOutputs.has(nr.nodeId) && parsedOut !== undefined) {
-            savedParentNodeOutputs.set(nr.nodeId, parsedOut);
-          }
-          const itemStatuses = itemStatusesByExecNode.get(`${ancId}::${nr.nodeId}`);
-          const hasSuccessItem = Boolean(itemStatuses?.has('success'));
-          const hasBadItem = Boolean(itemStatuses?.has('failed') || itemStatuses?.has('stopped'));
-          const outNotFailed =
-            !parsedOut ||
-            typeof parsedOut !== 'object' ||
-            (parsedOut as { ok?: unknown }).ok !== false;
-          if (
-            hasSuccessItem ||
-            (nr.status === 'success' && !hasBadItem && outNotFailed)
-          ) {
-            ancestorSucceededTopNodeIds.add(nr.nodeId);
-            if (parsedOut !== undefined) {
-              savedParentNodeOutputs.set(nr.nodeId, parsedOut);
-            }
-          }
-        }
-      }
+      const resumeCtx = await loadResumeAncestorContext(ctx, ancestorExecutionIds);
+      ancestorSucceededTopNodeIds = resumeCtx.ancestorSucceededTopNodeIds;
+      savedParentNodeOutputs = resumeCtx.savedParentNodeOutputs;
     }
     // Track cumulative run counts and ACTUAL last output for each body node independently
     const nestedNodeStats = new Map<
@@ -2117,11 +2022,9 @@ async function executeGraphAsync(
       let entries: ItemInputEntry[] = [];
 
       if (depth === 0 && summary.mode === 'retry_failed' && summary.parentExecutionId) {
-        const prevLogs = await ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, summary.parentExecutionId))
-          .all();
+        const prevLogs = await listExecutionItemLogRowsByExecutionIds(ctx, [
+          summary.parentExecutionId,
+        ]);
         // Strictly match THIS loopNodeId and take the latest attempt per itemIndex
         // (so items retried & succeeded during an in-place paused run are not re-failed).
         const latestByIndex = new Map<number, (typeof prevLogs)[number]>();
@@ -2175,11 +2078,7 @@ async function executeGraphAsync(
         // Checkpoint Resume: walk full ancestor execution chain and strictly match THIS loopNodeId
         if (depth === 0 && summary.mode === 'resume_incomplete' && ancestorExecutionIds.length > 0) {
           const [prevLogs, patchedLogIds] = await Promise.all([
-            ctx.db
-              .select()
-              .from(executionItemLogs)
-              .where(inArray(executionItemLogs.executionId, ancestorExecutionIds))
-              .all(),
+            listExecutionItemLogRowsByExecutionIds(ctx, ancestorExecutionIds),
             getPatchedItemLogIds(ctx, ancestorExecutionIds),
           ]);
           const successRows = prevLogs.filter(
@@ -2225,11 +2124,7 @@ async function executeGraphAsync(
           const skippedNow = beforeCount - entries.length;
           if (skippedNow > 0) {
             summary.skippedCount += skippedNow;
-            await ctx.db
-              .update(executions)
-              .set({ skippedCount: summary.skippedCount })
-              .where(eq(executions.id, executionId))
-              .run();
+            await updateExecutionRecord(ctx, executionId, { skippedCount: summary.skippedCount });
           }
         }
       }
@@ -2247,11 +2142,7 @@ async function executeGraphAsync(
       // Only depth-0 loops own execution-level totalItems (nested loops report sub-item totals in their own output)
       if (depth === 0) {
         summary.totalItems += entries.length;
-        await ctx.db
-          .update(executions)
-          .set({ totalItems: summary.totalItems })
-          .where(eq(executions.id, executionId))
-          .run();
+        await updateExecutionRecord(ctx, executionId, { totalItems: summary.totalItems });
       }
 
       const { bodyEdges, orderedBodyNodes } = planLoopBodyGraph(execGraph, scope, allowedNodeIds);
@@ -3507,18 +3398,14 @@ async function executeGraphAsync(
               : `Paused after ${failedSnap.length} failed item(s) (latest row #${failedSnap[failedSnap.length - 1].itemIndex + 1})`;
           summary.status = 'paused';
           summary.error = reason;
-          await ctx.db
-            .update(executions)
-            .set({
-              status: 'paused',
-              error: reason,
-              totalItems: summary.totalItems,
-              successCount: summary.successCount,
-              failedCount: summary.failedCount,
-              skippedCount: summary.skippedCount,
-            })
-            .where(eq(executions.id, executionId))
-            .run();
+          await updateExecutionRecord(ctx, executionId, {
+            status: 'paused',
+            error: reason,
+            totalItems: summary.totalItems,
+            successCount: summary.successCount,
+            failedCount: summary.failedCount,
+            skippedCount: summary.skippedCount,
+          });
           runRegistry.emit(executionId, {
             type: 'execution:paused',
             execution: { ...summary },
@@ -3534,11 +3421,7 @@ async function executeGraphAsync(
 
           summary.status = 'running';
           summary.error = null;
-          await ctx.db
-            .update(executions)
-            .set({ status: 'running', error: null })
-            .where(eq(executions.id, executionId))
-            .run();
+          await updateExecutionRecord(ctx, executionId, { status: 'running', error: null });
           runRegistry.emit(executionId, {
             type: 'execution:resumed',
             execution: { ...summary },
@@ -3551,11 +3434,7 @@ async function executeGraphAsync(
           if (decision.retryFailed) {
             for (const failedLog of failedSnap) {
               if (signal.aborted) return 'stop';
-              const latestDbRow = await ctx.db
-                .select()
-                .from(executionItemLogs)
-                .where(eq(executionItemLogs.id, failedLog.id))
-                .get();
+              const latestDbRow = await getExecutionItemLogRowById(ctx, failedLog.id);
               const patchedItem = latestDbRow?.mappedPayloadJson
                 ? JSON.parse(latestDbRow.mappedPayloadJson)
                 : failedLog.mappedPayload;
@@ -3689,22 +3568,19 @@ async function executeGraphAsync(
           topDollarNode[bNode.data.label] = bOut;
           topDollarNode[`#${nodeNumberById[bNode.id]}`] = bOut;
 
-          await ctx.db
-            .insert(executionNodeRuns)
-            .values({
-              id: `nr_${nanoid(10)}`,
-              executionId,
-              nodeId: bNode.id,
-              nodeType: bNode.type,
-              nodeLabel: bNode.data.label,
-              status: bStatus,
-              itemCount: runCount,
-              outputPreviewJson: safeJsonStringify(makePreview(bOut)),
-              outputJson: safeJsonStringify(bOut),
-              startedAt: loopStartedAt,
-              finishedAt: new Date().toISOString(),
-            })
-            .run();
+          await insertNodeRun(ctx, {
+            id: `nr_${nanoid(10)}`,
+            executionId,
+            nodeId: bNode.id,
+            nodeType: bNode.type,
+            nodeLabel: bNode.data.label,
+            status: bStatus,
+            itemCount: runCount,
+            outputPreview: makePreview(bOut),
+            output: bOut,
+            startedAt: loopStartedAt,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: bNode.id,
@@ -3750,19 +3626,16 @@ async function executeGraphAsync(
       const nodeStartedMs = Date.now();
       const nodeStartedAt = new Date(nodeStartedMs).toISOString();
 
-      await ctx.db
-        .insert(executionNodeRuns)
-        .values({
-          id: nodeRunId,
-          executionId,
-          nodeId: node.id,
-          nodeType: node.type,
-          nodeLabel: node.data.label,
-          status: 'running',
-          itemCount: 0,
-          startedAt: nodeStartedAt,
-        })
-        .run();
+      await insertNodeRun(ctx, {
+        id: nodeRunId,
+        executionId,
+        nodeId: node.id,
+        nodeType: node.type,
+        nodeLabel: node.data.label,
+        status: 'running',
+        itemCount: 0,
+        startedAt: nodeStartedAt,
+      });
 
       runRegistry.emit(executionId, {
         type: 'node:started',
@@ -3829,17 +3702,13 @@ async function executeGraphAsync(
             topCollectionOutputs.set(node.id, primaryCollection);
           }
           const preview = makePreview(output);
-          await ctx.db
-            .update(executionNodeRuns)
-            .set({
-              status: 'skipped',
-              itemCount: 0,
-              outputPreviewJson: safeJsonStringify(preview),
-              outputJson: safeJsonStringify(output),
-              finishedAt: new Date().toISOString(),
-            })
-            .where(eq(executionNodeRuns.id, nodeRunId))
-            .run();
+          await updateNodeRun(ctx, nodeRunId, {
+            status: 'skipped',
+            itemCount: 0,
+            outputPreview: preview,
+            output,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: node.id,
@@ -3926,17 +3795,13 @@ async function executeGraphAsync(
               }
             }
             const preview = makePreview(replayed);
-            await ctx.db
-              .update(executionNodeRuns)
-              .set({
-                status: 'skipped',
-                itemCount: 0,
-                outputPreviewJson: safeJsonStringify(preview),
-                outputJson: safeJsonStringify(replayed),
-                finishedAt: new Date().toISOString(),
-              })
-              .where(eq(executionNodeRuns.id, nodeRunId))
-              .run();
+            await updateNodeRun(ctx, nodeRunId, {
+              status: 'skipped',
+              itemCount: 0,
+              outputPreview: preview,
+              output: replayed,
+              finishedAt: new Date().toISOString(),
+            });
             runRegistry.emit(executionId, {
               type: 'node:completed',
               nodeId: node.id,
@@ -3978,17 +3843,13 @@ async function executeGraphAsync(
           );
           topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
           const preview = makePreview(output);
-          await ctx.db
-            .update(executionNodeRuns)
-            .set({
-              status: 'success',
-              itemCount,
-              outputPreviewJson: safeJsonStringify(preview),
-              outputJson: safeJsonStringify(output),
-              finishedAt: new Date().toISOString(),
-            })
-            .where(eq(executionNodeRuns.id, nodeRunId))
-            .run();
+          await updateNodeRun(ctx, nodeRunId, {
+            status: 'success',
+            itemCount,
+            outputPreview: preview,
+            output,
+            finishedAt: new Date().toISOString(),
+          });
           runRegistry.emit(executionId, {
             type: 'node:completed',
             nodeId: node.id,
@@ -4994,18 +4855,14 @@ async function executeGraphAsync(
         const preview = makePreview(output);
         const nodeFinishedAt = new Date().toISOString();
 
-        await ctx.db
-          .update(executionNodeRuns)
-          .set({
-            status: 'success',
-            itemCount,
-            outputPreviewJson: safeJsonStringify(preview),
-            outputJson: safeJsonStringify(output),
-            logsJson: nodeLogs ? safeJsonStringify(nodeLogs) : null,
-            finishedAt: nodeFinishedAt,
-          })
-          .where(eq(executionNodeRuns.id, nodeRunId))
-          .run();
+        await updateNodeRun(ctx, nodeRunId, {
+          status: 'success',
+          itemCount,
+          outputPreview: preview,
+          output,
+          logs: nodeLogs,
+          finishedAt: nodeFinishedAt,
+        });
 
         runRegistry.emit(executionId, {
           type: 'node:completed',
@@ -5019,15 +4876,11 @@ async function executeGraphAsync(
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        await ctx.db
-          .update(executionNodeRuns)
-          .set({
-            status: 'failed',
-            error: errMsg,
-            finishedAt: new Date().toISOString(),
-          })
-          .where(eq(executionNodeRuns.id, nodeRunId))
-          .run();
+        await updateNodeRun(ctx, nodeRunId, {
+          status: 'failed',
+          error: errMsg,
+          finishedAt: new Date().toISOString(),
+        });
 
         runRegistry.emit(executionId, {
           type: 'node:completed',
@@ -5063,269 +4916,20 @@ async function executeGraphAsync(
       abortController.abort();
     }
     summary.finishedAt = new Date().toISOString();
-    await ctx.db
-      .update(executions)
-      .set({
-        status: summary.status,
-        totalItems: summary.totalItems,
-        successCount: summary.successCount,
-        failedCount: summary.failedCount,
-        skippedCount: summary.skippedCount,
-        exportFileName: summary.exportFileName,
-        error: summary.error,
-        finishedAt: summary.finishedAt,
-      })
-      .where(eq(executions.id, executionId))
-      .run();
+    await updateExecutionRecord(ctx, executionId, {
+      status: summary.status,
+      totalItems: summary.totalItems,
+      successCount: summary.successCount,
+      failedCount: summary.failedCount,
+      skippedCount: summary.skippedCount,
+      exportFileName: summary.exportFileName,
+      error: summary.error,
+      finishedAt: summary.finishedAt,
+    });
 
     runRegistry.emit(executionId, { type: 'execution:finished', execution: summary });
     void sendExecutionNotification(ctx, summary);
   }
-}
-
-async function insertItemLog(ctx: DbContext, item: ExecutionItemLog): Promise<void> {
-  await ctx.db
-    .insert(executionItemLogs)
-    .values({
-      id: item.id,
-      executionId: item.executionId,
-      loopNodeId: item.loopNodeId,
-      itemIndex: item.itemIndex,
-      status: item.status,
-      originalRowJson: item.originalRow ? safeJsonStringify(item.originalRow) : null,
-      mappedPayloadJson: item.mappedPayload !== undefined ? safeJsonStringify(item.mappedPayload) : null,
-      httpMethod: item.httpMethod,
-      requestUrl: item.requestUrl,
-      maskedHeadersJson: item.maskedHeaders ? safeJsonStringify(item.maskedHeaders) : null,
-      requestBodyJson: item.requestBody !== undefined ? safeJsonStringify(item.requestBody) : null,
-      httpStatus: item.httpStatus,
-      responseBodyJson: item.responseBody !== undefined ? safeJsonStringify(item.responseBody) : null,
-      errorMessage: item.errorMessage,
-      durationMs: item.durationMs,
-      stepsJson: item.steps && item.steps.length > 0 ? safeJsonStringify(item.steps) : null,
-      createdAt: item.createdAt,
-    })
-    .run();
-}
-
-function rowToExecutionItemLog(
-  r: typeof executionItemLogs.$inferSelect,
-  patches: ExecutionItemPatch[] | undefined
-): ExecutionItemLog {
-  return {
-    id: r.id,
-    executionId: r.executionId,
-    loopNodeId: r.loopNodeId,
-    itemIndex: r.itemIndex,
-    status: r.status as ExecutionItemLog['status'],
-    originalRow: r.originalRowJson ? JSON.parse(r.originalRowJson) : null,
-    mappedPayload: r.mappedPayloadJson ? JSON.parse(r.mappedPayloadJson) : null,
-    ...(patches && patches.length > 0
-      ? {
-          originalMappedPayload: patches[0].previousPayload,
-          patches,
-        }
-      : {}),
-    httpMethod: r.httpMethod,
-    requestUrl: r.requestUrl,
-    maskedHeaders: r.maskedHeadersJson ? JSON.parse(r.maskedHeadersJson) : null,
-    requestBody: r.requestBodyJson ? JSON.parse(r.requestBodyJson) : null,
-    httpStatus: r.httpStatus,
-    responseBody: r.responseBodyJson ? JSON.parse(r.responseBodyJson) : null,
-    errorMessage: r.errorMessage,
-    durationMs: r.durationMs,
-    steps: r.stepsJson ? (JSON.parse(r.stepsJson) as ExecutionStepLog[]) : undefined,
-    createdAt: r.createdAt,
-  };
-}
-
-export const ITEM_LOG_PAGE_DEFAULT_LIMIT = 200;
-export const ITEM_LOG_PAGE_MAX_LIMIT = 1000;
-
-/**
- * One page of an execution's item logs (same ordering as `getExecutionDetail`: itemIndex, then createdAt),
- * optionally filtered by status, plus per-status counts over ALL item logs of the execution.
- * Lets the Drawer / Audit Logs show bulk runs without loading every row (20k rows ≈ 60 MB of JSON).
- * Returns null when the execution does not exist.
- */
-export async function listExecutionItemLogs(
-  ctx: DbContext,
-  executionId: string,
-  query: ExecutionItemLogPageQuery = {}
-): Promise<ExecutionItemLogPage | null> {
-  const execRow = await ctx.db
-    .select({ id: executions.id })
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
-  if (!execRow) return null;
-
-  const offset = Math.max(0, Math.floor(query.offset ?? 0));
-  const limit = Math.min(
-    ITEM_LOG_PAGE_MAX_LIMIT,
-    Math.max(1, Math.floor(query.limit ?? ITEM_LOG_PAGE_DEFAULT_LIMIT))
-  );
-  const where = query.status
-    ? and(eq(executionItemLogs.executionId, executionId), eq(executionItemLogs.status, query.status))
-    : eq(executionItemLogs.executionId, executionId);
-
-  const [countRows, pageRows] = await Promise.all([
-    ctx.db
-      .select({ status: executionItemLogs.status, n: drizzleSql<number>`count(*)` })
-      .from(executionItemLogs)
-      .where(eq(executionItemLogs.executionId, executionId))
-      .groupBy(executionItemLogs.status)
-      .all(),
-    ctx.db
-      .select()
-      .from(executionItemLogs)
-      .where(where)
-      .orderBy(asc(executionItemLogs.itemIndex), asc(executionItemLogs.createdAt))
-      .limit(limit)
-      .offset(offset)
-      .all(),
-  ]);
-
-  const statusCounts: Partial<Record<ItemStatus, number>> = {};
-  let totalAll = 0;
-  for (const c of countRows) {
-    const n = Number(c.n) || 0;
-    statusCounts[c.status as ItemStatus] = n;
-    totalAll += n;
-  }
-  const total = query.status ? (statusCounts[query.status] ?? 0) : totalAll;
-
-  const patchesByItemId =
-    pageRows.length > 0 ? await listPatchesByExecutionId(ctx, executionId) : new Map();
-
-  return {
-    items: pageRows.map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id))),
-    total,
-    totalAll,
-    offset,
-    limit,
-    statusCounts,
-  };
-}
-
-export async function getExecutionDetail(
-  ctx: DbContext,
-  executionId: string,
-  view: ExecutionDetailViewOptions = {}
-): Promise<ExecutionDetail | null> {
-  const includeItems = view.items !== 'none';
-  const includeOutputs = view.outputs !== 'none';
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
-  if (!execRow) return null;
-
-  const [nodeRows, itemRows, patchesByItemId] = await Promise.all([
-    includeOutputs
-      ? ctx.db
-          .select()
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, executionId))
-          .all()
-      : ctx.db
-          .select({
-            id: executionNodeRuns.id,
-            executionId: executionNodeRuns.executionId,
-            nodeId: executionNodeRuns.nodeId,
-            nodeType: executionNodeRuns.nodeType,
-            nodeLabel: executionNodeRuns.nodeLabel,
-            status: executionNodeRuns.status,
-            itemCount: executionNodeRuns.itemCount,
-            outputPreviewJson: executionNodeRuns.outputPreviewJson,
-            outputJson: drizzleSql<string | null>`NULL`,
-            logsJson: executionNodeRuns.logsJson,
-            error: executionNodeRuns.error,
-            startedAt: executionNodeRuns.startedAt,
-            finishedAt: executionNodeRuns.finishedAt,
-          })
-          .from(executionNodeRuns)
-          .where(eq(executionNodeRuns.executionId, executionId))
-          .all(),
-    includeItems
-      ? ctx.db
-          .select()
-          .from(executionItemLogs)
-          .where(eq(executionItemLogs.executionId, executionId))
-          .all()
-      : Promise.resolve([] as Array<typeof executionItemLogs.$inferSelect>),
-    includeItems
-      ? listPatchesByExecutionId(ctx, executionId)
-      : Promise.resolve(new Map() as Awaited<ReturnType<typeof listPatchesByExecutionId>>),
-  ]);
-
-  const nodeRuns: ExecutionNodeRun[] = nodeRows.map((n) => ({
-    id: n.id,
-    executionId: n.executionId,
-    nodeId: n.nodeId,
-    nodeType: n.nodeType as ExecutionNodeRun['nodeType'],
-    nodeLabel: n.nodeLabel,
-    status: n.status as ExecutionNodeRun['status'],
-    itemCount: n.itemCount,
-    outputPreview: n.outputPreviewJson ? JSON.parse(n.outputPreviewJson) : null,
-    output: n.outputJson ? JSON.parse(n.outputJson) : null,
-    ...(n.logsJson ? { logs: JSON.parse(n.logsJson) as string[] } : {}),
-    error: n.error,
-    startedAt: n.startedAt,
-    finishedAt: n.finishedAt,
-  }));
-
-  const itemLogs: ExecutionItemLog[] = itemRows
-    .sort((a, b) => a.itemIndex - b.itemIndex || a.createdAt.localeCompare(b.createdAt))
-    .map((r) => rowToExecutionItemLog(r, patchesByItemId.get(r.id)));
-
-  return {
-    id: execRow.id,
-    workflowId: execRow.workflowId,
-    workflowName: execRow.workflowName,
-    env: execRow.env as EnvType,
-    mode: execRow.mode as ExecutionMode,
-    targetNodeId: execRow.targetNodeId,
-    parentExecutionId: execRow.parentExecutionId,
-    triggeredBy: execRow.triggeredBy,
-    triggerType: (execRow.triggerType || 'manual') as TriggerType,
-    status: execRow.status as ExecutionDetail['status'],
-    totalItems: execRow.totalItems,
-    successCount: execRow.successCount,
-    failedCount: execRow.failedCount,
-    skippedCount: execRow.skippedCount,
-    exportFileName: execRow.exportFileName,
-    error: execRow.error,
-    startedAt: execRow.startedAt,
-    finishedAt: execRow.finishedAt,
-    nodeRuns,
-    itemLogs,
-    ...(includeItems ? {} : { itemLogsOmitted: true }),
-    ...(includeOutputs ? {} : { nodeOutputsOmitted: true }),
-  };
-}
-
-export async function getExecutionFailureSummary(
-  ctx: DbContext,
-  executionId: string,
-  options: {
-    forbidProd?: boolean;
-    sampleSize?: number;
-    maxItemIdsPerGroup?: number;
-  } = {}
-): Promise<ExecutionFailureSummary> {
-  const detail = await getExecutionDetail(ctx, executionId);
-  if (!detail) {
-    throw new Error(`Execution "${executionId}" not found`);
-  }
-  if (options.forbidProd && detail.env === 'PROD') {
-    throw new Error('MCP security guardrail: Cannot inspect PROD execution failures via MCP.');
-  }
-  return buildExecutionFailureSummary(detail, {
-    sampleSize: options.sampleSize,
-    maxItemIdsPerGroup: options.maxItemIdsPerGroup,
-  });
 }
 
 export async function resumePausedExecution(
@@ -5336,11 +4940,7 @@ export async function resumePausedExecution(
     forbidProd?: boolean;
   } = {}
 ): Promise<{ ok: true; executionId: string; retryFailed: boolean }> {
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
+  const execRow = await getExecutionRow(ctx, executionId);
   if (!execRow) {
     throw new Error(`Execution "${executionId}" not found`);
   }
@@ -5385,11 +4985,7 @@ export async function waitForExecutionProgress(
     maxItemIdsPerGroup?: number;
   } = {}
 ): Promise<WaitForExecutionResult> {
-  const execRow = await ctx.db
-    .select()
-    .from(executions)
-    .where(eq(executions.id, executionId))
-    .get();
+  const execRow = await getExecutionRow(ctx, executionId);
   if (!execRow) {
     throw new Error(`Execution "${executionId}" not found`);
   }

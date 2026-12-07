@@ -2,26 +2,25 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { desc, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   EnvTypeSchema,
   WorkflowGraphSchema,
   type ActiveTasksStreamEvent,
-  type EnvType,
-  type ExecutionMode,
   type ExecutionStreamEvent,
   type ExecutionSummary,
-  type TriggerType,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
-import { executionItemLogs, executions, workflows } from '../db/schema.js';
+import { executionItemLogs } from '../db/schema.js';
 import {
   getExecutionDetail,
   getExecutionFailureSummary,
+  getExecutionSummary,
   inspectProdRiskDeep,
   ITEM_LOG_PAGE_MAX_LIMIT,
   listExecutionItemLogs,
+  listExecutions,
   resumePausedExecution,
   runRegistry,
   startWorkflowExecution,
@@ -98,33 +97,6 @@ const BatchPatchItemsBodySchema = z.object({
     .min(1)
     .max(500),
 });
-
-function rowToSummary(
-  row: typeof executions.$inferSelect,
-  projectIdByWorkflowId?: Map<string, string | null>
-): ExecutionSummary {
-  return {
-    id: row.id,
-    workflowId: row.workflowId,
-    workflowName: row.workflowName,
-    projectId: projectIdByWorkflowId ? (projectIdByWorkflowId.get(row.workflowId) ?? null) : null,
-    env: row.env as EnvType,
-    mode: row.mode as ExecutionMode,
-    targetNodeId: row.targetNodeId,
-    parentExecutionId: row.parentExecutionId,
-    triggeredBy: row.triggeredBy,
-    triggerType: (row.triggerType || 'manual') as TriggerType,
-    status: row.status as ExecutionSummary['status'],
-    totalItems: row.totalItems,
-    successCount: row.successCount,
-    failedCount: row.failedCount,
-    skippedCount: row.skippedCount,
-    exportFileName: row.exportFileName,
-    error: row.error,
-    startedAt: row.startedAt,
-    finishedAt: row.finishedAt,
-  };
-}
 
 export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
   app.post('/api/executions/inspect-risk', async (req, reply) => {
@@ -240,8 +212,7 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       // (The event type carries an ExecutionSummary, never the full detail with item logs.)
       let finishedSummary: ExecutionSummary | null = handle ? { ...handle.snapshot.execution } : null;
       if (!finishedSummary) {
-        const row = await ctx.db.select().from(executions).where(eq(executions.id, id)).get();
-        finishedSummary = row ? rowToSummary(row) : null;
+        finishedSummary = await getExecutionSummary(ctx, id);
       }
       if (finishedSummary) {
         writeEvent({ type: 'execution:finished', execution: finishedSummary });
@@ -335,29 +306,14 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       status?: string;
       limit?: string;
     };
-    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50)));
-    const [rows, wfRows] = await Promise.all([
-      ctx.db.select().from(executions).orderBy(desc(executions.startedAt)).all(),
-      ctx.db.select({ id: workflows.id, projectId: workflows.projectId }).from(workflows).all(),
-    ]);
-
-    const projectIdByWorkflowId = new Map<string, string | null>(
-      wfRows.map((w) => [w.id, w.projectId ?? null])
-    );
-
-    const filtered = rows
-      .filter((r) => !q.workflowId || r.workflowId === q.workflowId)
-      .filter((r) => {
-        if (!q.projectId || q.projectId === '__all__') return true;
-        const projId = projectIdByWorkflowId.get(r.workflowId) ?? null;
-        if (q.projectId === '__unassigned__') return !projId;
-        return projId === q.projectId;
-      })
-      .filter((r) => !q.env || r.env === q.env)
-      .filter((r) => !q.status || r.status === q.status)
-      .slice(0, limit);
-
-    return { items: filtered.map((r) => rowToSummary(r, projectIdByWorkflowId)) };
+    const items = await listExecutions(ctx, {
+      workflowId: q.workflowId,
+      projectId: q.projectId,
+      env: q.env,
+      status: q.status,
+      limit: q.limit !== undefined ? Number(q.limit) : undefined,
+    });
+    return { items };
   });
 
   app.get('/api/executions/:id', async (req, reply) => {

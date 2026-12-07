@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   ExecutionItemLog,
   ExecutionStreamEvent,
@@ -7,6 +10,9 @@ import type {
   WorkflowGraph,
   WorkflowNode,
 } from '@api-ops/shared';
+import { createDatabase, type DbContext } from './db/index.js';
+import { workflows } from './db/schema.js';
+import { patchExecutionItems } from './services/executionPatchService.js';
 import {
   EVENTS_RELEASE_AFTER_FINISH_MS,
   FINISHED_TASK_RETENTION_MS,
@@ -24,7 +30,31 @@ import {
   planWorkflowExecutionGraph,
   topologicalOrder,
 } from './engine/graphPlanner.js';
-import { runRegistry as executorRunRegistry } from './engine/executor.js';
+import {
+  collectAncestorExecutionIds,
+  getExecutionDetail as storeGetExecutionDetail,
+  getExecutionFailureSummary as storeGetExecutionFailureSummary,
+  getExecutionSummary,
+  insertExecutionRecord,
+  insertItemLog,
+  insertNodeRun,
+  ITEM_LOG_PAGE_DEFAULT_LIMIT,
+  ITEM_LOG_PAGE_MAX_LIMIT,
+  listExecutionItemLogs as storeListExecutionItemLogs,
+  listExecutions as storeListExecutions,
+  loadResumeAncestorContext,
+  loadRetryParentContext,
+  rowToExecutionItemLog,
+  updateExecutionRecord,
+  updateNodeRun,
+} from './engine/executionStore.js';
+import {
+  getExecutionDetail as executorGetExecutionDetail,
+  getExecutionFailureSummary as executorGetExecutionFailureSummary,
+  listExecutionItemLogs as executorListExecutionItemLogs,
+  listExecutions as executorListExecutions,
+  runRegistry as executorRunRegistry,
+} from './engine/executor.js';
 
 function makeSummary(id: string, overrides: Partial<ExecutionSummary> = {}): ExecutionSummary {
   return {
@@ -412,5 +442,195 @@ describe('Engine Module: graphPlanner', () => {
     const part = partitionIncomingEdges(graph.edges, 'n3', new Set<string>(), new Set(['e2']));
     expect(part.incoming.length).toBe(1);
     expect(part.activeIncoming.length).toBe(0);
+  });
+});
+
+describe('Engine Module: executionStore', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-execstore-'));
+  let ctx: DbContext;
+
+  beforeAll(async () => {
+    ctx = createDatabase(tempDir);
+    await ctx.db
+      .insert(workflows)
+      .values({
+        id: 'wf_store_1',
+        name: 'Store Test WF',
+        description: '',
+        projectId: null,
+        defaultEnv: 'DEV',
+        graphJson: JSON.stringify({ nodes: [], edges: [] }),
+        createdAt: '2026-12-07T00:00:00.000Z',
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      })
+      .run();
+  });
+
+  afterAll(() => {
+    ctx.sqlite.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('re-exports the exact same executionStore functions from executor.ts', () => {
+    expect(executorGetExecutionDetail).toBe(storeGetExecutionDetail);
+    expect(executorListExecutionItemLogs).toBe(storeListExecutionItemLogs);
+    expect(executorGetExecutionFailureSummary).toBe(storeGetExecutionFailureSummary);
+    expect(executorListExecutions).toBe(storeListExecutions);
+    expect(ITEM_LOG_PAGE_DEFAULT_LIMIT).toBe(200);
+    expect(ITEM_LOG_PAGE_MAX_LIMIT).toBe(1000);
+  });
+
+  it('persists and reads executions, node runs, masked item logs, patches, views, and paging with exact parity', async () => {
+    const exec1 = makeSummary('exec_store_1', {
+      workflowId: 'wf_store_1',
+      workflowName: 'Store Test WF',
+      status: 'running',
+      startedAt: '2026-12-07T01:00:00.000Z',
+    });
+    await insertExecutionRecord(ctx, exec1);
+    await insertNodeRun(ctx, {
+      id: 'nr_store_1',
+      executionId: exec1.id,
+      nodeId: 'code_1',
+      nodeType: 'code',
+      nodeLabel: 'Transform Code',
+      status: 'running',
+      itemCount: 0,
+      startedAt: '2026-12-07T01:00:01.000Z',
+    });
+    await updateNodeRun(ctx, 'nr_store_1', {
+      status: 'success',
+      itemCount: 2,
+      outputPreview: { ok: true, count: 2 },
+      output: { ok: true, rows: [{ a: 1 }, { a: 2 }] },
+      logs: ['line 1', 'line 2'],
+      finishedAt: '2026-12-07T01:00:02.000Z',
+    });
+
+    const item0 = makeItemLog(exec1.id, 0, 'success');
+    const item1 = makeItemLog(exec1.id, 1, 'failed');
+    await insertItemLog(ctx, item1);
+    await insertItemLog(ctx, item0);
+
+    await updateExecutionRecord(ctx, exec1.id, {
+      status: 'completed',
+      totalItems: 2,
+      successCount: 1,
+      failedCount: 1,
+      finishedAt: '2026-12-07T01:00:03.000Z',
+    });
+
+    // Apply a patch to item1 to confirm patch history + originalMappedPayload hydration
+    await patchExecutionItems(ctx, {
+      executionId: exec1.id,
+      patches: [{ itemId: item1.id, setFields: { idx: 99 }, reason: 'Fix row 2' }],
+      defaultReason: 'Fix row 2',
+      requireReason: true,
+      forbidProd: true,
+      forbidSucceededItems: true,
+      patchedBy: 'tester',
+      actorType: 'human',
+    });
+
+    // Full detail check
+    const full = await storeGetExecutionDetail(ctx, exec1.id);
+    expect(full).not.toBeNull();
+    expect(full!.status).toBe('completed');
+    expect(full!.nodeRuns.length).toBe(1);
+    expect(full!.nodeRuns[0].output).toEqual({ ok: true, rows: [{ a: 1 }, { a: 2 }] });
+    expect(full!.nodeRuns[0].logs).toEqual(['line 1', 'line 2']);
+    expect(full!.itemLogs.map((i) => i.itemIndex)).toEqual([0, 1]);
+    expect(full!.itemLogs[0].maskedHeaders).toEqual({ Authorization: 'Be****en' });
+    expect(full!.itemLogs[1].mappedPayload).toEqual({ idx: 99 });
+    expect(full!.itemLogs[1].originalMappedPayload).toEqual({ idx: 1 });
+    expect(full!.itemLogs[1].patches?.length).toBe(1);
+
+    // View options: items=none & outputs=none
+    const slim = await storeGetExecutionDetail(ctx, exec1.id, {
+      items: 'none',
+      outputs: 'none',
+    });
+    expect(slim!.itemLogs).toEqual([]);
+    expect(slim!.itemLogsOmitted).toBe(true);
+    expect(slim!.nodeOutputsOmitted).toBe(true);
+    expect(slim!.nodeRuns[0].output).toBeNull();
+    expect(slim!.nodeRuns[0].outputPreview).toEqual({ ok: true, count: 2 });
+
+    // Paged item logs match full detail ordering, status counts, and patch hydration
+    const page1 = await storeListExecutionItemLogs(ctx, exec1.id, { offset: 0, limit: 1 });
+    const page2 = await storeListExecutionItemLogs(ctx, exec1.id, { offset: 1, limit: 1 });
+    expect(page1!.total).toBe(2);
+    expect(page1!.totalAll).toBe(2);
+    expect(page1!.statusCounts).toEqual({ success: 1, failed: 1 });
+    expect([...page1!.items, ...page2!.items]).toEqual(full!.itemLogs);
+
+    const failedOnly = await storeListExecutionItemLogs(ctx, exec1.id, { status: 'failed' });
+    expect(failedOnly!.total).toBe(1);
+    expect(failedOnly!.totalAll).toBe(2);
+    expect(failedOnly!.items[0].id).toBe(item1.id);
+
+    // listExecutions & getExecutionSummary
+    const listed = await storeListExecutions(ctx, {
+      workflowId: 'wf_store_1',
+      projectId: '__unassigned__',
+      env: 'DEV',
+      status: 'completed',
+    });
+    expect(listed.map((e) => e.id)).toEqual([exec1.id]);
+    expect((await getExecutionSummary(ctx, exec1.id))?.id).toBe(exec1.id);
+
+    // Failure summary & ancestor/retry/resume context loaders
+    const failSummary = await storeGetExecutionFailureSummary(ctx, exec1.id);
+    expect(failSummary.totalFailedItems).toBe(1);
+    expect(failSummary.failedCount).toBe(1);
+
+    const exec2 = makeSummary('exec_store_2', {
+      workflowId: 'wf_store_1',
+      workflowName: 'Store Test WF',
+      mode: 'resume_incomplete',
+      parentExecutionId: exec1.id,
+      status: 'completed',
+      startedAt: '2026-12-07T02:00:00.000Z',
+    });
+    await insertExecutionRecord(ctx, exec2);
+
+    const ancestors = await collectAncestorExecutionIds(ctx, exec2.id, 'wf_store_1');
+    expect(ancestors).toEqual([exec2.id, exec1.id]);
+
+    const retryCtx = await loadRetryParentContext(ctx, exec1.id);
+    expect(retryCtx.parentFailedTopNodeIds.has('loop_1')).toBe(true);
+    expect(retryCtx.savedParentNodeOutputs.get('code_1')).toEqual({
+      ok: true,
+      rows: [{ a: 1 }, { a: 2 }],
+    });
+
+    const resumeCtx = await loadResumeAncestorContext(ctx, [exec1.id]);
+    expect(resumeCtx.ancestorSucceededTopNodeIds.has('code_1')).toBe(true);
+
+    // rowToExecutionItemLog handles direct serialization cleanly
+    const mappedRow = rowToExecutionItemLog(
+      {
+        id: 'item_raw',
+        executionId: exec1.id,
+        loopNodeId: 'loop_1',
+        itemIndex: 5,
+        status: 'success',
+        originalRowJson: '{"k":"v"}',
+        mappedPayloadJson: '{"k":"v"}',
+        httpMethod: 'GET',
+        requestUrl: 'http://example.test',
+        maskedHeadersJson: '{"X-Api-Key":"ab****yz"}',
+        requestBodyJson: null,
+        httpStatus: 200,
+        responseBodyJson: '{"ok":true}',
+        errorMessage: null,
+        durationMs: 5,
+        stepsJson: null,
+        createdAt: '2026-12-07T01:00:05.000Z',
+      },
+      undefined
+    );
+    expect(mappedRow.maskedHeaders).toEqual({ 'X-Api-Key': 'ab****yz' });
+    expect(mappedRow.responseBody).toEqual({ ok: true });
   });
 });
