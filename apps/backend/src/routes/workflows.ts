@@ -31,6 +31,7 @@ import {
   createWorkflowVersion,
   diffWorkflowVersions,
   getWorkflowVersionById,
+  isLayoutOnlyChange,
   listWorkflowVersions,
   toVersionSummary,
   rollbackWorkflowToVersion,
@@ -290,8 +291,14 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
       return sendConflict();
     }
 
-    if (graphOrNameChanged) {
-      const nextGraph = JSON.parse(nextGraphJson) as WorkflowGraph;
+    const nameChanged = nextName !== existing.name;
+    const nextGraph = JSON.parse(nextGraphJson) as WorkflowGraph;
+    // Layout-only saves (node drags) still bump the revision above but never create a version.
+    if (
+      nameChanged ||
+      (nextGraphJson !== existing.graphJson &&
+        !isLayoutOnlyChange(JSON.parse(existing.graphJson) as WorkflowGraph, nextGraph))
+    ) {
       await createWorkflowVersion(ctx, {
         workflowId: id,
         name: nextName,

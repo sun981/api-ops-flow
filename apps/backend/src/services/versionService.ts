@@ -1,4 +1,4 @@
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, lte, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import type {
   WorkflowGraph,
@@ -20,6 +20,34 @@ function rowToVersion(row: typeof workflowVersions.$inferSelect): WorkflowVersio
     createdBy: row.createdBy,
     createdAt: row.createdAt,
   };
+}
+
+const DEFAULT_VERSION_KEEP = 50;
+
+/** WORKFLOW_VERSION_KEEP: default 50, 0 = keep all, otherwise floored and clamped to [5, 10000]. Read at call time. */
+export function getWorkflowVersionKeep(): number {
+  const raw = process.env.WORKFLOW_VERSION_KEEP;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_VERSION_KEEP;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_VERSION_KEEP;
+  const floored = Math.floor(n);
+  if (floored === 0) return 0;
+  return Math.min(10000, Math.max(5, floored));
+}
+
+function stripPositions(graph: WorkflowGraph): string {
+  return JSON.stringify({
+    ...graph,
+    nodes: graph.nodes.map((n) => {
+      const { position: _position, ...rest } = n;
+      return rest;
+    }),
+  });
+}
+
+/** True when the graphs differ only in node positions (a canvas drag). */
+export function isLayoutOnlyChange(prev: WorkflowGraph, next: WorkflowGraph): boolean {
+  return stripPositions(prev) === stripPositions(next);
 }
 
 export async function getLatestWorkflowVersionNumber(
@@ -63,6 +91,19 @@ export async function createWorkflowVersion(
       createdAt: now,
     })
     .run();
+
+  const keep = getWorkflowVersionKeep();
+  if (keep > 0) {
+    await ctx.db
+      .delete(workflowVersions)
+      .where(
+        and(
+          eq(workflowVersions.workflowId, params.workflowId),
+          lte(workflowVersions.versionNumber, nextVersion - keep)
+        )
+      )
+      .run();
+  }
 
   return {
     id,

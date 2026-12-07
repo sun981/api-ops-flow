@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from './server.js';
-import { getLatestWorkflowVersionNumber } from './services/versionService.js';
+import type { WorkflowGraph } from '@api-ops/shared';
+import {
+  getLatestWorkflowVersionNumber,
+  getWorkflowVersionKeep,
+  isLayoutOnlyChange,
+} from './services/versionService.js';
 
 type Backend = Awaited<ReturnType<typeof buildApp>>;
 
@@ -186,5 +191,116 @@ describe('workflow versions: metadata-only list', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+function delayGraph(delayMs: number, x = 40): WorkflowGraph {
+  return {
+    nodes: [
+      {
+        id: 'wait_1',
+        type: 'wait',
+        position: { x, y: 100 },
+        data: { label: 'Wait', config: { delayMs } },
+      },
+    ],
+    edges: [],
+  } as unknown as WorkflowGraph;
+}
+
+describe('workflow versions: layout-only skip + retention', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-wfv4-'));
+  let backend: Backend;
+
+  beforeAll(async () => {
+    backend = await buildApp({ dataDir: tempDir, serveStatic: false });
+  });
+
+  afterEach(() => {
+    delete process.env.WORKFLOW_VERSION_KEEP;
+  });
+
+  afterAll(async () => {
+    await backend.app.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const create = async (name: string, g: WorkflowGraph) => {
+    const res = await backend.app.inject({
+      method: 'POST',
+      url: '/api/workflows',
+      payload: { name, defaultEnv: 'DEV', graph: g },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json().item as { id: string; revision: number };
+  };
+  const put = (id: string, payload: Record<string, unknown>) =>
+    backend.app.inject({ method: 'PUT', url: `/api/workflows/${id}`, payload });
+  const versions = async (id: string) =>
+    (await backend.app.inject({ method: 'GET', url: `/api/workflows/${id}/versions` })).json()
+      .items as Array<{ id: string; versionNumber: number }>;
+
+  it('isLayoutOnlyChange', () => {
+    const base = delayGraph(100);
+    expect(isLayoutOnlyChange(base, delayGraph(100, 500))).toBe(true);
+    expect(isLayoutOnlyChange(base, delayGraph(100))).toBe(true);
+    expect(isLayoutOnlyChange(base, delayGraph(200))).toBe(false);
+    const withEdge = { ...base, edges: [{ id: 'e1', source: 'a', target: 'b' }] } as unknown as WorkflowGraph;
+    expect(isLayoutOnlyChange(base, withEdge)).toBe(false);
+    const renamed = delayGraph(100);
+    renamed.nodes[0].data.label = 'Renamed';
+    expect(isLayoutOnlyChange(base, renamed)).toBe(false);
+  });
+
+  it('layout-only save makes no version but bumps revision', async () => {
+    const wf = await create('Layout', delayGraph(100));
+    const before = (await versions(wf.id)).length;
+    const r1 = await put(wf.id, { graph: delayGraph(100, 300) });
+    const r2 = await put(wf.id, { graph: delayGraph(100, 600) });
+    expect(r2.json().item.revision).toBe(wf.revision + 2);
+    expect(r1.statusCode).toBe(200);
+    expect((await versions(wf.id)).length).toBe(before);
+  });
+
+  it('config change makes a version', async () => {
+    const wf = await create('Config', delayGraph(100));
+    const before = (await versions(wf.id)).length;
+    await put(wf.id, { graph: delayGraph(250) });
+    expect((await versions(wf.id)).length).toBe(before + 1);
+  });
+
+  it('retention keeps the newest N and rollback to a pruned version is 404', async () => {
+    process.env.WORKFLOW_VERSION_KEEP = '5';
+    const wf = await create('Retention', delayGraph(0));
+    const v1 = (await versions(wf.id))[0];
+    for (let i = 1; i <= 8; i += 1) await put(wf.id, { graph: delayGraph(i * 10) });
+    const nums = (await versions(wf.id)).map((v) => v.versionNumber);
+    expect(nums).toEqual([9, 8, 7, 6, 5]);
+    const res = await backend.app.inject({
+      method: 'POST',
+      url: `/api/workflows/${wf.id}/versions/${v1.id}/rollback`,
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('getWorkflowVersionKeep parsing', () => {
+    expect(getWorkflowVersionKeep()).toBe(50);
+    process.env.WORKFLOW_VERSION_KEEP = '0';
+    expect(getWorkflowVersionKeep()).toBe(0);
+    process.env.WORKFLOW_VERSION_KEEP = '2';
+    expect(getWorkflowVersionKeep()).toBe(5);
+    process.env.WORKFLOW_VERSION_KEEP = '99999';
+    expect(getWorkflowVersionKeep()).toBe(10000);
+    process.env.WORKFLOW_VERSION_KEEP = '12.9';
+    expect(getWorkflowVersionKeep()).toBe(12);
+    process.env.WORKFLOW_VERSION_KEEP = 'abc';
+    expect(getWorkflowVersionKeep()).toBe(50);
+  });
+
+  it('keep=0 keeps all versions', async () => {
+    process.env.WORKFLOW_VERSION_KEEP = '0';
+    const wf = await create('KeepAll', delayGraph(0));
+    for (let i = 1; i <= 8; i += 1) await put(wf.id, { graph: delayGraph(i * 10) });
+    expect((await versions(wf.id)).length).toBe(9);
   });
 });
