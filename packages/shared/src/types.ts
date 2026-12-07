@@ -1617,10 +1617,43 @@ export interface ExecutionNodeRun {
   itemCount: number;
   outputPreview: unknown;
   output: unknown;
+  /** True when `output` is capped (hydration/SSE) or externalized; full output is available via `/node-runs/:nodeId/output`. */
+  outputCapped?: boolean;
+  /** Byte length of the full stored `output_json` (when known without reconstructing externalized loop items). */
+  outputFullBytes?: number;
   logs?: string[];
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
+}
+
+export interface ExecutionNodeOutputResponse {
+  nodeId: string;
+  executionId: string;
+  output: unknown;
+  outputFullBytes: number;
+}
+
+/**
+ * Compact persisted representation of a depth-0 loop node's `output_json` when its full
+ * `items` array exceeds the inline threshold and is externalized to `execution_item_logs`.
+ */
+export interface ExternalizedLoopOutput {
+  _itemsExternalized: true;
+  _executionId: string;
+  _loopNodeId: string;
+  _totalItems: number;
+  _previewCount: number;
+  items: unknown[];
+  total: number;
+  completed: number;
+  successCount: number;
+  failedCount: number;
+  skippedCount?: number;
+  stoppedEarly?: boolean;
+  autoStoppedReason: string | null;
+  aborted: boolean;
+  [key: string]: unknown;
 }
 
 export interface ExecutionStepLog {
@@ -1664,6 +1697,8 @@ export interface ExecutionItemLog {
   errorMessage: string | null;
   durationMs: number;
   steps?: ExecutionStepLog[];
+  /** Extra fields produced by a Merge node (`extraFields`) inside a loop iteration. */
+  extra?: Record<string, unknown>;
   patches?: ExecutionItemPatch[];
   createdAt: string;
 }
@@ -1675,6 +1710,8 @@ export interface ExecutionDetail extends ExecutionSummary {
   itemLogsOmitted?: boolean;
   /** True when the caller asked for `outputs=none`: each `nodeRuns[].output` is null; `outputPreview` is still filled. */
   nodeOutputsOmitted?: boolean;
+  /** True when the caller asked for `outputs=capped`: large `nodeRuns[].output` payloads are bounded previews. */
+  nodeOutputsCapped?: boolean;
 }
 
 /**
@@ -1685,8 +1722,8 @@ export interface ExecutionDetail extends ExecutionSummary {
 export interface ExecutionDetailViewOptions {
   /** `'none'` skips loading `execution_item_logs` (and their patches). Default `'all'`. */
   items?: 'all' | 'none';
-  /** `'none'` drops the full `nodeRuns[].output` blobs but keeps `outputPreview`. Default `'full'`. */
-  outputs?: 'full' | 'none';
+  /** `'capped'` bounds large `nodeRuns[].output` blobs (marking `outputCapped: true`); `'none'` drops them. Default `'full'`. */
+  outputs?: 'full' | 'capped' | 'none';
 }
 
 /** Query for `GET /api/executions/:id/items` (paged item logs). */
@@ -1722,6 +1759,8 @@ export type ExecutionStreamEvent =
       itemCount: number;
       outputPreview: unknown;
       output?: unknown;
+      outputCapped?: boolean;
+      outputFullBytes?: number;
       dataPreview?: string;
       durationMs?: number;
       error?: string | null;
