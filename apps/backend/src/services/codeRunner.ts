@@ -410,19 +410,43 @@ export function detectPythonBinary(): string | null {
   return null;
 }
 
-/** Exactly what is written to the sandbox child's stdin (reference-sharing JSON, see codePayloadCodec). */
+/**
+ * Whether the code can read the `nodes` / `context` globals. Only whole-line comments are stripped
+ * (`//` for JS, `#` for Python); matches inside strings and inline comments count as "used" because a
+ * false "used" only costs payload size while a false "unused" would break user code (e.g.
+ * `globalThis['nodes']`). `eval` of a computed global name is not detected (documented limitation).
+ */
+export function detectCodeContextUsage(
+  code: string,
+  language: CodeLanguage
+): { nodes: boolean; context: boolean } {
+  const commentPrefix = language === 'python' ? '#' : '//';
+  const stripped = String(code ?? '')
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(commentPrefix))
+    .join('\n');
+  return { nodes: /\bnodes\b/.test(stripped), context: /\bcontext\b/.test(stripped) };
+}
+
+/**
+ * Exactly what is written to the sandbox child's stdin (reference-sharing JSON, see codePayloadCodec).
+ * Fields the code cannot read are dropped: `nodes` / `context` unless referenced, and `originalRows`
+ * unless this is legacy multi-item `per_item` mode (the only branch that reads it).
+ */
 export function buildCodeStdinPayload(input: CodeRunInput): string {
+  const usage = detectCodeContextUsage(input.code, input.language);
+  const readsOriginalRows = input.mode === 'per_item' && !input.singleItemMode;
   return encodeSharedJson({
     code: input.code,
     mode: input.mode,
     singleItemMode: Boolean(input.singleItemMode),
     items: input.items ?? [],
-    originalRows: input.originalRows ?? [],
+    originalRows: readsOriginalRows ? (input.originalRows ?? []) : [],
     item: input.item,
     index: input.index ?? 0,
     originalRow: input.originalRow ?? null,
-    nodes: input.nodes ?? {},
-    context: input.context ?? {},
+    nodes: usage.nodes ? (input.nodes ?? {}) : {},
+    context: usage.context ? (input.context ?? {}) : {},
     params: input.params ?? {},
     inputs: input.inputs ?? {},
     sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,

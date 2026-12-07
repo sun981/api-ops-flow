@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildCodeStdinPayload, detectPythonBinary, runUserCode } from './services/codeRunner.js';
+import { DEFAULT_JS_CODE, DEFAULT_JS_PER_ITEM_CODE } from '@api-ops/shared';
+import {
+  buildCodeStdinPayload,
+  detectCodeContextUsage,
+  detectPythonBinary,
+  runUserCode,
+} from './services/codeRunner.js';
+import { decodeSharedJson } from './services/codePayloadCodec.js';
 
 function makeRows(n: number, cols = 30): Array<Record<string, unknown>> {
   return Array.from({ length: n }, (_, i) =>
@@ -54,5 +61,52 @@ describe('Code payload sharing', () => {
       code: 'item.a = 2; return originalRow.a;',
     });
     expect(r.result).toEqual([2]);
+  });
+});
+
+describe('detectCodeContextUsage', () => {
+  const cases: Array<[string, string, 'javascript' | 'python', boolean, boolean]> = [
+    ['DEFAULT_JS_CODE', DEFAULT_JS_CODE, 'javascript', false, false],
+    ['DEFAULT_JS_PER_ITEM_CODE', DEFAULT_JS_PER_ITEM_CODE, 'javascript', false, false],
+    ['nodes ref', 'return nodes.excel_1.rows.length;', 'javascript', true, false],
+    ['context ref', 'return context.loop.item;', 'javascript', false, true],
+    ['globalThis bracket', "return globalThis['nodes'];", 'javascript', true, false],
+    ['inline comment counts', 'const x = 1; // context', 'javascript', false, true],
+    ['word boundary', 'const nodesCount = 1;', 'javascript', false, false],
+    ['python comment', '# nodes and context\nreturn inputs.get("id")', 'python', false, false],
+    ['python context', 'return context["excel_1"]', 'python', false, true],
+  ];
+  it.each(cases)('%s', (_name, code, language, nodes, context) => {
+    expect(detectCodeContextUsage(code, language)).toEqual({ nodes, context });
+  });
+});
+
+describe('Code payload slimming', () => {
+  it('loop-style payload stays small', () => {
+    const rows = makeRows(30000);
+    const ctx = { excel_1: { rows, items: rows }, loop: { item: rows[0] } };
+    const payload = buildCodeStdinPayload({
+      language: 'javascript',
+      mode: 'per_item',
+      singleItemMode: true,
+      code: DEFAULT_JS_CODE,
+      inputs: { id: 'REC-1' },
+      item: rows[0],
+      originalRow: rows[0],
+      nodes: ctx,
+      context: ctx,
+    });
+    expect(payload.length).toBeLessThan(100_000);
+  });
+
+  it('all_items omits originalRows', () => {
+    const payload = buildCodeStdinPayload({
+      language: 'javascript',
+      mode: 'all_items',
+      code: 'return 1;',
+      items: [{ a: 1 }],
+      originalRows: Array.from({ length: 10 }, (_, i) => ({ i })),
+    });
+    expect((decodeSharedJson(payload) as { originalRows: unknown[] }).originalRows).toEqual([]);
   });
 });
