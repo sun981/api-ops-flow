@@ -773,6 +773,64 @@ export const WorkflowGraphSchema = z.object({
 });
 export type WorkflowGraph = z.infer<typeof WorkflowGraphSchema>;
 
+// Flexible graph/patch schemas (used by MCP authoring tools where position & edge.id are optional)
+export const FlexibleWorkflowNodeSchema = z.object({
+  id: z.string().min(1),
+  type: NodeTypeSchema,
+  position: z
+    .object({
+      x: z.number(),
+      y: z.number(),
+    })
+    .optional(),
+  data: z.object({
+    label: z.string(),
+    nodeNumber: z.number().int().positive().optional(),
+    disabled: z.boolean().optional(),
+    pinnedOutput: z.unknown().optional(),
+    note: z.string().optional(),
+    showNoteOnCanvas: z.boolean().optional(),
+    config: z.record(z.unknown()).default({}),
+  }),
+});
+
+export const FlexibleWorkflowEdgeSchema = z.object({
+  id: z.string().optional(),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  sourceHandle: z.string().nullable().optional(),
+  targetHandle: z.string().nullable().optional(),
+  label: z.string().optional(),
+});
+
+export const FlexibleWorkflowGraphSchema = z.object({
+  nodes: z.array(FlexibleWorkflowNodeSchema),
+  edges: z.array(FlexibleWorkflowEdgeSchema),
+});
+
+export const WorkflowPatchNodeSchema = z.object({
+  id: z.string().min(1),
+  type: NodeTypeSchema.optional(),
+  position: z
+    .object({
+      x: z.number(),
+      y: z.number(),
+    })
+    .optional(),
+  replaceConfig: z.boolean().optional(),
+  data: z
+    .object({
+      label: z.string().optional(),
+      nodeNumber: z.number().int().positive().optional(),
+      disabled: z.boolean().optional(),
+      pinnedOutput: z.unknown().optional(),
+      note: z.string().optional(),
+      showNoteOnCanvas: z.boolean().optional(),
+      config: z.record(z.unknown()).optional(),
+    })
+    .optional(),
+});
+
 export const CustomNodeDefinitionSchema = z.object({
   id: z.string(),
   name: z.string().min(1),
