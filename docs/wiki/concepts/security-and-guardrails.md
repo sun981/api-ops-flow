@@ -46,8 +46,11 @@ source_files:
 
 | Runtime | Command | Env Passed | Protections |
 | :--- | :--- | :--- | :--- |
-| **JavaScript** | `process.execPath` (`node -e ...`) | `{ NODE_NO_WARNINGS: '1', TZ }` *(stripped — ไม่มี `APP_SECRET_KEY`)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `MAX_OUTPUT_BYTES` (15 MB) |
-| **Python 3** | `python3 -I -c ...` *(isolated mode)* | `{ PYTHONIOENCODING: 'utf-8', PATH }` *(stripped)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `MAX_OUTPUT_BYTES` (15 MB) |
+| **JavaScript** | `process.execPath` (`node -e ...`) | `{ NODE_NO_WARNINGS: '1', TZ }` *(stripped — ไม่มี `APP_SECRET_KEY`)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `CODE_MAX_OUTPUT_MB` (default 128 MB, 1–1024, นับเป็น bytes) |
+| **Python 3** | `python3 -I -c ...` *(isolated mode)* | `{ PYTHONIOENCODING: 'utf-8', PATH }` *(stripped)* | `timeoutMs` (500–60,000ms), `AbortSignal` kill, `CODE_MAX_OUTPUT_MB` (default 128 MB, 1–1024, นับเป็น bytes) |
+
+
+**Payload slimming (Issue #14):** `buildCodeStdinPayload()` ส่งเฉพาะข้อมูลที่โค้ดอ่านได้ลง stdin ของ child — (1) เข้ารหัสด้วย reference-sharing JSON (`services/codePayloadCodec.ts`: object/array ที่ถูกอ้างหลายครั้งถูกเขียนครั้งเดียวด้วย `{"$__def"}` และอ้างด้วย `{"$__ref"}`; ถ้าข้อมูลผู้ใช้มี key `$__def`/`$__ref`/`$__enc` จะ fallback เป็น JSON ธรรมดา) ทั้ง JS และ Python runner ถอดรหัสก่อนรันโค้ด, (2) ส่ง `nodes` / `context` เฉพาะเมื่อโค้ดมีคำว่า `nodes` / `context` (ตัดเฉพาะบรรทัดที่เป็น comment ทั้งบรรทัด `//` หรือ `#`; ตรงใน string ก็นับว่าใช้ จึงรองรับ `globalThis['nodes']`; `eval` ของชื่อที่คำนวณไม่รองรับ), (3) ส่ง `originalRows` เฉพาะโหมด legacy `per_item` หลายแถว. ผลข้างเคียงที่ยอมรับ: `item` กับ `originalRow` อาจเป็น object เดียวกันใน child (ตรงกับที่ executor ทำใน process เดียวกันอยู่แล้ว) จึงการแก้ `item` ใน legacy per-item มองเห็นผ่าน `originalRow`; มี test ล็อกพฤติกรรมนี้. stdout ถูกเก็บเป็น `Buffer[]` และ decode ครั้งเดียวตอนจบ เพื่อไม่ให้อักขระหลายไบต์ (เช่นไทย) ที่ตกคร่อม pipe chunk กลายเป็น U+FFFD.
 
 ---
 

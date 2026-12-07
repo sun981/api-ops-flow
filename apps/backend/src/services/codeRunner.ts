@@ -6,9 +6,22 @@ import type {
   CodeExecutionMode,
   CodeLanguage,
 } from '@api-ops/shared';
+import { decodeSharedJson, encodeSharedJson } from './codePayloadCodec.js';
 
 const RESULT_MARKER = '__API_OPS_RESULT__:';
-const MAX_OUTPUT_BYTES = 15 * 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_MB = 128;
+
+/**
+ * Max bytes of child stdout (the JSON result). Env `CODE_MAX_OUTPUT_MB`: integer MB, default 128,
+ * clamped to [1, 1024]. Read on every call so tests / operators can change it without a reload.
+ */
+export function getCodeMaxOutputBytes(): number {
+  const parsed = Number(process.env.CODE_MAX_OUTPUT_MB);
+  const mb = Number.isFinite(parsed) && process.env.CODE_MAX_OUTPUT_MB?.trim()
+    ? Math.min(1024, Math.max(1, Math.floor(parsed)))
+    : DEFAULT_MAX_OUTPUT_MB;
+  return mb * 1024 * 1024;
+}
 
 /**
  * File URL of the built Code SDK (`@api-ops/shared/code-sdk` → shared `dist/codeSdk/index.js`).
@@ -75,6 +88,8 @@ const JS_RUNNER_SCRIPT = `
 const fs = require('node:fs');
 const util = require('node:util');
 const vm = require('node:vm');
+
+const decodeSharedJson = ${decodeSharedJson.toString()};
 
 function parseJsError(err) {
   const name = err && err.name ? String(err.name) : 'Error';
@@ -146,7 +161,7 @@ function parseJsError(err) {
 
 async function main() {
   const raw = fs.readFileSync(0, 'utf8');
-  const payload = JSON.parse(raw);
+  const payload = decodeSharedJson(raw);
   const logs = [];
   const pushLog = (level, args) => {
     const line = args.map((a) => (typeof a === 'string' ? a : util.inspect(a, { depth: 4, colors: false }))).join(' ');
@@ -303,13 +318,29 @@ def format_py_error(exc):
         details["snippet"] = snippet
     return headline, details
 
+def decode_shared_json(raw):
+    if not raw.startswith('{"$__enc'):
+        return json.loads(raw)
+    defs = {}
+    def hook(d):
+        if "$__ref" in d:
+            return defs[d["$__ref"]]
+        if "$__def" in d:
+            defs[d["$__def"]] = d["$__val"]
+            return d["$__val"]
+        return d
+    parsed = json.loads(raw, object_hook=hook)
+    if isinstance(parsed, dict) and parsed.get("$__enc") == "shared-v1":
+        return parsed["body"]
+    return parsed
+
 class _SdkUnavailable:
     def __getattr__(self, name):
         raise RuntimeError("sdk is JavaScript-only in this version. See Handbook: sdk/overview")
 
 def main():
     raw = sys.stdin.read()
-    payload = json.loads(raw)
+    payload = decode_shared_json(raw)
     code = payload.get("code", "")
     mode = payload.get("mode", "all_items")
     single_item = bool(payload.get("singleItemMode", False))
@@ -391,6 +422,49 @@ export function detectPythonBinary(): string | null {
   return null;
 }
 
+/**
+ * Whether the code can read the `nodes` / `context` globals. Only whole-line comments are stripped
+ * (`//` for JS, `#` for Python); matches inside strings and inline comments count as "used" because a
+ * false "used" only costs payload size while a false "unused" would break user code (e.g.
+ * `globalThis['nodes']`). `eval` of a computed global name is not detected (documented limitation).
+ */
+export function detectCodeContextUsage(
+  code: string,
+  language: CodeLanguage
+): { nodes: boolean; context: boolean } {
+  const commentPrefix = language === 'python' ? '#' : '//';
+  const stripped = String(code ?? '')
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(commentPrefix))
+    .join('\n');
+  return { nodes: /\bnodes\b/.test(stripped), context: /\bcontext\b/.test(stripped) };
+}
+
+/**
+ * Exactly what is written to the sandbox child's stdin (reference-sharing JSON, see codePayloadCodec).
+ * Fields the code cannot read are dropped: `nodes` / `context` unless referenced, and `originalRows`
+ * unless this is legacy multi-item `per_item` mode (the only branch that reads it).
+ */
+export function buildCodeStdinPayload(input: CodeRunInput): string {
+  const usage = detectCodeContextUsage(input.code, input.language);
+  const readsOriginalRows = input.mode === 'per_item' && !input.singleItemMode;
+  return encodeSharedJson({
+    code: input.code,
+    mode: input.mode,
+    singleItemMode: Boolean(input.singleItemMode),
+    items: input.items ?? [],
+    originalRows: readsOriginalRows ? (input.originalRows ?? []) : [],
+    item: input.item,
+    index: input.index ?? 0,
+    originalRow: input.originalRow ?? null,
+    nodes: usage.nodes ? (input.nodes ?? {}) : {},
+    context: usage.context ? (input.context ?? {}) : {},
+    params: input.params ?? {},
+    inputs: input.inputs ?? {},
+    sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,
+  });
+}
+
 export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
   const timeoutMs = Math.min(60000, Math.max(500, input.timeoutMs ?? 10000));
   const started = Date.now();
@@ -428,6 +502,9 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
       windowsHide: true,
     });
 
+    const outputLimitBytes = getCodeMaxOutputBytes();
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -477,10 +554,14 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
     }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-      if (stdout.length > MAX_OUTPUT_BYTES) {
+      stdoutChunks.push(chunk);
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > outputLimitBytes) {
         child.kill();
-        finishErr('Code execution output exceeded maximum size limit (15 MB)');
+        stdoutChunks.length = 0;
+        finishErr(
+          `Code execution output exceeded maximum size limit (${outputLimitBytes / (1024 * 1024)} MB)`
+        );
       }
     });
 
@@ -494,6 +575,9 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
 
     child.on('close', (exitCode) => {
       if (settled) return;
+      // Decode once so multi-byte characters split across pipe chunks stay intact.
+      stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      stdoutChunks.length = 0;
       const durationMs = Date.now() - started;
       const markerIdx = stdout.lastIndexOf(RESULT_MARKER);
       if (markerIdx === -1) {
@@ -551,21 +635,7 @@ export async function runUserCode(input: CodeRunInput): Promise<CodeRunResult> {
       }
     });
 
-    const stdinPayload = JSON.stringify({
-      code: input.code,
-      mode: input.mode,
-      singleItemMode: Boolean(input.singleItemMode),
-      items: input.items ?? [],
-      originalRows: input.originalRows ?? [],
-      item: input.item,
-      index: input.index ?? 0,
-      originalRow: input.originalRow ?? null,
-      nodes: input.nodes ?? {},
-      context: input.context ?? {},
-      params: input.params ?? {},
-      inputs: input.inputs ?? {},
-      sdkModuleUrl: input.sdkModuleUrl === undefined ? CODE_SDK_MODULE_URL : input.sdkModuleUrl,
-    });
+    const stdinPayload = buildCodeStdinPayload(input);
 
     child.stdin.write(stdinPayload, 'utf8');
     child.stdin.end();
