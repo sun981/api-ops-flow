@@ -152,3 +152,17 @@ updated: 2026-12-06
   - *esbuild-bundled string injected into the runner:* adds a build step and a second artifact to keep in sync. Its load-time gain matters only if the budget is exceeded, so it stays the documented fallback (same public API).
   - *Vendoring dayjs/lodash into the sandbox:* adds third-party code to the sandbox and a larger load. It also does not know Thai/BE/Excel rules, which would still need custom code that diverges from the pipe and mapper rules.
 - **Consequences:** `sdk.date.parse('01/12/2568')` returns `'2025-12-01'` in preview, workflow runs (top-level, loop body) and per-item legacy nodes. The Docker image copies `packages/shared/dist` and `apps/backend/handbook`. A smoke test of the rebuilt `docker compose` image (2026-12-07) confirmed `sdk.date.parse`, `/api/handbook` and MCP `get_handbook_page` inside the container. Each JS spawn costs ~12–15 ms more. New SDK functions must stay inside `codeSdk/` and keep the module cheap to load: anything heavy at module level breaks the benchmark test.
+
+---
+
+## ADR-015: Workflow Version Retention, Layout-Only Skip & Graph-Free Lists (Issue #15, Phase 1)
+- **Status:** Accepted (2026-12-07)
+- **Context:** With a 30k-row x 30-column Excel node (33.6 MB graph) every save got slower (1.4 s to 2.8 s by save 15) because `createWorkflowVersion()` loaded every version, graph included, only to compute the next number. `GET /versions` returned every full graph (456 MB at 15 versions) although the UI reads only counts. Every save that changed the graph string, even a node drag, added a version, and nothing was deleted. `GET /api/workflows` and `PUT` returned full graphs too.
+- **Decision:**
+  1. **Next version via `max(version_number)`**; `createWorkflowVersion` builds its return value without re-selecting the row.
+  2. **Stored `node_count`/`edge_count`** on `workflow_versions` (idempotent `ensureColumn` + boot backfill with `json_array_length`), so the versions list and rollback response are metadata-only summaries (`WorkflowVersionSummary`).
+  3. **Layout-only saves create no version** (`isLayoutOnlyChange`: equal after stripping node `position`) but still bump `revision`, so live sync and optimistic concurrency are unchanged.
+  4. **Retention** `WORKFLOW_VERSION_KEEP` (default 50, `0` = keep all, otherwise clamped to 5..10000, read at call time): prune `version_number <= new - keep` after insert. Rollback to a pruned version is 404, as for an unknown id.
+  5. **`?graph=none`** on `GET /api/workflows` and `PUT /api/workflows/:id` returns `WorkflowListItem` (counts computed in SQL, `graph_json` never selected). Default responses and MCP tools are unchanged; the frontend keeps list items in state and opens a workflow with `GET /api/workflows/:id`, guarded by a request-sequence counter so a slow fetch never paints over a newer open.
+- **Alternatives rejected:** a separate summary endpoint (more surface, same effect); deleting versions by age (counts are predictable, age is not); skipping versions for all non-name changes (loses real history).
+- **Consequences:** Older versions beyond the keep window are gone for good. Excel rows still live in the graph, so the 35 MB body limit and `graphOverride` on Run remain until Phase 2 moves rows out of the graph.
