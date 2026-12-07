@@ -66,7 +66,7 @@ import type {
   WorkflowLiveEvent,
   WorkflowNodeComment,
   WorkflowStreamMessage,
-  WorkflowVersion,
+  WorkflowVersionSummary,
   WorkflowVersionDiff,
 } from '@api-ops/shared';
 
@@ -1135,8 +1135,8 @@ export const api = {
   },
 
   // Workflow Versioning, Diff & Rollback
-  async listWorkflowVersions(workflowId: string): Promise<WorkflowVersion[]> {
-    const res = await apiFetch<{ items: WorkflowVersion[] }>(
+  async listWorkflowVersions(workflowId: string): Promise<WorkflowVersionSummary[]> {
+    const res = await apiFetch<{ items: WorkflowVersionSummary[] }>(
       `/api/workflows/${workflowId}/versions`
     );
     return res.items;
@@ -1157,7 +1157,7 @@ export const api = {
   async rollbackWorkflowVersion(
     workflowId: string,
     versionId: string
-  ): Promise<{ item: Workflow; version: WorkflowVersion }> {
+  ): Promise<{ item: Workflow; version: WorkflowVersionSummary }> {
     return apiFetch(`/api/workflows/${workflowId}/versions/${versionId}/rollback`, {
       method: 'POST',
     });

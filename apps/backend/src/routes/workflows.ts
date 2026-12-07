@@ -32,6 +32,7 @@ import {
   diffWorkflowVersions,
   getWorkflowVersionById,
   listWorkflowVersions,
+  toVersionSummary,
   rollbackWorkflowToVersion,
 } from '../services/versionService.js';
 import { isValidCronExpression } from '../services/schedulerService.js';
@@ -380,7 +381,7 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: DbContext) {
         changeSummary: 'Baseline snapshot',
         createdBy: existing.createdBy ?? 'system',
       });
-      versions = [v1];
+      versions = [toVersionSummary(v1)];
     }
     return { items: versions };
   });

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { GitCompare, History, RotateCcw, X } from 'lucide-react';
-import type { Workflow, WorkflowVersion, WorkflowVersionDiff } from '@api-ops/shared';
+import type { Workflow, WorkflowVersionSummary, WorkflowVersionDiff } from '@api-ops/shared';
 import { api } from '../api/client';
 
 interface WorkflowHistoryModalProps {
@@ -20,7 +20,7 @@ export function WorkflowHistoryModal({
   onClose,
   onRolledBack,
 }: WorkflowHistoryModalProps) {
-  const [versions, setVersions] = useState<WorkflowVersion[]>([]);
+  const [versions, setVersions] = useState<WorkflowVersionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [fromId, setFromId] = useState<string>('');
   const [toId, setToId] = useState<string>('');
@@ -63,7 +63,7 @@ export function WorkflowHistoryModal({
 
   if (!open || !workflowId) return null;
 
-  const handleRollback = async (ver: WorkflowVersion) => {
+  const handleRollback = async (ver: WorkflowVersionSummary) => {
     setConfirmRollbackId(null);
     setRollingBackId(ver.id);
     setError(null);
@@ -177,7 +177,7 @@ export function WorkflowHistoryModal({
                     </div>
                     <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
                       <span>
-                        {ver.graph.nodes.length} nodes · {ver.graph.edges.length} edges
+                        {ver.nodeCount} nodes · {ver.edgeCount} edges
                       </span>
                       <span>
                         {ver.createdBy || 'human'} · {new Date(ver.createdAt).toLocaleString()}

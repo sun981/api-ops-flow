@@ -873,6 +873,11 @@ export interface WorkflowVersion {
   createdAt: string;
 }
 
+export type WorkflowVersionSummary = Omit<WorkflowVersion, 'graph'> & {
+  nodeCount: number;
+  edgeCount: number;
+};
+
 export interface WorkflowVersionDiff {
   fromVersion: number;
   toVersion: number;

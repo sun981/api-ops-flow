@@ -4,6 +4,7 @@ import type {
   WorkflowGraph,
   WorkflowVersion,
   WorkflowVersionDiff,
+  WorkflowVersionSummary,
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { workflows, workflowVersions } from '../db/schema.js';
@@ -55,6 +56,8 @@ export async function createWorkflowVersion(
       versionNumber: nextVersion,
       name: params.name,
       graphJson: JSON.stringify(params.graph),
+      nodeCount: params.graph.nodes.length,
+      edgeCount: params.graph.edges.length,
       changeSummary: params.changeSummary ?? '',
       createdBy: params.createdBy ?? 'human',
       createdAt: now,
@@ -73,17 +76,33 @@ export async function createWorkflowVersion(
   };
 }
 
+export function toVersionSummary(version: WorkflowVersion): WorkflowVersionSummary {
+  const { graph, ...meta } = version;
+  return { ...meta, nodeCount: graph.nodes.length, edgeCount: graph.edges.length };
+}
+
+/** Metadata only: never selects graph_json (it can be tens of MB per version). */
 export async function listWorkflowVersions(
   ctx: DbContext,
   workflowId: string
-): Promise<WorkflowVersion[]> {
+): Promise<WorkflowVersionSummary[]> {
   const rows = await ctx.db
-    .select()
+    .select({
+      id: workflowVersions.id,
+      workflowId: workflowVersions.workflowId,
+      versionNumber: workflowVersions.versionNumber,
+      name: workflowVersions.name,
+      nodeCount: workflowVersions.nodeCount,
+      edgeCount: workflowVersions.edgeCount,
+      changeSummary: workflowVersions.changeSummary,
+      createdBy: workflowVersions.createdBy,
+      createdAt: workflowVersions.createdAt,
+    })
     .from(workflowVersions)
     .where(eq(workflowVersions.workflowId, workflowId))
     .orderBy(desc(workflowVersions.versionNumber))
     .all();
-  return rows.map(rowToVersion);
+  return rows.map((r) => ({ ...r, nodeCount: r.nodeCount ?? 0, edgeCount: r.edgeCount ?? 0 }));
 }
 
 export async function getWorkflowVersionById(
@@ -181,7 +200,7 @@ export async function rollbackWorkflowToVersion(
   workflowId: string,
   versionId: string,
   actor?: string | null
-): Promise<{ version: WorkflowVersion; restoredGraph: WorkflowGraph } | null> {
+): Promise<{ version: WorkflowVersionSummary; restoredGraph: WorkflowGraph } | null> {
   const target = await getWorkflowVersionById(ctx, workflowId, versionId);
   if (!target) return null;
 
@@ -212,5 +231,5 @@ export async function rollbackWorkflowToVersion(
     createdBy: actor ?? 'human',
   });
 
-  return { version: newVer, restoredGraph: target.graph };
+  return { version: toVersionSummary(newVer), restoredGraph: target.graph };
 }
