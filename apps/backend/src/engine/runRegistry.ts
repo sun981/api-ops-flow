@@ -48,8 +48,8 @@ export interface ActiveRunHandle {
 }
 
 /**
- * How long a finished run keeps its full SSE replay buffer. The buffer holds every item:logged event
- * (full request/response bodies) plus full node outputs, i.e. ~5 KB per bulk row. Clients reconnect
+ * How long a finished run keeps its SSE replay buffer. The buffer holds an item:logged event per row
+ * (slim items since Issue #8 Stage 3) plus node outputs. Clients reconnect
  * with exponential backoff capped at 10s, so 30s covers a reconnect around finish; after that a
  * subscriber gets only `execution:finished` and loads details from the DB like any past run.
  */
