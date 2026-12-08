@@ -268,3 +268,32 @@ updated: 2026-12-08
   - Note that XLSX with the default `arrayMode: multi_sheet` does not stream: it still hydrates. Only `csv` (where `multi_sheet` falls back to `json`) and the `json` / `delimiter` array modes stream.
   - CSV output is byte-identical to `generateDataExport()`. XLSX cells match, except that ExcelJS writes strings inline in streaming mode (`useSharedStrings: false`), and an empty-string cell then reads back as `null`. It shows as an empty cell in Excel either way. The ADR-020 `execution_logs` report has the same behaviour.
   - The pages are read three times. That is SQLite I/O, not heap, and no elapsed-time change could be measured.
+
+## ADR-022: Slim `item:logged` Events in the SSE Replay Buffer; Clients Backfill Full Items (Issue #8, Stage 3)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-019 to ADR-021 the replay buffer still held every `item:logged` event with its full `ExecutionItemLog` (payloads, headers, bodies, steps, Merge `extra`) until 30 s after the run, the largest per-row cost left in the heap. The user approved Stage 3.
+- **Decision:**
+  1. `RunRegistry.emit()` hands live listeners the full event. Only the copy pushed into the buffer gets `toSlimExecutionItemLog(item)`: id, execution id, loop node id, `itemIndex`, status, HTTP method/status, error message, duration, `createdAt` and `_slim: true`. `ExecutionStreamEvent['item:logged'].item` is typed `ExecutionItemLog | SlimExecutionItemLog`, and `isSlimExecutionItemLog()` tells them apart.
+  2. So a client that connects or reconnects mid-run (including `?after=` / `Last-Event-ID`) gets slim items for every replayed row and live, full items after that. Every engine site inserts the item log into SQLite before it emits (all modes, `dry_run` included), so the full rows are always there to load.
+  3. `packages/shared/src/itemLogBackfill.ts`:
+     - `createItemLogBackfiller()` collects slim ids (250 ms debounce, skipping ids already received in full).
+     - It calls `backfillExecutionItemLogs()`, which reads `GET /api/executions/:id/items` in 1,000-row pages from offset 0 until every wanted id is found or the pages end, then hands the rows to `mergeItemLogsById()` (replace by id, order by `itemIndex`, `createdAt`).
+     - Errors retry after 2 s, up to 3 times.
+     - `App.tsx` uses it in the Execution Drawer (flushed on `execution:finished` / stream end, disposed on detach) and in the Dry-run panel, which stays loading until the backfill finishes.
+- **Alternatives rejected:**
+  - *Drop `item:logged` from the buffer entirely:* the drawer would not know a backfill is needed, nor which rows changed status while disconnected.
+  - *Backfill by "all pages" or `total`:* chases a growing run and re-downloads everything; stopping on the wanted id set ends as soon as the replayed rows are loaded. Rows inserted mid-backfill only repeat a row on the next page (merged by id), and they reach the client live anyway.
+- **Benchmark (20,000 rows; same pipeline and method as ADR-020):** see the table below; `exportHash` matched the baseline in every run.
+
+  | | Baseline (ADR-019) | Stage 2 + step 5 (ADR-020/021) | Stage 3 |
+  |---|---|---|---|
+  | Loop-phase peak heap (no export) | 76.5 MB | 74–76 MB | 55.3 MB |
+  | Heap right after finish | 69.8–70.8 MB | 70.3–70.7 MB | 47.9–48.0 MB |
+  | `execution_logs` export peak | 78.6 MB | 75.7 MB | 57.2 MB |
+  | `upstream_items` export peak | 120.5 MB | 76.2 MB | 58.5 MB |
+
+  3,000 rows: heap after finish 38.1–38.5 MB, export peaks 44.2–44.8 MB. Hashes: 3,000 rows `e768ebbc218bc375` / `aa1622d6101cc1ce`, 20,000 rows `c5ebd07b38e50175` / `baa28615d4e692da`. Elapsed 19–20 s at 20,000 rows (noise range of earlier runs: 19–61 s).
+- **Consequences:**
+  - SSE contract change for external consumers: replayed `item:logged` items have no payloads or bodies. Live events are unchanged.
+  - A reconnecting browser downloads the replayed rows' full items over HTTP instead of SSE. It is the same data it received before, now on demand.
+  - A slim id that is never found (execution deleted) is dropped after one full pass.

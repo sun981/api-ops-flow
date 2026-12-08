@@ -115,6 +115,8 @@ flowchart TD
 
 **Replay buffer compaction & stable SSE ids (Issue #8, Stage 1):** ทุก event ได้เลขลำดับถาวร (`eventSeqs`, `nextEventSeq`) ซึ่งเป็น SSE `id:` และไม่ใช่ตำแหน่งใน buffer อีกต่อไป ระหว่างรัน `compactReplayBuffer()` จะเก็บเฉพาะ `loop:node_step` ล่าสุด `REPLAY_NODE_STEP_LIMIT` (`500`, เท่ากับจำนวน trace ที่ Live Node Trace แสดง) และ `loop:progress` ล่าสุดต่อ `loopNodeId` (บีบทุก `REPLAY_COMPACT_BATCH` = `1000` event) ส่วน event อื่นทั้งหมด (รวม `item:logged` ทุกแถว) ยังอยู่ครบตามลำดับเดิม `?after=<id>` / `Last-Event-ID` ใช้เลขลำดับนี้ จึงยัง resume ถูกต้องแม้ event เก่าถูกทิ้งไป และ listener ของ `handle.emitter` ได้ `(event, seq)` (20,000 แถว: buffer จาก 120,009 เหลือ ~20,511 event, peak heap 94 → 77 MB)
 
+**Slim `item:logged` ใน replay buffer (Issue #8, Stage 3, ADR-022):** `RunRegistry.emit()` ส่ง `item:logged` พร้อม `ExecutionItemLog` เต็มให้ listener ที่ต่ออยู่ (SSE ที่ต่ออยู่ได้ item เต็มเหมือนเดิม) แต่เก็บลง buffer เป็น `SlimExecutionItemLog` (`toSlimExecutionItemLog`: `id`, `executionId`, `loopNodeId`, `itemIndex`, `status`, `httpMethod`, `httpStatus`, `errorMessage`, `durationMs`, `createdAt`, `_slim: true` — ไม่มี payload / headers / body / steps / extra) ดังนั้น client ที่ต่อหรือ reconnect กลางรัน (รวม `?after=` / `Last-Event-ID`) จะได้ item แบบ slim สำหรับทุกแถวที่ replay และต้องโหลด item เต็มจาก `GET /api/executions/:id/items` — engine insert ลง SQLite ก่อน emit เสมอ (ทุกโหมดรวม `dry_run`) จึงมีแถวให้โหลดแน่นอน; Frontend ใช้ `createItemLogBackfiller()` (`packages/shared/src/itemLogBackfill.ts`): สะสม id ของ slim item แล้ว (debounce 250 ms) อ่านหน้าทีละ 1,000 แถวจนเจอทุก id ที่ต้องการ แล้ว `mergeItemLogsById` (เรียง `itemIndex`, `createdAt`) ทั้งใน Execution Drawer และ Dry-run panel (ซึ่งรอ backfill เสร็จก่อนเลิก loading)
+
 | Event `type` | Emitted When | Key Payload |
 | :--- | :--- | :--- |
 | `execution:started` | เริ่มรัน | `execution` summary |
@@ -122,7 +124,7 @@ flowchart TD
 | `node:completed` | โหนด top-level หรือ body node (หลังจบ loop) เสร็จ | `nodeId`, `status`, `itemCount`, `outputPreview`, `output` (capped ≤ ~24 KB สำหรับโหนดใหญ่/externalized loop), `outputCapped`, `outputFullBytes`, `durationMs`, `error` |
 | `loop:node_step` | ทุกโหนดย่อยใน Loop (ทั้ง `started` และ `completed`) | `loopNodeId`, `loopDepth`, `iterationPath` (`Row 1/4 › Sub 2/3`), `nodeId`, `phase`, `status`, `branch`, `durationMs`, `dataPreview` |
 | `loop:progress` | จบแต่ละ iteration | `loopNodeId`, `completed`, `total`, `successCount`, `failedCount` |
-| `item:logged` | บันทึก audit log 1 รายการ | `item` (`ExecutionItemLog` พร้อม `maskedHeaders`) |
+| `item:logged` | บันทึก audit log 1 รายการ | `item`: live = `ExecutionItemLog` เต็ม (พร้อม `maskedHeaders`); replay จาก buffer = `SlimExecutionItemLog` (`_slim: true`, ไม่มี payload/body — โหลดเต็มจาก `GET /api/executions/:id/items`, #8 Stage 3) |
 | `execution:paused` | หยุดชั่วคราวเมื่อ `pauseOnError` ทำงาน | `execution` summary (`status: 'paused'`), `reason` |
 | `execution:resumed` | กด Resume งานที่ paused อยู่ | `execution` summary (`status: 'running'`), `retryFailed` |
 | `execution:finished` | จบการรัน (`completed`/`failed`/`stopped`) | `execution` summary สุดท้าย |

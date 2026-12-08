@@ -10,6 +10,26 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-08] perf | Slim `item:logged` in the SSE replay buffer + client backfill (Issue #8, Stage 3)
+- **User decision:** do Stage 3 (keep `itemIndex` order everywhere).
+- **Change:**
+  - **`packages/shared/src/types.ts`:** `SlimExecutionItemLog`, `isSlimExecutionItemLog()` and `toSlimExecutionItemLog()`; the `item:logged` event item is `ExecutionItemLog | SlimExecutionItemLog`.
+  - **`apps/backend/src/engine/runRegistry.ts`:** the buffer stores slim `item:logged` items, and live listeners still get the full item.
+  - **`packages/shared/src/itemLogBackfill.ts`:** `backfillExecutionItemLogs()`, `createItemLogBackfiller()` and `mergeItemLogsById()`.
+  - **`apps/frontend/src/App.tsx`:** the Execution Drawer and the Dry-run panel backfill replayed slim items from `GET /api/executions/:id/items`.
+- **Result (20,000 rows):** heap after finish 70.7 -> 47.9 MB; loop-phase peak (no export) 76.5 -> 55.3 MB; `execution_logs` export peak 78.6 -> 57.2 MB; `upstream_items` export peak 120.5 (baseline) / 76.2 (step 5) -> 58.5 MB. `exportHash` matched the baseline at 3,000 and 20,000 rows in both modes. The 57.4 MB ADR-021 figure (slim estimate) is confirmed by the real build (58.5 MB).
+- **Verification:**
+  - `itemLogBackfill.test.ts` (9 tests): wanted-id stop, end of pages, cancel, mid-backfill insert, debounce and skip, flush, retry then give up, dispose, merge order.
+  - `issue8Stage3.test.ts` (3 tests, over real HTTP SSE):
+    - the buffer is slim while a live listener sees full items;
+    - connecting while paused replays 11 slim rows that the items endpoint backfills in full, including the failed row's response; staying connected through the resume gives 29 full live rows;
+    - reconnecting with `?after=` and with `Last-Event-ID` replays exactly the missed rows, slim;
+    - replayed and live ids cover all 40 item logs;
+    - `dry_run` rows can be backfilled.
+  - `issue8ReplayBuffer.test.ts` now expects slim buffered items.
+  - The frontend has no test runner. In the `dev-all` preview, a demo run paused on row 3 was re-attached after a page reload: the stream replayed 3 slim items (no `mappedPayload`), the drawer made one `/items?offset=0&limit=1000` request and showed all 3 rows with full payload and response, and after Resume the retried row arrived live in full. No console errors. The Docker smoke test was not run (Docker Desktop off).
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md` (SSE contract), `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md` (ADR-022), `log.md`.
+
 ## [2026-12-08] perf | Streaming flat `upstream_items` export from externalized loops (Issue #8, Stage 2 step 5)
 - **User decision:** stream the flat array modes (`json` / `delimiter`, and `csv`, which falls back to `json`).
 - **Change:**
