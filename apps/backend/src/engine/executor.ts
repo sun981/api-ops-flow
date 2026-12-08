@@ -6,47 +6,34 @@ import {
   applyMultiTableFieldMappings,
   buildExecutionFailureSummary,
   buildExportTablesFromItems,
-  capNodeOutputForHydration,
   CodeNodeConfigSchema,
   compactLoopOutputForStorage,
   ComponentInputConfigSchema,
   ComponentOutputConfigSchema,
   computeSqlQueryDiagnostics,
   CustomNodeInstanceConfigSchema,
-  DbOperationConfigSchema,
   deriveFlowOutput,
   evaluateIfCondition,
   evaluateSwitchNode,
   ExcelInputConfigSchema,
   ExportExcelConfigSchema,
   FieldMapperConfigSchema,
-  HttpRequestConfigSchema,
   IfConditionConfigSchema,
   isExternalizedLoopOutput,
   isLegacyPerItemCodeConfig,
-  isMutatingDbOperation,
-  isMutatingDbSql,
-  LOOP_INLINE_ITEMS_LIMIT,
-  LOOP_INLINE_MAX_BYTES,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
   resolveCodeInputs,
   resolveExpressionValue,
-  resolveJsonTemplate,
   resolveTemplatePreservingType,
-  resolveTemplateString,
   sanitizeSqlAlias,
   SetFieldsConfigSchema,
   SqlQueryConfigSchema,
   SwitchConfigSchema,
   WaitConfigSchema,
   type ActiveExecutionSnapshot,
-  type CompactLoopOutputOptions,
   type CustomNodeDefinition,
-  type DbDialect,
-  type DbOperationConfig,
-  type DbOperationType,
   type EnvType,
   type ExecutionDetail,
   type ExecutionFailureSummary,
@@ -55,10 +42,8 @@ import {
   type ExecutionStepLog,
   type ExecutionStreamEvent,
   type ExecutionSummary,
-  type HttpRequestConfig,
   type ItemStatus,
   type MapperTableInput,
-  type SetFieldsConfig,
   type SqlTableInput,
   type TriggerType,
   type WorkflowGraph,
@@ -66,31 +51,15 @@ import {
 } from '@api-ops/shared';
 import type { DbContext } from '../db/index.js';
 import { customNodes as customNodesTable, workflows } from '../db/schema.js';
-import {
-  buildFullUrl,
-  resolveConnectionForExecution,
-  resolveDbConnectionForExecution,
-} from '../services/connectionService.js';
-import { buildParameterizedSql, executeSqlAgainstDatabase } from '../services/dbDriverService.js';
 import { runUserCode } from '../services/codeRunner.js';
 import { runSandboxedSqlQuery } from '../services/sqlQueryRunner.js';
 import { verifyApprovalFingerprintForExecution } from '../services/draftReviewService.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
 import { generateDataExport, generateExportReport } from '../services/excelService.js';
-import {
-  decodeBase64Payload,
-  inferMimeType,
-  inspectLocalFilePath,
-  MAX_UPLOAD_BYTES,
-  readSafeLocalFile,
-  readUploadedFile,
-} from '../services/fileStorageService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
 import { getPatchedItemLogIds } from '../services/executionPatchService.js';
-import { maskHeadersForAudit } from '../security/crypto.js';
 import { runRegistry } from './runRegistry.js';
 import {
-  getActiveRiskNodeIds,
   partitionIncomingEdges,
   planCompositeSubGraph,
   planLoopBodyGraph,
@@ -109,11 +78,24 @@ import {
   listExecutionItemLogRowsByExecutionIds,
   loadResumeAncestorContext,
   loadRetryParentContext,
-  safeJsonStringify,
   updateExecutionRecord,
   updateNodeRun,
   type SavedLoopSourceRef,
 } from './executionStore.js';
+import {
+  applySetFields,
+  buildNodeCompletedSseOutput,
+  getLoopCompactionOptionsFromEnv,
+  makePreview,
+  sleep,
+  summarizeDataPreview,
+} from './engineUtils.js';
+import {
+  assertCustomNodesApprovedRecursive,
+  inspectProdRiskDeep,
+} from './prodGuardrails.js';
+import { executeHttpRequestNode } from './nodes/httpNode.js';
+import { dbOutToStepLog, executeDbOperationNode } from './nodes/dbNode.js';
 
 export {
   EVENTS_RELEASE_AFTER_FINISH_MS,
@@ -180,40 +162,8 @@ export {
   type UpdateExecutionPatch,
   type UpdateNodeRunPatch,
 } from './executionStore.js';
-
-export function getLoopCompactionOptionsFromEnv(): Pick<
-  CompactLoopOutputOptions,
-  'inlineItemsLimit' | 'inlineMaxBytes'
-> {
-  const rawItems = process.env.API_OPS_LOOP_INLINE_ITEMS_LIMIT;
-  const rawBytes = process.env.API_OPS_LOOP_INLINE_MAX_BYTES;
-  const parsedItems = rawItems !== undefined && rawItems !== '' ? Number(rawItems) : NaN;
-  const parsedBytes = rawBytes !== undefined && rawBytes !== '' ? Number(rawBytes) : NaN;
-  return {
-    inlineItemsLimit:
-      Number.isFinite(parsedItems) && parsedItems >= 0
-        ? Math.floor(parsedItems)
-        : LOOP_INLINE_ITEMS_LIMIT,
-    inlineMaxBytes:
-      Number.isFinite(parsedBytes) && parsedBytes >= 1024
-        ? Math.floor(parsedBytes)
-        : LOOP_INLINE_MAX_BYTES,
-  };
-}
-
-function buildNodeCompletedSseOutput(
-  persistedOutput: unknown,
-  outputBytes: number | null
-): { output: unknown; outputCapped?: boolean; outputFullBytes?: number } {
-  const isExt = isExternalizedLoopOutput(persistedOutput);
-  const cappedRes = capNodeOutputForHydration(persistedOutput);
-  const isCapped = cappedRes.capped || isExt;
-  return {
-    output: cappedRes.output,
-    ...(isCapped ? { outputCapped: true } : {}),
-    ...(isCapped && !isExt && outputBytes !== null ? { outputFullBytes: outputBytes } : {}),
-  };
-}
+export { getLoopCompactionOptionsFromEnv } from './engineUtils.js';
+export { inspectProdRisk, inspectProdRiskDeep, type ProdRiskAction } from './prodGuardrails.js';
 
 export interface StartExecutionParams {
   workflowId: string;
@@ -233,320 +183,11 @@ export interface StartExecutionParams {
   pauseTimeoutMs?: number;
 }
 
-function setNestedPathValue(target: Record<string, unknown>, pathStr: string, value: unknown): void {
-  const parts = pathStr.split('.').map((p) => p.trim()).filter(Boolean);
-  if (parts.length === 0) return;
-  let curr: Record<string, unknown> = target;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const key = parts[i];
-    if (typeof curr[key] !== 'object' || curr[key] === null || Array.isArray(curr[key])) {
-      curr[key] = {};
-    }
-    curr = curr[key] as Record<string, unknown>;
-  }
-  curr[parts[parts.length - 1]] = value;
-}
-
-function applySetFields(
-  cfg: SetFieldsConfig,
-  baseInput: unknown,
-  runtimeContext: Record<string, unknown>
-): Record<string, unknown> {
-  const result: Record<string, unknown> =
-    cfg.keepExisting && baseInput && typeof baseInput === 'object' && !Array.isArray(baseInput)
-      ? structuredClone(baseInput as Record<string, unknown>)
-      : {};
-
-  for (const field of cfg.fields) {
-    const key = field.key.trim();
-    if (!key) continue;
-    let val: unknown;
-    switch (field.valueType) {
-      case 'string':
-        val = resolveTemplateString(field.value, runtimeContext);
-        break;
-      case 'number': {
-        const s = resolveTemplateString(field.value, runtimeContext).trim();
-        const n = Number(s);
-        val = Number.isNaN(n) ? null : n;
-        break;
-      }
-      case 'boolean': {
-        const s = resolveTemplateString(field.value, runtimeContext).trim().toLowerCase();
-        val = ['true', '1', 'yes', 'y'].includes(s);
-        break;
-      }
-      case 'json':
-        val = resolveJsonTemplate(field.value, runtimeContext);
-        break;
-      case 'auto':
-      default:
-        val = resolveTemplatePreservingType(field.value, runtimeContext);
-        break;
-    }
-    setNestedPathValue(result, key, val);
-  }
-  return result;
-}
-
 interface ItemInputEntry {
   itemIndex: number;
   item: unknown;
   originalRow: Record<string, unknown> | null;
   priorSteps?: ExecutionStepLog[];
-}
-
-function summarizeDataPreview(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'string') return val.slice(0, 60);
-  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  if (typeof val === 'object') {
-    const o = val as Record<string, unknown>;
-    if (typeof o.email === 'string' && o.email) return o.email;
-    if (typeof o['อีเมลบริษัท'] === 'string' && o['อีเมลบริษัท']) return String(o['อีเมลบริษัท']);
-    if (typeof o.fullName === 'string' && o.fullName) return o.fullName;
-    if (typeof o.name === 'string' && o.name) return o.name;
-    if (typeof o.fileName === 'string' && o.fileName) return o.fileName;
-    if (typeof o.method === 'string' && o.status !== undefined) {
-      return `${o.method} → HTTP ${o.status ?? 'ERR'}`;
-    }
-    if (typeof o.operation === 'string' && typeof o.dialect === 'string') {
-      const opTag = `DB ${o.operation.toUpperCase()}`;
-      const tbl = typeof o.table === 'string' && o.table ? ` ${o.table}` : '';
-      const cnt =
-        typeof o.affectedRows === 'number' && o.operation !== 'select'
-          ? `${o.affectedRows} affected`
-          : `${Number(o.rowCount ?? 0)} row(s)`;
-      return `${opTag}${tbl} · ${cnt}`;
-    }
-    if (Array.isArray(o.activePorts) && typeof o.componentName === 'string') {
-      return `${o.componentName} → [${(o.activePorts as string[]).join(', ')}]`;
-    }
-    if (Array.isArray(o.items)) {
-      const first = o.items[0];
-      const firstHint = first ? summarizeDataPreview(first) : '';
-      return `${o.items.length} item(s)${firstHint ? ` · ${firstHint}` : ''}`;
-    }
-    const raw = safeJsonStringify(val);
-    return raw.length > 56 ? `${raw.slice(0, 56)}…` : raw;
-  }
-  return '';
-}
-
-function makePreview(val: unknown): unknown {
-  if (val === null || val === undefined) return val;
-  if (Array.isArray(val)) return val.slice(0, 5);
-  if (typeof val === 'object') {
-    const obj = val as Record<string, unknown>;
-    const extTotal = isExternalizedLoopOutput(val) ? val._totalItems : null;
-    const preview: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (Array.isArray(v)) {
-        preview[k] = v.slice(0, 5);
-        preview[`_${k}Total`] = k === 'items' && extTotal !== null ? extTotal : v.length;
-      } else {
-        preview[k] = v;
-      }
-    }
-    return preview;
-  }
-  return val;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (signal) {
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      if (signal.aborted) {
-        clearTimeout(timer);
-        resolve();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
-  });
-}
-
-export interface ProdRiskAction {
-  nodeId: string;
-  label: string;
-  method: string;
-  path: string;
-}
-
-export function inspectProdRisk(graph: WorkflowGraph, mode: ExecutionMode, targetNodeId?: string) {
-  if (mode === 'dry_run') {
-    return {
-      hasMutatingRequests: false,
-      mutatingActions: [] as ProdRiskAction[],
-      estimatedRows: 0,
-    };
-  }
-  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
-
-  const mutatingActions: ProdRiskAction[] = [];
-  for (const n of graph.nodes) {
-    if (!activeIds.has(n.id)) continue;
-    if (n.type === 'http_request') {
-      const cfg = HttpRequestConfigSchema.parse(n.data.config);
-      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method)) {
-        mutatingActions.push({
-          nodeId: n.id,
-          label: n.data.label,
-          method: cfg.method,
-          path: cfg.path,
-        });
-      }
-    } else if (n.type === 'db_operation') {
-      const cfg = DbOperationConfigSchema.parse(n.data.config);
-      if (isMutatingDbOperation(cfg)) {
-        mutatingActions.push({
-          nodeId: n.id,
-          label: n.data.label,
-          method: `DB ${cfg.operation.toUpperCase()}`,
-          path:
-            cfg.operation === 'raw_sql'
-              ? cfg.rawSql.replace(/\s+/g, ' ').slice(0, 64)
-              : cfg.table || '(table)',
-        });
-      }
-    }
-  }
-
-  const excelNode = graph.nodes.find((n) => activeIds.has(n.id) && n.type === 'excel_input');
-  let estimatedRows = 1;
-  if (excelNode) {
-    const cfg = ExcelInputConfigSchema.parse(excelNode.data.config);
-    estimatedRows = mode === 'test_first_row' ? Math.min(1, cfg.rows.length) : cfg.rows.length;
-  }
-
-  return {
-    hasMutatingRequests: mutatingActions.length > 0,
-    mutatingActions,
-    estimatedRows,
-  };
-}
-
-/**
- * Deep async PROD risk inspector: inspects top-level HTTP & DB mutations AND
- * recursively inspects inside every Composite Component's `subGraph` so mutating
- * actions can never be hidden inside a Component to bypass the PROD 409 guard.
- */
-export async function inspectProdRiskDeep(
-  ctx: DbContext,
-  graph: WorkflowGraph,
-  mode: ExecutionMode,
-  targetNodeId?: string
-): Promise<{
-  hasMutatingRequests: boolean;
-  mutatingActions: ProdRiskAction[];
-  estimatedRows: number;
-}> {
-  const base = inspectProdRisk(graph, mode, targetNodeId);
-  if (mode === 'dry_run') return base;
-
-  const activeIds = getActiveRiskNodeIds(graph, mode, targetNodeId);
-
-  const actions: ProdRiskAction[] = [...base.mutatingActions];
-
-  const scanCompositeGraph = async (
-    subGraph: WorkflowGraph,
-    labelPrefix: string,
-    visitedIds: Set<string>,
-    depth: number
-  ) => {
-    if (depth > 6) return;
-    for (const inner of subGraph.nodes) {
-      if (inner.type === 'sticky_note' || inner.data.disabled) continue;
-      if (inner.type === 'http_request') {
-        const cfg = HttpRequestConfigSchema.parse(inner.data.config);
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(cfg.method)) {
-          actions.push({
-            nodeId: `${labelPrefix}:${inner.id}`,
-            label: `${labelPrefix} › ${inner.data.label}`,
-            method: cfg.method,
-            path: cfg.path,
-          });
-        }
-      } else if (inner.type === 'db_operation') {
-        const cfg = DbOperationConfigSchema.parse(inner.data.config);
-        if (isMutatingDbOperation(cfg)) {
-          actions.push({
-            nodeId: `${labelPrefix}:${inner.id}`,
-            label: `${labelPrefix} › ${inner.data.label}`,
-            method: `DB ${cfg.operation.toUpperCase()}`,
-            path:
-              cfg.operation === 'raw_sql'
-                ? cfg.rawSql.replace(/\s+/g, ' ').slice(0, 64)
-                : cfg.table || '(table)',
-          });
-        }
-      } else if (inner.type === 'custom_node') {
-        const inst = CustomNodeInstanceConfigSchema.parse(inner.data.config);
-        if (inst.customNodeId && !visitedIds.has(inst.customNodeId)) {
-          const def = await getCustomNodeById(ctx, inst.customNodeId);
-          if (def?.kind === 'composite' && def.subGraph) {
-            const nextVisited = new Set(visitedIds);
-            nextVisited.add(def.id);
-            await scanCompositeGraph(
-              def.subGraph,
-              `${labelPrefix} › ${inner.data.label}`,
-              nextVisited,
-              depth + 1
-            );
-          }
-        }
-      }
-    }
-  };
-
-  for (const n of graph.nodes) {
-    if (!activeIds.has(n.id) || n.type !== 'custom_node') continue;
-    const inst = CustomNodeInstanceConfigSchema.parse(n.data.config);
-    if (!inst.customNodeId) continue;
-    const def = await getCustomNodeById(ctx, inst.customNodeId);
-    if (def?.kind === 'composite' && def.subGraph) {
-      await scanCompositeGraph(def.subGraph, n.data.label, new Set([def.id]), 1);
-    }
-  }
-
-  return {
-    hasMutatingRequests: actions.length > 0,
-    mutatingActions: actions,
-    estimatedRows: base.estimatedRows,
-  };
-}
-
-async function assertCustomNodesApprovedRecursive(
-  ctx: DbContext,
-  graph: WorkflowGraph,
-  visited = new Set<string>(),
-  depth = 0
-): Promise<void> {
-  if (depth > 8) return;
-  for (const n of graph.nodes) {
-    if (n.type !== 'custom_node' || n.data.disabled) continue;
-    const cfg = CustomNodeInstanceConfigSchema.parse(n.data.config);
-    if (!cfg.customNodeId || visited.has(cfg.customNodeId)) continue;
-    visited.add(cfg.customNodeId);
-    const def = await getCustomNodeById(ctx, cfg.customNodeId);
-    if (!def) {
-      throw new Error(`Custom node "${cfg.customNodeId}" not found.`);
-    }
-    if (def.reviewStatus !== 'approved') {
-      throw new Error(
-        `Custom node "${def.name}" is "${def.reviewStatus}" and cannot run on PROD until approved by a human.`
-      );
-    }
-    if (def.kind === 'composite' && def.subGraph) {
-      await assertCustomNodesApprovedRecursive(ctx, def.subGraph, visited, depth + 1);
-    }
-  }
 }
 
 export async function startWorkflowExecution(
@@ -668,627 +309,6 @@ export async function startWorkflowExecution(
   );
 
   return summary;
-}
-
-async function executeHttpRequestNode(
-  ctx: DbContext,
-  node: WorkflowNode,
-  env: EnvType,
-  runtimeContext: Record<string, unknown>,
-  signal: AbortSignal,
-  dryRun = false
-): Promise<{
-  ok: boolean;
-  status: number | null;
-  body: unknown;
-  headers: Record<string, string>;
-  durationMs: number;
-  method: string;
-  url: string;
-  maskedHeaders: Record<string, string>;
-  requestBody: unknown;
-  errorMessage: string | null;
-}> {
-  const cfg: HttpRequestConfig = HttpRequestConfigSchema.parse(node.data.config);
-  const resolvedConn = await resolveConnectionForExecution(ctx, cfg.connectionId, env);
-
-  const resolvedPath = resolveTemplateString(cfg.path, runtimeContext);
-  let url = buildFullUrl(resolvedConn.baseUrl, resolvedPath);
-
-  const queryEntries = cfg.queryParams.filter((q) => q.enabled && q.key.trim());
-  if (queryEntries.length > 0) {
-    const urlObj = new URL(url);
-    for (const q of queryEntries) {
-      urlObj.searchParams.set(q.key.trim(), resolveTemplateString(q.value, runtimeContext));
-    }
-    url = urlObj.toString();
-  }
-
-  const finalHeaders: Record<string, string> = {
-    Accept: 'application/json',
-    ...resolvedConn.headers,
-  };
-  for (const h of cfg.headers) {
-    if (!h.enabled || !h.key.trim()) continue;
-    finalHeaders[h.key.trim()] = resolveTemplateString(h.value, runtimeContext);
-  }
-
-  type ResolvedMultipartPart =
-    | { key: string; type: 'text'; text: string }
-    | { key: string; type: 'file'; buffer: Buffer; fileName: string; mimeType: string };
-
-  let requestBody: unknown = undefined;
-  let multipartParts: ResolvedMultipartPart[] | null = null;
-
-  if (cfg.method !== 'GET' && cfg.bodyMode !== 'none') {
-    if (cfg.bodyMode === 'mapped') {
-      const expr = cfg.bodyExpression?.trim() || '{{input}}';
-      requestBody = resolveExpressionValue(expr, runtimeContext);
-      if (requestBody === undefined) {
-        const loopObj = runtimeContext.loop as { item?: unknown } | undefined;
-        requestBody = runtimeContext.input ?? loopObj?.item;
-      }
-    } else if (cfg.bodyMode === 'json') {
-      requestBody = resolveJsonTemplate(cfg.rawBody, runtimeContext);
-    } else if (cfg.bodyMode === 'multipart') {
-      // Strip any manual Content-Type so fetch(FormData) emits the exact multipart boundary
-      for (const hKey of Object.keys(finalHeaders)) {
-        if (hKey.toLowerCase() === 'content-type') {
-          delete finalHeaders[hKey];
-        }
-      }
-
-      const maskedHeadersForError = maskHeadersForAudit(finalHeaders, resolvedConn.secretHeaderKeys);
-      const summaryFields: Array<Record<string, unknown>> = [];
-      const resolvedParts: ResolvedMultipartPart[] = [];
-
-      try {
-        for (const field of cfg.multipartFields ?? []) {
-          if (!field.enabled || !field.key.trim()) continue;
-          const fieldKey = field.key.trim();
-
-          if (field.type === 'text') {
-            const val = resolveTemplateString(field.value ?? '', runtimeContext);
-            resolvedParts.push({ key: fieldKey, type: 'text', text: val });
-            summaryFields.push({ key: fieldKey, type: 'text', value: val });
-            continue;
-          }
-
-          // type === 'file'
-          const fileNameOverride = field.fileName
-            ? resolveTemplateString(field.fileName, runtimeContext).trim()
-            : '';
-          const mimeOverride = field.mimeType
-            ? resolveTemplateString(field.mimeType, runtimeContext).trim()
-            : '';
-          const source = field.fileSource ?? 'uploaded';
-
-          if (source === 'uploaded') {
-            const resolvedFileId = resolveTemplateString(field.fileId ?? '', runtimeContext).trim();
-            if (!resolvedFileId) {
-              throw new Error(`Multipart file field "${fieldKey}" is missing a fileId`);
-            }
-            const { meta, buffer } = await readUploadedFile(ctx, resolvedFileId);
-            const finalName = fileNameOverride || meta.originalName;
-            const finalMime = mimeOverride || meta.mimeType || inferMimeType(finalName);
-            resolvedParts.push({
-              key: fieldKey,
-              type: 'file',
-              buffer,
-              fileName: finalName,
-              mimeType: finalMime,
-            });
-            summaryFields.push({
-              key: fieldKey,
-              type: 'file',
-              fileSource: 'uploaded',
-              fileId: meta.id,
-              fileName: finalName,
-              mimeType: finalMime,
-              sizeBytes: buffer.length,
-            });
-          } else if (source === 'base64') {
-            const resolvedB64 = resolveTemplateString(field.base64Data ?? '', runtimeContext).trim();
-            if (!resolvedB64) {
-              throw new Error(`Multipart file field "${fieldKey}" has empty base64 data`);
-            }
-            const { buffer, dataUriMime } = decodeBase64Payload(resolvedB64);
-            const finalName = fileNameOverride || 'attachment.bin';
-            const finalMime = mimeOverride || dataUriMime || inferMimeType(finalName);
-            resolvedParts.push({
-              key: fieldKey,
-              type: 'file',
-              buffer,
-              fileName: finalName,
-              mimeType: finalMime,
-            });
-            summaryFields.push({
-              key: fieldKey,
-              type: 'file',
-              fileSource: 'base64',
-              fileName: finalName,
-              mimeType: finalMime,
-              sizeBytes: buffer.length,
-            });
-          } else if (source === 'local_path') {
-            const resolvedLocalPath = resolveTemplateString(
-              field.localPath ?? '',
-              runtimeContext
-            ).trim();
-            if (!resolvedLocalPath) {
-              throw new Error(`Multipart file field "${fieldKey}" has empty localPath`);
-            }
-            if (dryRun) {
-              const inspected = await inspectLocalFilePath(ctx, resolvedLocalPath);
-              const finalName =
-                fileNameOverride || inspected.fileName || path.basename(resolvedLocalPath);
-              const finalMime = mimeOverride || inspected.mimeType || inferMimeType(finalName);
-              summaryFields.push({
-                key: fieldKey,
-                type: 'file',
-                fileSource: 'local_path',
-                localPath: resolvedLocalPath,
-                resolvedPath: inspected.resolvedPath || undefined,
-                fileName: finalName,
-                mimeType: finalMime,
-                sizeBytes: inspected.sizeBytes,
-                exists: inspected.exists,
-                ...(inspected.error ? { error: inspected.error } : {}),
-              });
-              if (!inspected.ok || !inspected.exists) {
-                throw new Error(
-                  inspected.error || `Local file not found: "${resolvedLocalPath}"`
-                );
-              }
-            } else {
-              const loaded = await readSafeLocalFile(ctx, resolvedLocalPath);
-              const finalName = fileNameOverride || loaded.fileName;
-              const finalMime = mimeOverride || loaded.mimeType || inferMimeType(finalName);
-              resolvedParts.push({
-                key: fieldKey,
-                type: 'file',
-                buffer: loaded.buffer,
-                fileName: finalName,
-                mimeType: finalMime,
-              });
-              summaryFields.push({
-                key: fieldKey,
-                type: 'file',
-                fileSource: 'local_path',
-                localPath: resolvedLocalPath,
-                resolvedPath: loaded.resolvedPath,
-                fileName: finalName,
-                mimeType: finalMime,
-                sizeBytes: loaded.sizeBytes,
-              });
-            }
-          } else {
-            // source === 'url'
-            const resolvedFileUrl = resolveTemplateString(field.fileUrl ?? '', runtimeContext).trim();
-            if (!/^https?:\/\//i.test(resolvedFileUrl)) {
-              throw new Error(
-                `Multipart file field "${fieldKey}" URL must start with http:// or https:// (got "${resolvedFileUrl}")`
-              );
-            }
-            if (dryRun) {
-              let guessedName = fileNameOverride;
-              if (!guessedName) {
-                try {
-                  guessedName = path.basename(new URL(resolvedFileUrl).pathname) || 'attachment.bin';
-                } catch {
-                  guessedName = 'attachment.bin';
-                }
-              }
-              summaryFields.push({
-                key: fieldKey,
-                type: 'file',
-                fileSource: 'url',
-                fileUrl: resolvedFileUrl,
-                fileName: guessedName,
-                mimeType: mimeOverride || inferMimeType(guessedName),
-              });
-            } else {
-              const dlController = new AbortController();
-              const dlTimer = setTimeout(() => dlController.abort(), cfg.timeoutMs);
-              const onAbort = () => dlController.abort();
-              signal.addEventListener('abort', onAbort, { once: true });
-              try {
-                const dlRes = await fetch(resolvedFileUrl, { signal: dlController.signal });
-                if (!dlRes.ok) {
-                  throw new Error(
-                    `Failed to download file for field "${fieldKey}" from ${resolvedFileUrl}: HTTP ${dlRes.status}`
-                  );
-                }
-                const arrBuf = await dlRes.arrayBuffer();
-                const buffer = Buffer.from(arrBuf);
-                if (buffer.length > MAX_UPLOAD_BYTES) {
-                  throw new Error(
-                    `Downloaded file for "${fieldKey}" exceeds ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit`
-                  );
-                }
-                let inferredName = fileNameOverride;
-                if (!inferredName) {
-                  const cd = dlRes.headers.get('content-disposition') ?? '';
-                  const cdMatch = /filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i.exec(cd);
-                  if (cdMatch?.[1]) {
-                    try {
-                      inferredName = path.basename(decodeURIComponent(cdMatch[1].replace(/"/g, '')));
-                    } catch {
-                      inferredName = path.basename(cdMatch[1].replace(/"/g, ''));
-                    }
-                  }
-                }
-                if (!inferredName) {
-                  try {
-                    inferredName = path.basename(new URL(resolvedFileUrl).pathname) || 'attachment.bin';
-                  } catch {
-                    inferredName = 'attachment.bin';
-                  }
-                }
-                const dlContentType = dlRes.headers.get('content-type')?.split(';')[0]?.trim();
-                const finalMime = mimeOverride || inferMimeType(inferredName, dlContentType);
-                resolvedParts.push({
-                  key: fieldKey,
-                  type: 'file',
-                  buffer,
-                  fileName: inferredName,
-                  mimeType: finalMime,
-                });
-                summaryFields.push({
-                  key: fieldKey,
-                  type: 'file',
-                  fileSource: 'url',
-                  fileUrl: resolvedFileUrl,
-                  fileName: inferredName,
-                  mimeType: finalMime,
-                  sizeBytes: buffer.length,
-                });
-              } finally {
-                clearTimeout(dlTimer);
-                signal.removeEventListener('abort', onAbort);
-              }
-            }
-          }
-        }
-      } catch (prepErr) {
-        return {
-          ok: false,
-          status: null,
-          body: null,
-          headers: {},
-          durationMs: 0,
-          method: cfg.method,
-          url,
-          maskedHeaders: maskedHeadersForError,
-          requestBody: { _multipart: true, fields: summaryFields },
-          errorMessage: prepErr instanceof Error ? prepErr.message : String(prepErr),
-        };
-      }
-
-      multipartParts = resolvedParts;
-      requestBody = {
-        _multipart: true,
-        fields: summaryFields,
-      };
-    }
-
-    if (
-      cfg.bodyMode !== 'multipart' &&
-      requestBody !== undefined &&
-      !Object.keys(finalHeaders).some((k) => k.toLowerCase() === 'content-type')
-    ) {
-      finalHeaders['Content-Type'] = 'application/json';
-    }
-  }
-
-  const maskedHeaders = maskHeadersForAudit(finalHeaders, resolvedConn.secretHeaderKeys);
-
-  // Dry-Run Preview Mode: resolve everything cleanly WITHOUT sending any HTTP request!
-  if (dryRun) {
-    return {
-      ok: true,
-      status: 0,
-      body: {
-        _dryRun: true,
-        wouldSend: {
-          method: cfg.method,
-          url,
-          headers: maskedHeaders,
-          body: requestBody ?? null,
-        },
-      },
-      headers: {},
-      durationMs: 0,
-      method: cfg.method,
-      url,
-      maskedHeaders,
-      requestBody,
-      errorMessage: null,
-    };
-  }
-
-  const maxAttempts = 1 + (cfg.retries ?? 0);
-
-  let lastResult = {
-    ok: false,
-    status: null as number | null,
-    body: null as unknown,
-    headers: {} as Record<string, string>,
-    durationMs: 0,
-    method: cfg.method,
-    url,
-    maskedHeaders,
-    requestBody,
-    errorMessage: null as string | null,
-  };
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal.aborted) {
-      lastResult.errorMessage = 'Execution stopped by user';
-      return lastResult;
-    }
-
-    const started = Date.now();
-    const timeoutController = new AbortController();
-    const timer = setTimeout(() => timeoutController.abort(), cfg.timeoutMs);
-    const onParentAbort = () => timeoutController.abort();
-    signal.addEventListener('abort', onParentAbort, { once: true });
-
-    try {
-      let fetchBody: FormData | string | undefined;
-      if (multipartParts !== null) {
-        const fd = new FormData();
-        for (const part of multipartParts) {
-          if (part.type === 'text') {
-            fd.append(part.key, part.text);
-          } else {
-            fd.append(
-              part.key,
-              new Blob([new Uint8Array(part.buffer)], { type: part.mimeType }),
-              part.fileName
-            );
-          }
-        }
-        fetchBody = fd;
-      } else if (requestBody !== undefined) {
-        fetchBody = JSON.stringify(requestBody);
-      }
-
-      const res = await fetch(url, {
-        method: cfg.method,
-        headers: finalHeaders,
-        body: fetchBody,
-        signal: timeoutController.signal,
-      });
-
-      const durationMs = Date.now() - started;
-      const rawText = await res.text();
-      let parsedBody: unknown = rawText;
-      try {
-        parsedBody = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        // leave as raw string
-      }
-
-      const responseHeaders: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        responseHeaders[k] = v;
-      });
-
-      const errorMessage = res.ok
-        ? null
-        : typeof parsedBody === 'object' && parsedBody !== null && 'message' in parsedBody
-          ? String((parsedBody as { message: unknown }).message)
-          : `HTTP ${res.status} ${res.statusText}`;
-
-      lastResult = {
-        ok: res.ok,
-        status: res.status,
-        body: parsedBody,
-        headers: responseHeaders,
-        durationMs,
-        method: cfg.method,
-        url,
-        maskedHeaders,
-        requestBody,
-        errorMessage,
-      };
-
-      if (res.ok) return lastResult;
-    } catch (err) {
-      const durationMs = Date.now() - started;
-      const msg = signal.aborted
-        ? 'Execution stopped by user'
-        : err instanceof Error
-          ? err.message
-          : String(err);
-      lastResult = {
-        ...lastResult,
-        ok: false,
-        status: null,
-        durationMs,
-        errorMessage: msg,
-      };
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onParentAbort);
-    }
-
-    // Smart Retry: only retry on transient network errors, HTTP 429, or 5xx server errors
-    const isTransient =
-      lastResult.status === null || lastResult.status === 429 || lastResult.status >= 500;
-    if (!isTransient) break;
-
-    if (attempt < maxAttempts - 1 && !signal.aborted) {
-      let waitMs = Math.min(
-        30000,
-        (cfg.retryDelayMs ?? 1000) * Math.pow(2, attempt) + Math.floor(Math.random() * 200)
-      );
-      const retryAfter = lastResult.headers['retry-after'] ?? lastResult.headers['Retry-After'];
-      if (retryAfter) {
-        const asSec = Number(retryAfter);
-        if (!Number.isNaN(asSec) && asSec >= 0) {
-          waitMs = Math.min(30000, asSec * 1000);
-        } else {
-          const parsedDate = Date.parse(retryAfter);
-          if (!Number.isNaN(parsedDate)) {
-            waitMs = Math.max(0, Math.min(30000, parsedDate - Date.now()));
-          }
-        }
-      }
-      await sleep(waitMs, signal);
-    }
-  }
-
-  return lastResult;
-}
-
-interface DbOperationExecOutput {
-  ok: boolean;
-  operation: DbOperationType;
-  dialect: DbDialect;
-  table: string;
-  sql: string;
-  params: unknown[];
-  rows: Record<string, unknown>[];
-  items: Record<string, unknown>[];
-  item: Record<string, unknown> | null;
-  rowCount: number;
-  affectedRows: number;
-  lastInsertId: string | number | null;
-  durationMs: number;
-  error: string | null;
-  _dryRun?: boolean;
-}
-
-async function executeDbOperationNode(
-  ctx: DbContext,
-  node: WorkflowNode,
-  env: EnvType,
-  runtimeContext: Record<string, unknown>,
-  signal: AbortSignal,
-  dryRun = false,
-  confirmProd = false
-): Promise<DbOperationExecOutput> {
-  const cfg: DbOperationConfig = DbOperationConfigSchema.parse(node.data.config);
-  const started = Date.now();
-  let dialect: DbDialect = 'sqlite';
-  let table = cfg.table || '';
-  let sql = '';
-  let params: unknown[] = [];
-
-  try {
-    const { dbConfig } = await resolveDbConnectionForExecution(ctx, cfg.connectionId, env);
-    dialect = dbConfig.dialect;
-    const built = buildParameterizedSql(cfg, dialect, runtimeContext);
-    table = built.table;
-    sql = built.sql;
-    params = built.params;
-
-    // Defense-in-depth: verify resolved SQL cannot mutate PROD without explicit confirmation
-    if (
-      env === 'PROD' &&
-      !confirmProd &&
-      !dryRun &&
-      (cfg.operation !== 'select' && (cfg.operation !== 'raw_sql' || isMutatingDbSql(sql)))
-    ) {
-      throw new Error('Production DB mutation requires explicit confirmation');
-    }
-
-    if (dryRun) {
-      return {
-        ok: true,
-        operation: cfg.operation,
-        dialect,
-        table,
-        sql,
-        params,
-        rows: [],
-        items: [],
-        item: null,
-        rowCount: 0,
-        affectedRows: 0,
-        lastInsertId: null,
-        durationMs: 0,
-        error: null,
-        _dryRun: true,
-      };
-    }
-
-    const res = await executeSqlAgainstDatabase(dbConfig, sql, params, {
-      dataDir: ctx.dataDir,
-      timeoutMs: cfg.timeoutMs,
-      returnsRows: built.returnsRows,
-      signal,
-    });
-
-    return {
-      ok: true,
-      operation: cfg.operation,
-      dialect,
-      table,
-      sql,
-      params,
-      rows: res.rows,
-      items: res.rows,
-      item: res.rows[0] ?? null,
-      rowCount: res.rowCount,
-      affectedRows: res.affectedRows,
-      lastInsertId: res.lastInsertId,
-      durationMs: res.durationMs,
-      error: null,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      operation: cfg.operation,
-      dialect,
-      table,
-      sql,
-      params,
-      rows: [],
-      items: [],
-      item: null,
-      rowCount: 0,
-      affectedRows: 0,
-      lastInsertId: null,
-      durationMs: Date.now() - started,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-function dbOutToStepLog(
-  node: WorkflowNode,
-  dbOut: DbOperationExecOutput,
-  componentPath?: string
-): ExecutionStepLog {
-  return {
-    nodeId: node.id,
-    nodeLabel: componentPath ? `${componentPath} › ${node.data.label}` : node.data.label,
-    nodeType: 'db_operation',
-    ok: dbOut.ok,
-    httpMethod: `DB ${dbOut.operation.toUpperCase()}`,
-    requestUrl: `${dbOut.dialect}://${dbOut.table}`,
-    maskedHeaders: null,
-    requestBody: { sql: dbOut.sql, params: dbOut.params },
-    httpStatus: dbOut.ok ? 200 : 500,
-    responseBody: {
-      rowCount: dbOut.rowCount,
-      affectedRows: dbOut.affectedRows,
-      lastInsertId: dbOut.lastInsertId,
-      rows: dbOut.rows.slice(0, 20),
-      ...(dbOut._dryRun ? { _dryRun: true } : {}),
-    },
-    errorMessage: dbOut.error,
-    durationMs: dbOut.durationMs,
-    dbDialect: dbOut.dialect,
-    dbOperation: dbOut.operation,
-    dbTable: dbOut.table,
-    sql: dbOut.sql,
-    affectedRows: dbOut.affectedRows,
-    componentPath: componentPath ?? null,
-  };
 }
 
 const MAX_COMPONENT_DEPTH = 6;
