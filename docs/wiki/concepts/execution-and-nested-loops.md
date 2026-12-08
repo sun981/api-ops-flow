@@ -11,6 +11,7 @@ source_files:
   - apps/backend/src/engine/engineUtils.ts
   - apps/backend/src/engine/nodes/httpNode.ts
   - apps/backend/src/engine/nodes/dbNode.ts
+  - apps/backend/src/engine/compositeRunner.ts
   - apps/backend/src/services/dbDriverService.ts
   - packages/shared/src/loopScope.ts
   - packages/shared/src/conditionEvaluator.ts
@@ -23,13 +24,14 @@ Execution Engine อยู่ที่ `apps/backend/src/engine/` ทำงา�
 
 | Module | Responsibility |
 | :--- | :--- |
-| `apps/backend/src/engine/executor.ts` | Orchestrator หลัก (`startWorkflowExecution`, `executeGraphAsync`, `executeLoopRecursive`, Composite runner, `resumePausedExecution`, `waitForExecutionProgress`) และ re-export public API ทั้งหมด |
+| `apps/backend/src/engine/executor.ts` | Orchestrator หลัก (`startWorkflowExecution`, `executeGraphAsync`, `executeLoopRecursive`, `resumePausedExecution`, `waitForExecutionProgress`) และ re-export public API ทั้งหมด |
 | `apps/backend/src/engine/runRegistry.ts` | `RunRegistry` class + singleton `runRegistry`, `ActiveRunHandle`, global SSE upsert throttling, pause/resume/stop control, และ 30s replay buffer release / 5m finished task retention timers |
 | `apps/backend/src/engine/graphPlanner.ts` | Pure DAG planning & traversal (`extractExecutableGraph`, `getUpstreamAncestors`, `topologicalOrder`, `buildDuplicateLabelHelper`, `getActiveRiskNodeIds`, `partitionIncomingEdges`, `planWorkflowExecutionGraph`, `planLoopBodyGraph`, `planCompositeSubGraph`) |
 | `apps/backend/src/engine/prodGuardrails.ts` | PROD guardrails: `ProdRiskAction`, `inspectProdRisk`, `inspectProdRiskDeep` (สแกน mutating HTTP/DB ลึกเข้าไปใน Composite `subGraph`), `assertCustomNodesApprovedRecursive` |
 | `apps/backend/src/engine/engineUtils.ts` | Pure helpers: `setNestedPathValue`, `applySetFields`, `summarizeDataPreview`, `makePreview`, `sleep` (abortable), `getLoopCompactionOptionsFromEnv`, `buildNodeCompletedSseOutput` |
 | `apps/backend/src/engine/nodes/httpNode.ts` | `executeHttpRequestNode` — headers/query, JSON/mapped/multipart body, dry-run preview, audit header masking, Smart Retry + backoff |
 | `apps/backend/src/engine/nodes/dbNode.ts` | `DbOperationExecOutput`, `executeDbOperationNode` (PROD mutation defense-in-depth, dry-run), `dbOutToStepLog` |
+| `apps/backend/src/engine/compositeRunner.ts` | `MAX_COMPONENT_DEPTH` (6), `CompositeComponentExecResult`, `executeCompositeComponentNode` (รัน `subGraph` ของ Composite ทีละ item พร้อม named ports, branch pruning, nested recursion + cycle detection), `testCompositeCustomNode` (บันทึก `lastTestOutputJson`) |
 | `apps/backend/src/engine/executionStore.ts` | SQLite persistence & history queries (`insertExecutionRecord`, `updateExecutionRecord`, `insertNodeRun`, `updateNodeRun`, `insertItemLog`, `listExecutions`, `getExecutionDetail` [รองรับ `outputs: 'full'\|'capped'\|'none'`], `getExecutionNodeOutput`, `reconstructLoopItemsFromItemLogs`, `hydrateLoopOutputIfExternalized`, `listExecutionItemLogs`, `getExecutionFailureSummary`, retry/resume ancestor loaders และ row serializers) |
 
 ---
