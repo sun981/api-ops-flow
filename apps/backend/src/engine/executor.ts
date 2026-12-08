@@ -1,33 +1,22 @@
-import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import {
   applyFieldMappings,
-  applyMultiTableFieldMappings,
   buildExecutionFailureSummary,
-  buildExportTablesFromItems,
   CodeNodeConfigSchema,
   compactLoopOutputForStorage,
-  ComponentInputConfigSchema,
-  ComponentOutputConfigSchema,
-  computeSqlQueryDiagnostics,
   CustomNodeInstanceConfigSchema,
   deriveFlowOutput,
   evaluateIfCondition,
   evaluateSwitchNode,
-  ExcelInputConfigSchema,
-  ExportExcelConfigSchema,
   FieldMapperConfigSchema,
   IfConditionConfigSchema,
-  isExternalizedLoopOutput,
-  isLegacyPerItemCodeConfig,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
   resolveCodeInputs,
   resolveExpressionValue,
   resolveTemplatePreservingType,
-  sanitizeSqlAlias,
   SetFieldsConfigSchema,
   SqlQueryConfigSchema,
   SwitchConfigSchema,
@@ -42,8 +31,6 @@ import {
   type ExecutionStreamEvent,
   type ExecutionSummary,
   type ItemStatus,
-  type MapperTableInput,
-  type SqlTableInput,
   type TriggerType,
   type WorkflowGraph,
   type WorkflowNode,
@@ -54,7 +41,6 @@ import { runUserCode } from '../services/codeRunner.js';
 import { runSandboxedSqlQuery } from '../services/sqlQueryRunner.js';
 import { verifyApprovalFingerprintForExecution } from '../services/draftReviewService.js';
 import { getCustomNodeById, resolveCustomNodeParams } from '../services/customNodeService.js';
-import { generateDataExport, generateExportReport } from '../services/excelService.js';
 import { sendExecutionNotification } from '../services/schedulerService.js';
 import { getPatchedItemLogIds } from '../services/executionPatchService.js';
 import { runRegistry } from './runRegistry.js';
@@ -69,7 +55,6 @@ import {
   getExecutionItemLogRowById,
   getExecutionNodeOutput,
   getExecutionRow,
-  hydrateLoopOutputIfExternalized,
   insertExecutionRecord,
   insertItemLog,
   insertNodeRun,
@@ -83,6 +68,7 @@ import {
 import {
   applySetFields,
   buildNodeCompletedSseOutput,
+  extractArrayFromOutput,
   getLoopCompactionOptionsFromEnv,
   makePreview,
   sleep,
@@ -95,6 +81,9 @@ import {
 import { executeHttpRequestNode } from './nodes/httpNode.js';
 import { dbOutToStepLog, executeDbOperationNode } from './nodes/dbNode.js';
 import { executeCompositeComponentNode } from './compositeRunner.js';
+import type { CollectionCarry, EngineRunContext } from './runtimeContext.js';
+import { runTopLevelTransformNode } from './nodes/transformNodes.js';
+import { runExportExcelNode } from './nodes/exportExcelNode.js';
 
 export {
   EVENTS_RELEASE_AFTER_FINISH_MS,
@@ -314,11 +303,6 @@ export async function startWorkflowExecution(
   return summary;
 }
 
-interface CollectionCarry {
-  output: unknown;
-  sourceNodeId: string;
-}
-
 interface ExecuteGraphOptions {
   pauseOnError?: boolean;
   pauseAfterFailures?: number;
@@ -371,28 +355,6 @@ async function executeGraphAsync(
     ...(webhookPayload !== undefined ? { webhook: webhookPayload, trigger: webhookPayload } : {}),
     ...(flowInput !== undefined ? { input: flowInput, $input: flowInput } : {}),
   });
-
-  const extractArrayFromOutput = (srcOutput: unknown): unknown[] => {
-    if (Array.isArray(srcOutput)) return srcOutput;
-    if (srcOutput && typeof srcOutput === 'object') {
-      const src = srcOutput as Record<string, unknown>;
-      if (Array.isArray(src.items)) return src.items;
-      if (Array.isArray(src.rows)) return src.rows;
-      if (Array.isArray(src.item)) return src.item;
-      if (src.body !== undefined) {
-        if (Array.isArray(src.body)) return src.body;
-        if (src.body && typeof src.body === 'object') {
-          const b = src.body as Record<string, unknown>;
-          if (Array.isArray(b.items)) return b.items;
-          if (Array.isArray(b.data)) return b.data;
-          if (b.data && typeof b.data === 'object' && Array.isArray((b.data as Record<string, unknown>).items)) {
-            return (b.data as { items: unknown[] }).items;
-          }
-        }
-      }
-    }
-    return [];
-  };
 
   try {
     // Load ancestor chain & prior top-level node outcomes for retry_failed / resume_incomplete
@@ -2045,6 +2007,20 @@ async function executeGraphAsync(
     // Track disabled branches from top-level If/Switch nodes (transitive branch pruning)
     const skippedNodeIds = new Set<string>();
     const disabledTopEdgeIds = new Set<string>();
+    const runCtx: EngineRunContext = {
+      ctx,
+      graph,
+      summary,
+      executionId,
+      signal,
+      webhookPayload,
+      nodeOutputs,
+      nodeOriginalRows,
+      allItemLogs,
+      nodeById,
+      topLevelEdges,
+      disabledTopEdgeIds,
+    };
 
     for (const node of orderedTopNodes) {
       if (signal.aborted) {
@@ -2304,371 +2280,30 @@ async function executeGraphAsync(
         }
 
         switch (node.type) {
-          case 'excel_input': {
-            const cfg = ExcelInputConfigSchema.parse(node.data.config);
-            output = {
-              fileName: cfg.fileName ?? 'manual-table',
-              sheetName: cfg.sheetName ?? '',
-              columns: cfg.columns,
-              rows: cfg.rows,
-              items: cfg.rows,
-            };
-            nodeOriginalRows[node.id] = cfg.rows;
-            itemCount = cfg.rows.length;
-            break;
-          }
-
-          case 'manual_form': {
-            const cfg = ManualFormConfigSchema.parse(node.data.config);
-            let record: Record<string, unknown> = {};
-            if (cfg.mode === 'json') {
-              record = JSON.parse(cfg.rawJson || '{}') as Record<string, unknown>;
-            } else {
-              for (const f of cfg.fields) {
-                if (!f.name.trim()) continue;
-                if (f.type === 'number') record[f.name] = f.value === '' ? null : Number(f.value);
-                else if (f.type === 'boolean') record[f.name] = f.value.toLowerCase() === 'true';
-                else record[f.name] = f.value;
-              }
-            }
-            if (
-              webhookPayload !== undefined &&
-              typeof webhookPayload === 'object' &&
-              webhookPayload !== null &&
-              !Array.isArray(webhookPayload)
-            ) {
-              record = { ...record, ...(webhookPayload as Record<string, unknown>) };
-            }
-            output = {
-              ...record,
-              item: record,
-              items: [record],
-              rows: [record],
-            };
-            nodeOriginalRows[node.id] = [record];
-            itemCount = 1;
-            break;
-          }
-
-          case 'field_mapper': {
-            const cfg = FieldMapperConfigSchema.parse(node.data.config);
-            const extractTableFromOutput = (
-              srcOut: unknown
-            ): { rows: Record<string, unknown>[]; columns: string[] } => {
-              const extractedArr = extractArrayFromOutput(srcOut);
-              let extractedRows: Record<string, unknown>[] = [];
-              if (extractedArr.length > 0) {
-                extractedRows = extractedArr.map((r) =>
-                  r && typeof r === 'object' && !Array.isArray(r)
-                    ? (r as Record<string, unknown>)
-                    : { value: r }
-                );
-              } else if (srcOut && typeof srcOut === 'object') {
-                const srcObj = srcOut as Record<string, unknown>;
-                if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
-                  extractedRows = [srcObj.body as Record<string, unknown>];
-                } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
-                  extractedRows = [srcObj.item as Record<string, unknown>];
-                }
-              }
-              const explicitCols =
-                srcOut &&
-                typeof srcOut === 'object' &&
-                Array.isArray((srcOut as { columns?: unknown }).columns)
-                  ? ((srcOut as { columns: unknown[] }).columns.map(String))
-                  : Array.from(
-                      new Set(extractedRows.slice(0, 10).flatMap((r) => Object.keys(r)))
-                    );
-              return { rows: extractedRows, columns: explicitCols };
-            };
-
-            const isMultiTableMode =
-              cfg.inputPorts.length > 0 ||
-              cfg.arrayMappings.length > 0 ||
-              Boolean(cfg.primaryKeyColumn?.trim());
-
-            if (isMultiTableMode) {
-              const tables: Record<string, MapperTableInput> = {};
-              for (const port of cfg.inputPorts) {
-                tables[port.id] = {
-                  portId: port.id,
-                  label: port.label || port.id,
-                  columns: [],
-                  rows: [],
-                };
-              }
-
-              for (const edge of incomingEdges) {
-                const targetPortId =
-                  (edge.targetHandle && edge.targetHandle !== '__add_port__'
-                    ? edge.targetHandle
-                    : undefined) ??
-                  cfg.primaryPortId ??
-                  cfg.inputPorts[0]?.id ??
-                  edge.source;
-                const srcOut = nodeOutputs[edge.source];
-                const { rows: portRows, columns: portCols } = extractTableFromOutput(srcOut);
-                const portMeta = cfg.inputPorts.find((p) => p.id === targetPortId);
-                const srcNodeLabel = nodeById.get(edge.source)?.data.label;
-                const existingTable = tables[targetPortId];
-                if (existingTable) {
-                  existingTable.rows = [...existingTable.rows, ...portRows];
-                  existingTable.columns = Array.from(
-                    new Set([...existingTable.columns, ...portCols])
-                  );
-                } else {
-                  tables[targetPortId] = {
-                    portId: targetPortId,
-                    label: portMeta?.label || srcNodeLabel || targetPortId,
-                    columns: portCols,
-                    rows: portRows,
-                  };
-                }
-              }
-
-              const mapped = applyMultiTableFieldMappings(tables, cfg);
-              if (mapped.fatalKeyErrors.length > 0) {
-                const previewErrs = mapped.fatalKeyErrors.slice(0, 5).join('; ');
-                throw new Error(
-                  `Field Mapper key validation failed (${mapped.fatalKeyErrors.length} error(s)): ${previewErrs}`
-                );
-              }
-              if (cfg.failOnOrphanChildRows && mapped.diagnostics.orphanChildRows.length > 0) {
-                const sampleOrphans = mapped.diagnostics.orphanChildRows
-                  .slice(0, 5)
-                  .map(
-                    (o) =>
-                      `${o.childPortLabel}[row ${o.rowIndex + 1}] key="${o.key || '(empty)'}"`
-                  )
-                  .join(', ');
-                throw new Error(
-                  `Field Mapper found ${mapped.diagnostics.orphanChildRows.length} orphan child row(s) with no matching primary key: ${sampleOrphans}`
-                );
-              }
-
-              output = {
-                ...(mapped.items[0] ?? {}),
-                item: mapped.items[0],
-                items: mapped.items,
-                rows: mapped.items,
-                originalRows: mapped.primaryRows,
-                validationErrors: mapped.validationErrors,
-                diagnostics: mapped.diagnostics,
-              };
-              nodeOriginalRows[node.id] = mapped.primaryRows;
-              itemCount = mapped.items.length;
-              break;
-            }
-
-            const { rows } = extractTableFromOutput(primarySourceOutput);
-            const mapped = applyFieldMappings(rows, cfg);
-            output = {
-              ...(mapped.items[0] ?? {}),
-              item: mapped.items[0],
-              items: mapped.items,
-              rows: mapped.items,
-              originalRows: rows,
-              validationErrors: mapped.validationErrors,
-            };
-            nodeOriginalRows[node.id] = rows;
-            itemCount = mapped.items.length;
-            break;
-          }
-
-          case 'sql_query': {
-            const cfg = SqlQueryConfigSchema.parse(node.data.config);
-            const extractTableFromOutput = (
-              srcOut: unknown
-            ): { rows: Record<string, unknown>[]; columns: string[] } => {
-              const extractedArr = extractArrayFromOutput(srcOut);
-              let extractedRows: Record<string, unknown>[] = [];
-              if (extractedArr.length > 0) {
-                extractedRows = extractedArr.map((r) =>
-                  r && typeof r === 'object' && !Array.isArray(r)
-                    ? (r as Record<string, unknown>)
-                    : { value: r }
-                );
-              } else if (srcOut && typeof srcOut === 'object') {
-                const srcObj = srcOut as Record<string, unknown>;
-                if (srcObj.body && typeof srcObj.body === 'object' && !Array.isArray(srcObj.body)) {
-                  extractedRows = [srcObj.body as Record<string, unknown>];
-                } else if (srcObj.item && typeof srcObj.item === 'object' && !Array.isArray(srcObj.item)) {
-                  extractedRows = [srcObj.item as Record<string, unknown>];
-                }
-              }
-              const explicitCols =
-                srcOut &&
-                typeof srcOut === 'object' &&
-                Array.isArray((srcOut as { columns?: unknown }).columns)
-                  ? (srcOut as { columns: unknown[] }).columns.map(String)
-                  : Array.from(
-                      new Set(extractedRows.slice(0, 10).flatMap((r) => Object.keys(r)))
-                    );
-              return { rows: extractedRows, columns: explicitCols };
-            };
-
-            const tablesByPort = new Map<string, SqlTableInput>();
-            const usedAliases = new Set<string>();
-
-            for (const port of cfg.inputPorts) {
-              const alias = port.alias.trim() || sanitizeSqlAlias(port.label || port.id, usedAliases);
-              usedAliases.add(alias.toLowerCase());
-              tablesByPort.set(port.id, {
-                portId: port.id,
-                alias,
-                label: port.label || alias,
-                columns: [],
-                rows: [],
-                joinKeyColumn: port.joinKeyColumn,
-              });
-            }
-
-            for (const edge of incomingEdges) {
-              const targetPortId =
-                (edge.targetHandle && edge.targetHandle !== '__add_port__'
-                  ? edge.targetHandle
-                  : undefined) ??
-                cfg.primaryPortId ??
-                cfg.inputPorts[0]?.id ??
-                edge.source;
-              const srcOut = nodeOutputs[edge.source];
-              const { rows: portRows, columns: portCols } = extractTableFromOutput(srcOut);
-              const srcNodeLabel = nodeById.get(edge.source)?.data.label;
-              const existingTable = tablesByPort.get(targetPortId);
-              if (existingTable) {
-                existingTable.rows = [...existingTable.rows, ...portRows];
-                existingTable.columns = Array.from(
-                  new Set([...existingTable.columns, ...portCols])
-                );
-              } else {
-                const derivedAlias = sanitizeSqlAlias(srcNodeLabel || targetPortId, usedAliases);
-                usedAliases.add(derivedAlias.toLowerCase());
-                tablesByPort.set(targetPortId, {
-                  portId: targetPortId,
-                  alias: derivedAlias,
-                  label: srcNodeLabel || derivedAlias,
-                  columns: portCols,
-                  rows: portRows,
-                });
-              }
-            }
-
-            const tables = Array.from(tablesByPort.values());
-            const sqlRes = await runSandboxedSqlQuery({
-              sql: cfg.sql,
-              tables,
-              dialect: cfg.dialect,
-              parseJsonColumns: cfg.parseJsonColumns,
-              omitNullFields: cfg.omitNullFields,
-              timeoutMs: cfg.timeoutMs,
-              maxRows: cfg.maxRows,
-              signal,
+          case 'excel_input':
+          case 'manual_form':
+          case 'field_mapper':
+          case 'sql_query':
+          case 'code':
+          case 'if_condition':
+          case 'switch':
+          case 'set_fields':
+          case 'wait':
+          case 'merge':
+          case 'component_input':
+          case 'component_output': {
+            const transformRes = await runTopLevelTransformNode(runCtx, {
+              node,
+              incomingEdges,
+              primarySourceId,
+              primarySourceOutput,
+              primaryCollection,
+              flowInput,
+              nodeContext,
             });
-
-            const { diagnostics, fatalKeyErrors } = computeSqlQueryDiagnostics(
-              tables,
-              cfg,
-              sqlRes.items
-            );
-
-            if (cfg.failOnKeyErrors && fatalKeyErrors.length > 0) {
-              const previewErrs = fatalKeyErrors.slice(0, 5).join('; ');
-              throw new Error(
-                `SQL Query key validation failed (${fatalKeyErrors.length} error(s)): ${previewErrs}`
-              );
-            }
-            if (cfg.failOnOrphanChildRows && diagnostics.orphanChildRows.length > 0) {
-              const sampleOrphans = diagnostics.orphanChildRows
-                .slice(0, 5)
-                .map(
-                  (o) =>
-                    `${o.childPortLabel}[row ${o.rowIndex + 1}] key="${o.key || '(empty)'}"`
-                )
-                .join(', ');
-              throw new Error(
-                `SQL Query found ${diagnostics.orphanChildRows.length} orphan child row(s) with no matching primary key: ${sampleOrphans}`
-              );
-            }
-
-            const primaryTable =
-              (cfg.primaryPortId ? tablesByPort.get(cfg.primaryPortId) : undefined) ?? tables[0];
-            const firstItem = sqlRes.items[0];
-            output = {
-              ...(firstItem ?? {}),
-              item: firstItem,
-              items: sqlRes.items,
-              rows: sqlRes.items,
-              columns: sqlRes.columns,
-              rowCount: sqlRes.rowCount,
-              durationMs: sqlRes.durationMs,
-              dialect: sqlRes.dialect,
-              originalRows: primaryTable?.rows ?? sqlRes.items,
-              diagnostics,
-            };
-            nodeOriginalRows[node.id] =
-              primaryTable && primaryTable.rows.length === sqlRes.items.length
-                ? primaryTable.rows
-                : sqlRes.items;
-            itemCount = sqlRes.items.length;
-            break;
-          }
-
-          case 'code': {
-            const cfg = CodeNodeConfigSchema.parse(node.data.config);
-            const { inputs: resolvedInputs } = resolveCodeInputs(cfg.inputs, nodeContext);
-            const effectiveMode = isLegacyPerItemCodeConfig(cfg) ? 'per_item' : 'all_items';
-            const srcObj =
-              primarySourceOutput && typeof primarySourceOutput === 'object' && !Array.isArray(primarySourceOutput)
-                ? (primarySourceOutput as {
-                    rows?: unknown[];
-                    items?: unknown[];
-                    item?: unknown;
-                    originalRows?: Record<string, unknown>[];
-                  })
-                : {};
-            const inputItems = Array.isArray(primarySourceOutput)
-              ? primarySourceOutput
-              : Array.isArray(srcObj.items)
-                ? srcObj.items
-                : Array.isArray(srcObj.rows)
-                  ? srcObj.rows
-                  : srcObj.item !== undefined
-                    ? [srcObj.item]
-                    : primarySourceOutput !== undefined
-                      ? [primarySourceOutput]
-                      : [];
-            const origRows =
-              srcObj.originalRows ??
-              (primarySourceId ? nodeOriginalRows[primarySourceId] ?? [] : []);
-
-            const codeRes = await runUserCode({
-              language: cfg.language,
-              mode: effectiveMode,
-              code: cfg.code,
-              timeoutMs: cfg.timeoutMs,
-              inputs: resolvedInputs,
-              items: inputItems,
-              originalRows: origRows,
-              nodes: nodeOutputs,
-              context: nodeContext,
-              signal,
-            });
-
-            if (Array.isArray(codeRes.logs) && codeRes.logs.length > 0) {
-              nodeLogs = codeRes.logs.slice(0, 50).map((line) => String(line).slice(0, 400));
-            }
-
-            if (Array.isArray(codeRes.result)) {
-              const arr = codeRes.result;
-              output = arr;
-              if (origRows.length === arr.length) {
-                nodeOriginalRows[node.id] = origRows;
-              }
-              itemCount = arr.length;
-            } else {
-              output = codeRes.result ?? null;
-              itemCount = codeRes.result !== undefined && codeRes.result !== null ? 1 : 0;
-            }
+            output = transformRes.output;
+            itemCount = transformRes.itemCount;
+            nodeLogs = transformRes.nodeLogs;
             break;
           }
 
@@ -2877,88 +2512,6 @@ async function executeGraphAsync(
             break;
           }
 
-          case 'if_condition': {
-            const cfg = IfConditionConfigSchema.parse(node.data.config);
-            const passed = evaluateIfCondition(cfg, nodeContext);
-            output = { passed, branch: passed ? 'true' : 'false' };
-            itemCount = 1;
-            const disabledHandle = passed ? 'false' : 'true';
-            for (const e of topLevelEdges) {
-              if (e.source === node.id && e.sourceHandle === disabledHandle) {
-                disabledTopEdgeIds.add(e.id);
-              }
-            }
-            break;
-          }
-
-          case 'switch': {
-            const cfg = SwitchConfigSchema.parse(node.data.config);
-            const swRes = evaluateSwitchNode(cfg, nodeContext);
-            output = swRes;
-            itemCount = 1;
-            for (const e of topLevelEdges) {
-              if (e.source === node.id && (e.sourceHandle || 'default') !== swRes.matchedHandle) {
-                disabledTopEdgeIds.add(e.id);
-              }
-            }
-            break;
-          }
-
-          case 'set_fields': {
-            const cfg = SetFieldsConfigSchema.parse(node.data.config);
-            const sourceForExtract = primaryCollection?.output ?? primarySourceOutput;
-            const extractedArr = extractArrayFromOutput(sourceForExtract);
-            if (extractedArr.length > 0) {
-              const transformed = extractedArr.map((rowItem) => {
-                const rowCtx = { ...nodeContext, input: rowItem, $input: rowItem };
-                return applySetFields(cfg, rowItem, rowCtx);
-              });
-              output = {
-                ...(transformed[0] ?? {}),
-                item: transformed[0],
-                items: transformed,
-                rows: transformed,
-              };
-              itemCount = transformed.length;
-            } else {
-              const single = applySetFields(cfg, flowInput, nodeContext);
-              output = single;
-              itemCount = 1;
-            }
-            break;
-          }
-
-          case 'wait': {
-            const cfg = WaitConfigSchema.parse(node.data.config);
-            const waitMs = summary.mode === 'dry_run' ? 0 : cfg.delayMs;
-            if (waitMs > 0) await sleep(waitMs, signal);
-            output = { waitedMs: waitMs, note: cfg.note };
-            itemCount = 1;
-            break;
-          }
-
-          case 'merge': {
-            const cfg = MergeConfigSchema.parse(node.data.config);
-            const collected: unknown[] = [];
-            for (const e of incomingEdges) {
-              const srcVal = nodeOutputs[e.source];
-              if (srcVal && typeof srcVal === 'object' && 'items' in srcVal && Array.isArray((srcVal as { items: unknown[] }).items)) {
-                collected.push(...(srcVal as { items: unknown[] }).items);
-              } else if (srcVal !== undefined) {
-                collected.push(srcVal);
-              }
-            }
-            const extra: Record<string, unknown> = {};
-            for (const ef of cfg.extraFields) {
-              if (ef.key.trim()) {
-                extra[ef.key.trim()] = resolveTemplatePreservingType(ef.expression, nodeContext);
-              }
-            }
-            output = { ...extra, items: collected, count: collected.length, mode: cfg.mode };
-            itemCount = collected.length;
-            break;
-          }
-
           case 'http_request': {
             const singleContext: Record<string, unknown> = { ...nodeContext };
             // Backward compatibility: if upstream provided a single item (e.g. Manual Form -> HTTP directly with {{loop.item}})
@@ -3116,30 +2669,6 @@ async function executeGraphAsync(
             break;
           }
 
-          case 'component_input': {
-            const cfg = ComponentInputConfigSchema.parse(node.data.config);
-            const sample = flowInput !== undefined ? flowInput : cfg.sampleInput;
-            output = {
-              ...(sample && typeof sample === 'object' && !Array.isArray(sample)
-                ? (sample as Record<string, unknown>)
-                : {}),
-              input: sample,
-              item: sample,
-              ports: { in: sample },
-            };
-            itemCount = 1;
-            break;
-          }
-
-          case 'component_output': {
-            const cfg = ComponentOutputConfigSchema.parse(node.data.config);
-            const expr = cfg.outputExpression?.trim() || '{{input}}';
-            const val = resolveTemplatePreservingType(expr, nodeContext) ?? flowInput;
-            output = { portId: cfg.portId, output: val };
-            itemCount = 1;
-            break;
-          }
-
           case 'loop': {
             const loopSrcId = primaryCollection?.sourceNodeId ?? primarySourceId;
             const loopSrcOut = primaryCollection?.output ?? flowInput ?? primarySourceOutput;
@@ -3185,133 +2714,14 @@ async function executeGraphAsync(
           }
 
           case 'export_excel': {
-            const cfg = ExportExcelConfigSchema.parse(node.data.config);
-            const resolvedPrimarySourceOutput = isExternalizedLoopOutput(primarySourceOutput)
-              ? await hydrateLoopOutputIfExternalized(ctx, primarySourceOutput, {
-                  fallbackExecutionId: executionId,
-                  fallbackLoopNodeId: primarySourceId,
-                })
-              : primarySourceOutput;
-            const resolvedFlowInput = isExternalizedLoopOutput(flowInput)
-              ? await hydrateLoopOutputIfExternalized(ctx, flowInput, {
-                  fallbackExecutionId: executionId,
-                  fallbackLoopNodeId: primarySourceId,
-                })
-              : flowInput;
-            const extractUpstreamExportItems = (): unknown[] => {
-              if (Array.isArray(resolvedPrimarySourceOutput)) return resolvedPrimarySourceOutput;
-              if (Array.isArray(resolvedFlowInput)) return resolvedFlowInput;
-              if (resolvedPrimarySourceOutput && typeof resolvedPrimarySourceOutput === 'object') {
-                const src = resolvedPrimarySourceOutput as Record<string, unknown>;
-                if (Array.isArray(src.items)) return src.items;
-                if (Array.isArray(src.rows)) return src.rows;
-              }
-              if (resolvedFlowInput && typeof resolvedFlowInput === 'object') {
-                const f = resolvedFlowInput as Record<string, unknown>;
-                if (Array.isArray(f.items)) return f.items;
-                if (Array.isArray(f.rows)) return f.rows;
-                return [resolvedFlowInput];
-              }
-              return [];
-            };
-
-            const upstreamItems = extractUpstreamExportItems();
-            const resolvedDataSource: 'upstream_items' | 'execution_logs' =
-              cfg.dataSource === 'upstream_items'
-                ? 'upstream_items'
-                : cfg.dataSource === 'execution_logs'
-                  ? 'execution_logs'
-                  : allItemLogs.length > 0
-                    ? 'execution_logs'
-                    : 'upstream_items';
-
-            if (resolvedDataSource === 'upstream_items') {
-              const itemsToExport =
-                summary.mode === 'test_first_row' ? upstreamItems.slice(0, 1) : upstreamItems;
-
-              if (summary.mode === 'dry_run') {
-                const plan = buildExportTablesFromItems(itemsToExport, cfg);
-                const ext = cfg.format === 'csv_zip' ? 'zip' : cfg.format;
-                output = {
-                  _dryRun: true,
-                  dataSource: 'upstream_items',
-                  fileName: `${cfg.fileName}.${ext}`,
-                  format: cfg.format,
-                  effectiveArrayMode: plan.effectiveArrayMode,
-                  parentKeyField: plan.parentKeyField,
-                  rowCount: plan.sheets[0]?.rows.length ?? 0,
-                  sheets: plan.sheets.map((s) => ({
-                    name: s.name,
-                    kind: s.kind,
-                    rowCount: s.rows.length,
-                    columnCount: s.columns.length,
-                  })),
-                  warnings: plan.warnings,
-                };
-                itemCount = plan.sheets[0]?.rows.length ?? 0;
-                break;
-              }
-
-              const exportDir = path.join(ctx.dataDir, 'exports');
-              const exportNodesCount = graph.nodes.filter((n) => n.type === 'export_excel').length;
-              const generated = await generateDataExport(
-                itemsToExport,
-                cfg,
-                exportDir,
-                executionId,
-                exportNodesCount > 1 ? node.id : undefined
-              );
-              summary.exportFileName = generated.fileName;
-              output = {
-                dataSource: 'upstream_items',
-                fileName: generated.fileName,
-                downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
-                format: generated.format,
-                effectiveArrayMode: generated.effectiveArrayMode,
-                parentKeyField: generated.parentKeyField,
-                rowCount: generated.totalRows,
-                sheets: generated.sheets,
-                warnings: generated.warnings,
-              };
-              itemCount = generated.totalRows;
-              break;
-            }
-
-            const effectiveLogs: ExecutionItemLog[] =
-              allItemLogs.length > 0
-                ? allItemLogs
-                : upstreamItems.filter(
-                    (x): x is ExecutionItemLog =>
-                      Boolean(
-                        x &&
-                          typeof x === 'object' &&
-                          typeof (x as { loopNodeId?: unknown }).loopNodeId === 'string' &&
-                          typeof (x as { itemIndex?: unknown }).itemIndex === 'number'
-                      )
-                  );
-            if (summary.mode === 'dry_run') {
-              output = {
-                _dryRun: true,
-                dataSource: 'execution_logs',
-                fileName: `${cfg.fileName}.${cfg.format === 'csv' ? 'csv' : 'xlsx'}`,
-                rowCount: effectiveLogs.length,
-                format: cfg.format === 'csv' ? 'csv' : 'xlsx',
-              };
-              itemCount = effectiveLogs.length;
-              break;
-            }
-            const exportDir = path.join(ctx.dataDir, 'exports');
-            const sortedLogs = [...effectiveLogs].sort((a, b) => a.itemIndex - b.itemIndex);
-            const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
-            summary.exportFileName = generated.fileName;
-            output = {
-              dataSource: 'execution_logs',
-              fileName: generated.fileName,
-              downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
-              rowCount: sortedLogs.length,
-              format: cfg.format === 'csv' ? 'csv' : 'xlsx',
-            };
-            itemCount = sortedLogs.length;
+            const exportRes = await runExportExcelNode(runCtx, {
+              node,
+              primarySourceId,
+              primarySourceOutput,
+              flowInput,
+            });
+            output = exportRes.output;
+            itemCount = exportRes.itemCount;
             break;
           }
         }
