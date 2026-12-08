@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { ExecutionItemLog, ExecutionStreamEvent, ExecutionSummary } from '@api-ops/shared';
+import { toSlimExecutionItemLog, type ExecutionItemLog, type ExecutionStreamEvent, type ExecutionSummary } from '@api-ops/shared';
 import { buildApp } from './server.js';
 import {
   compactReplayBuffer,
@@ -167,7 +167,10 @@ describe('Issue #8 — compacted SSE replay buffer with stable event ids', () =>
       const handle = registry.create(summary);
       const events = bulkEvents(summary.id, 50);
       for (const ev of events) registry.emit(summary.id, ev);
-      expect(handle.events).toEqual(events);
+      // Nothing is compacted; item:logged events are kept with a slim item (Issue #8 Stage 3).
+      expect(handle.events).toEqual(
+        events.map((ev) => (ev.type === 'item:logged' ? { ...ev, item: toSlimExecutionItemLog(ev.item as ExecutionItemLog) } : ev))
+      );
       expect(handle.eventSeqs).toEqual(events.map((_, i) => i));
 
       registry.emit(summary.id, {
