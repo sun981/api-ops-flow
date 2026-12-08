@@ -10,6 +10,14 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-08] refactor | Modularize Execution Engine Phase 4 (`compositeRunner.ts` — Issue #23, #10 PR 4)
+- **Problem:** The Composite Component runner (`executeCompositeComponentNode`, ~640 lines) and `testCompositeCustomNode` still lived in `executor.ts`, although they use only the PR 1–3 modules and not the `executeGraphAsync()` closure.
+- **Change (code moved verbatim, no behavior change):**
+  - **`apps/backend/src/engine/compositeRunner.ts`:** `MAX_COMPONENT_DEPTH` (`6`), `CompositeComponentExecResult`, `executeCompositeComponentNode`, `testCompositeCustomNode`. It imports `graphPlanner`, `engineUtils`, `nodes/httpNode` and `nodes/dbNode`, never `executor.ts`.
+  - **`apps/backend/src/engine/executor.ts`:** Reduced from `4,253` to `3,581` lines. It imports `executeCompositeComponentNode` for the top-level and loop dispatch, and re-exports `testCompositeCustomNode` and `CompositeComponentExecResult`, so `routes/customNodes.ts` and MCP keep their imports.
+- **Verification:** Added `apps/backend/src/engineModulesPr4.test.ts` (7 tests against a real SQLite DB covering active-port routing with If branch pruning, `params`/`ports` expressions, empty sub-graph pass-through, nested composites, circular-reference and max-depth errors, aborted runs, and the `lastTestOutputJson` record from `testCompositeCustomNode`). Full `npm run build && npm run typecheck && npm run test` passed (`525/525`: 333 shared + 192 backend). The compiled backend booted and served `/api/health` 200 and `/mcp` 401 without a token. The Docker smoke test was not run because Docker Desktop was not running.
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `index.md`, `log.md`.
+
 ## [2026-12-08] refactor | Modularize Execution Engine Phase 3 (`prodGuardrails.ts`, `engineUtils.ts`, `nodes/httpNode.ts`, `nodes/dbNode.ts` — Issue #22, #10 PR 3)
 - **Problem:** After PR 1–2 and the Issue #9 merge, `apps/backend/src/engine/executor.ts` was still `5,200` lines. PROD risk inspection, pure helpers, and the HTTP/DB node handlers did not depend on the `executeGraphAsync()` closure but still lived in the monolith.
 - **Change (code moved verbatim, no behavior change):**
