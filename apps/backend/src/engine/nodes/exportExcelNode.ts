@@ -4,11 +4,18 @@ import {
   ExportExcelConfigSchema,
   isExternalizedLoopOutput,
   type ExecutionItemLog,
+  type ExternalizedLoopOutput,
 } from '@api-ops/shared';
-import { generateDataExport, generateExportReport } from '../../services/excelService.js';
+import {
+  generateDataExport,
+  generateExportReport,
+  generateFlatDataExportFromPages,
+  type GeneratedDataExport,
+} from '../../services/excelService.js';
 import {
   hydrateLoopOutputIfExternalized,
   iterateExecutionItemLogPages,
+  iterateLoopItemPages,
 } from '../executionStore.js';
 import type {
   EngineRunContext,
@@ -77,6 +84,39 @@ export async function runExportExcelNode(
       };
 
       if (resolvedDataSource === 'upstream_items') {
+        const exportDir = path.join(ctx.dataDir, 'exports');
+        const exportNodesCount = graph.nodes.filter((n) => n.type === 'export_excel').length;
+        const uniqueTag = exportNodesCount > 1 ? node.id : undefined;
+
+        // Issue #8 step 5: an externalized loop output feeding a flat export is streamed from
+        // SQLite page by page instead of being hydrated whole.
+        const streamSource =
+          summary.mode === 'dry_run' || summary.mode === 'test_first_row'
+            ? null
+            : findExternalizedUpstream(primarySourceOutput, flowInput);
+        const streamLoopNodeId = streamSource?._loopNodeId || primarySourceId;
+        let generated =
+          streamSource && streamLoopNodeId
+            ? await generateFlatDataExportFromPages(
+                () =>
+                  iterateLoopItemPages(
+                    ctx,
+                    streamSource._executionId || executionId,
+                    streamLoopNodeId
+                  ),
+                cfg,
+                exportDir,
+                executionId,
+                uniqueTag
+              )
+            : null;
+        if (generated) {
+          summary.exportFileName = generated.fileName;
+          output = upstreamExportOutput(executionId, generated);
+          itemCount = generated.totalRows;
+          break;
+        }
+
         const upstreamItems = await loadUpstreamItems();
         const itemsToExport =
           summary.mode === 'test_first_row' ? upstreamItems.slice(0, 1) : upstreamItems;
@@ -104,27 +144,9 @@ export async function runExportExcelNode(
           break;
         }
 
-        const exportDir = path.join(ctx.dataDir, 'exports');
-        const exportNodesCount = graph.nodes.filter((n) => n.type === 'export_excel').length;
-        const generated = await generateDataExport(
-          itemsToExport,
-          cfg,
-          exportDir,
-          executionId,
-          exportNodesCount > 1 ? node.id : undefined
-        );
+        generated = await generateDataExport(itemsToExport, cfg, exportDir, executionId, uniqueTag);
         summary.exportFileName = generated.fileName;
-        output = {
-          dataSource: 'upstream_items',
-          fileName: generated.fileName,
-          downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
-          format: generated.format,
-          effectiveArrayMode: generated.effectiveArrayMode,
-          parentKeyField: generated.parentKeyField,
-          rowCount: generated.totalRows,
-          sheets: generated.sheets,
-          warnings: generated.warnings,
-        };
+        output = upstreamExportOutput(executionId, generated);
         itemCount = generated.totalRows;
         break;
       }
@@ -182,4 +204,35 @@ export async function runExportExcelNode(
   }
 
   return { output, itemCount };
+}
+
+/**
+ * The externalized loop output that the `upstream_items` export would read its items from,
+ * following the same precedence as the in-memory path (primary source first, then flow input).
+ */
+function findExternalizedUpstream(
+  primarySourceOutput: unknown,
+  flowInput: unknown
+): ExternalizedLoopOutput | null {
+  if (isExternalizedLoopOutput(primarySourceOutput)) return primarySourceOutput;
+  if (Array.isArray(primarySourceOutput) || Array.isArray(flowInput)) return null;
+  if (primarySourceOutput && typeof primarySourceOutput === 'object') {
+    const src = primarySourceOutput as Record<string, unknown>;
+    if (Array.isArray(src.items) || Array.isArray(src.rows)) return null;
+  }
+  return isExternalizedLoopOutput(flowInput) ? flowInput : null;
+}
+
+function upstreamExportOutput(executionId: string, generated: GeneratedDataExport) {
+  return {
+    dataSource: 'upstream_items',
+    fileName: generated.fileName,
+    downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
+    format: generated.format,
+    effectiveArrayMode: generated.effectiveArrayMode,
+    parentKeyField: generated.parentKeyField,
+    rowCount: generated.totalRows,
+    sheets: generated.sheets,
+    warnings: generated.warnings,
+  };
 }

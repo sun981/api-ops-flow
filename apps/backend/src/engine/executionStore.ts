@@ -636,6 +636,75 @@ export async function* iterateExecutionItemLogPages(
   }
 }
 
+/**
+ * Issue #8 step 5: a depth-0 loop's full `items` (as {@link reconstructLoopItemsFromItemLogs}
+ * builds them: latest attempt per `itemIndex`, `extra` defaulted to `{}`, in `itemIndex` order)
+ * read page by page, so a bulk `upstream_items` export never holds them all. Pages follow
+ * `idx_item_logs_exec_loop` (`item_index`, `created_at`, then `rowid`); the last row of each
+ * `itemIndex` group is carried across page boundaries until the group ends.
+ */
+export async function* iterateLoopItemPages(
+  ctx: DbContext,
+  executionId: string,
+  loopNodeId: string,
+  pageSize: number = ITEM_LOG_EXPORT_PAGE_SIZE
+): AsyncGenerator<ReconstructedLoopItem[]> {
+  const limit = Math.max(1, Math.floor(pageSize));
+  const toItem = (row: ExecutionItemLogRow): ReconstructedLoopItem => {
+    const item = rowToExecutionItemLog(row, undefined);
+    return { ...item, extra: item.extra ?? {} };
+  };
+  let cursor: { itemIndex: number; createdAt: string; rowid: number } | null = null;
+  let carry: ExecutionItemLogRow | null = null;
+  for (;;) {
+    const rows: Array<ExecutionItemLogRow & { rowid: number }> = await ctx.db
+      .select({ ...getTableColumns(executionItemLogs), rowid: drizzleSql<number>`rowid` })
+      .from(executionItemLogs)
+      .where(
+        cursor
+          ? and(
+              eq(executionItemLogs.executionId, executionId),
+              eq(executionItemLogs.loopNodeId, loopNodeId),
+              gte(executionItemLogs.itemIndex, cursor.itemIndex),
+              or(
+                gt(executionItemLogs.itemIndex, cursor.itemIndex),
+                gt(executionItemLogs.createdAt, cursor.createdAt),
+                and(
+                  eq(executionItemLogs.createdAt, cursor.createdAt),
+                  gt(drizzleSql`rowid`, cursor.rowid)
+                )
+              )
+            )
+          : and(
+              eq(executionItemLogs.executionId, executionId),
+              eq(executionItemLogs.loopNodeId, loopNodeId)
+            )
+      )
+      .orderBy(
+        asc(executionItemLogs.itemIndex),
+        asc(executionItemLogs.createdAt),
+        asc(drizzleSql`rowid`)
+      )
+      .limit(limit)
+      .all();
+    const out: ReconstructedLoopItem[] = [];
+    for (const { rowid: _rowid, ...row } of rows) {
+      if (carry && carry.itemIndex !== row.itemIndex) out.push(toItem(carry));
+      carry = row;
+    }
+    if (rows.length > 0) {
+      const last = rows[rows.length - 1];
+      cursor = { itemIndex: last.itemIndex, createdAt: last.createdAt, rowid: Number(last.rowid) };
+    }
+    if (rows.length < limit) {
+      if (carry) out.push(toItem(carry));
+      if (out.length > 0) yield out;
+      return;
+    }
+    if (out.length > 0) yield out;
+  }
+}
+
 export async function listExecutionItemLogRowsByExecutionIds(
   ctx: DbContext,
   executionIds: string[]
