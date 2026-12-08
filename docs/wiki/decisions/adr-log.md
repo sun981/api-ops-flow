@@ -225,3 +225,32 @@ updated: 2026-12-08
   - *Drop `allItemLogs` / `collectedResults` first (Stage 2):* No measurable gain on its own because the objects are shared, and it needs paged DB export and graph analysis. Deferred to its own change.
 - **Benchmark (20,000 rows, local 0 ms mock, built backend, heap after `gc()`):** peak heap **94 -> 77 MB**, heap right after finish **87 -> 70 MB**, replay buffer **120,009 -> ~20,511 events**, RSS **~307 -> ~301 MB**. Normalised `execution_logs` and `upstream_items` exports were identical to the baseline.
 - **Consequences:** A client resuming with an `after` id that compaction dropped still gets every newer kept event, but not the dropped step/progress events. `item:logged`, `allItemLogs` and `collectedResults` still grow with row count, which is Stage 2–3 of Issue #8.
+
+## ADR-020: Item Logs and Lean Loop Items Stay in SQLite; Streaming `execution_logs` Export (Issue #8, Stage 2)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-019 a bulk run still kept every item log in `allItemLogs` and every loop item in the loop's `collectedResults` until the run ended, and the `execution_logs` export built every row in memory before writing. Both lists share their objects with the buffered `item:logged` events, so none of them can be freed alone.
+- **Decision:**
+  1. `allItemLogs` is gone. `EngineRunContext.itemLogStats.count` counts this run's item logs (`auto` export mode needs it). `export_excel` in `execution_logs` mode reads the run's logs from SQLite with `iterateExecutionItemLogPages()` (pages of 1,000, keyset on `idx_item_logs_execution (execution_id, item_index)` plus `rowid`). It returns every attempt, of every loop and top-level HTTP/DB/custom node, in `item_index` then insertion order, the same order as the old stable sort.
+  2. `generateExportReport()` takes an array or a page source and makes two passes: the union of `originalRow` keys for the header, then the rows through a file handle (CSV) or ExcelJS `stream.xlsx.WorkbookWriter` with `useStyles` (XLSX). CSV output is byte-identical to the old writer; XLSX has the same cells, header style and status colours.
+  3. In `full` mode a depth-0 loop that `loopNeedsInMemoryItems()` clears keeps only a head of its lowest-`itemIndex` items (`max(inline limit, 20)`) plus a counter. If the loop ends above the inline limit it hands downstream the externalized output, built by `buildExternalizedLoopOutput()`, the helper `compactLoopOutputForStorage()` now also uses, so the stored output is the same object. `export_excel` hydrates it, once, and only when it needs upstream items. A loop is kept in memory if a non-export node is reachable from it, if a `code`/`custom_node` runs after it, or if any node that runs after it (including later loop bodies) mentions its id, label (raw or JSON-escaped) or `#N` in its config (Excel row data excluded). Other modes and nested loops are unchanged.
+  4. Depth-0 loop `items` are sorted by `itemIndex` (stable) in every mode, so in-memory output, lean output, hydrated replays and both exports agree. Previously the order was completion order when `concurrency > 1`. (User decision: export in `itemIndex` order.)
+  5. Exports read from SQLite show values patched mid-run (`patch_execution_item` overwrites `mapped_payload_json` / `original_row_json`). (User decision.) Hydration for export keeps `includePatches` off, so no patch-history columns appear.
+- **Alternatives rejected:**
+  - *Completion order for rebuilt rows:* an in-place retry keeps its first attempt's position, so it needs a "first attempt rowid" ordering; `itemIndex` matches the source sheet and the #9 replays.
+  - *Plain `ORDER BY rowid` pages, sorted afterwards:* needs every row in memory again.
+  - *Make every depth-0 loop lean:* `code`, `custom_node`, top-level `merge`/`sql_query` and expressions read `nodeOutputs` directly; the graph check keeps them correct and falls back to memory when unsure.
+- **Benchmark (20,000 rows; Excel -> Loop(concurrency 5) -> HTTP -> Merge -> CSV export; 0 ms mock; heap after `gc()`; export peak from a temporary probe in `dist`):**
+
+  | | Baseline (ADR-019) | Stage 2 | Stage 2, lean loop off | Stage 2 + slim `item:logged` (Stage 3 estimate) |
+  |---|---|---|---|---|
+  | Loop-phase peak heap | 76.5–77.2 MB | 73.6–75.7 MB | 76.8–77.2 MB | 54.4–56.3 MB |
+  | Heap right after finish | 69.6–70.8 MB | 70.3–70.7 MB | 70.3 MB | 47.1–47.7 MB |
+  | `execution_logs` export peak | 78.6 MB | 75.7 MB | – | 56.4 MB |
+  | `upstream_items` export peak | 120.5 MB | 156.6 MB | 121.0 MB | 137.2 MB |
+
+  Normalised `exportHash` was identical to the baseline in every run (3,000 rows: `e768ebbc218bc375` / `aa1622d6101cc1ce`; 20,000 rows: `c5ebd07b38e50175` / `baa28615d4e692da`).
+- **Consequences:**
+  - Sorting depth-0 loop items also changes what later Code nodes and the stored preview see (`itemIndex` order instead of completion order).
+  - A loop kept in memory (because something downstream reads it) still exports pre-patch values for rows patched and *not* retried.
+  - Until Stage 3 slims buffered `item:logged` events, they keep every item object alive, so the loop-phase heap barely moves and an `upstream_items` export from a lean loop holds a second, hydrated copy (120.5 -> 156.6 MB). Stage 3 and streaming the flat `upstream_items` export (plan step 5) follow; the user chose to commit Stage 2 first.
+  - Elapsed time at 20,000 rows is dominated by machine noise (base commit 25–61 s, Stage 2 19–36 s across runs); no throughput change could be measured.
