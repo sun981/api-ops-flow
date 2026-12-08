@@ -181,3 +181,25 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }
   });
 }
+
+export function extractArrayFromOutput(srcOutput: unknown): unknown[] {
+  if (Array.isArray(srcOutput)) return srcOutput;
+  if (srcOutput && typeof srcOutput === 'object') {
+    const src = srcOutput as Record<string, unknown>;
+    if (Array.isArray(src.items)) return src.items;
+    if (Array.isArray(src.rows)) return src.rows;
+    if (Array.isArray(src.item)) return src.item;
+    if (src.body !== undefined) {
+      if (Array.isArray(src.body)) return src.body;
+      if (src.body && typeof src.body === 'object') {
+        const b = src.body as Record<string, unknown>;
+        if (Array.isArray(b.items)) return b.items;
+        if (Array.isArray(b.data)) return b.data;
+        if (b.data && typeof b.data === 'object' && Array.isArray((b.data as Record<string, unknown>).items)) {
+          return (b.data as { items: unknown[] }).items;
+        }
+      }
+    }
+  }
+  return [];
+}
