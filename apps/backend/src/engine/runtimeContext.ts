@@ -1,5 +1,4 @@
 import type {
-  ExecutionItemLog,
   ExecutionSummary,
   WorkflowGraph,
   WorkflowNode,
@@ -25,8 +24,12 @@ export interface EngineRunContext {
   nodeOutputs: Record<string, unknown>;
   /** Original (pre-transform) rows per node, used to pair loop items with source rows. */
   nodeOriginalRows: Record<string, Record<string, unknown>[]>;
-  /** Every loop item log of this run, used by `export_excel` in `execution_logs` mode. */
-  allItemLogs: ExecutionItemLog[];
+  /**
+   * How many item logs this run has written so far (Issue #8 Stage 2). The logs themselves stay
+   * in SQLite: `export_excel` reads them page by page in `execution_logs` mode, and `auto` mode
+   * uses the count to pick that mode.
+   */
+  itemLogStats: { count: number };
   nodeById: Map<string, WorkflowNode>;
   topLevelEdges: WorkflowGraph['edges'];
   /** Top-level edges disabled by If/Switch branch pruning. */

@@ -225,3 +225,76 @@ updated: 2026-12-08
   - *Drop `allItemLogs` / `collectedResults` first (Stage 2):* No measurable gain on its own because the objects are shared, and it needs paged DB export and graph analysis. Deferred to its own change.
 - **Benchmark (20,000 rows, local 0 ms mock, built backend, heap after `gc()`):** peak heap **94 -> 77 MB**, heap right after finish **87 -> 70 MB**, replay buffer **120,009 -> ~20,511 events**, RSS **~307 -> ~301 MB**. Normalised `execution_logs` and `upstream_items` exports were identical to the baseline.
 - **Consequences:** A client resuming with an `after` id that compaction dropped still gets every newer kept event, but not the dropped step/progress events. `item:logged`, `allItemLogs` and `collectedResults` still grow with row count, which is Stage 2–3 of Issue #8.
+
+## ADR-020: Item Logs and Lean Loop Items Stay in SQLite; Streaming `execution_logs` Export (Issue #8, Stage 2)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-019 a bulk run still kept every item log in `allItemLogs` and every loop item in the loop's `collectedResults` until the run ended, and the `execution_logs` export built every row in memory before writing. Both lists share their objects with the buffered `item:logged` events, so none of them can be freed alone.
+- **Decision:**
+  1. `allItemLogs` is gone. `EngineRunContext.itemLogStats.count` counts this run's item logs (`auto` export mode needs it). `export_excel` in `execution_logs` mode reads the run's logs from SQLite with `iterateExecutionItemLogPages()` (pages of 1,000, keyset on `idx_item_logs_execution (execution_id, item_index)` plus `rowid`). It returns every attempt, of every loop and top-level HTTP/DB/custom node, in `item_index` then insertion order, the same order as the old stable sort.
+  2. `generateExportReport()` takes an array or a page source and makes two passes: the union of `originalRow` keys for the header, then the rows through a file handle (CSV) or ExcelJS `stream.xlsx.WorkbookWriter` with `useStyles` (XLSX). CSV output is byte-identical to the old writer; XLSX has the same cells, header style and status colours.
+  3. In `full` mode a depth-0 loop that `loopNeedsInMemoryItems()` clears keeps only a head of its lowest-`itemIndex` items (`max(inline limit, 20)`) plus a counter. If the loop ends above the inline limit it hands downstream the externalized output, built by `buildExternalizedLoopOutput()`, the helper `compactLoopOutputForStorage()` now also uses, so the stored output is the same object. `export_excel` hydrates it, once, and only when it needs upstream items. A loop is kept in memory if a non-export node is reachable from it, if a `code`/`custom_node` runs after it, or if any node that runs after it (including later loop bodies) mentions its id, label (raw or JSON-escaped) or `#N` in its config (Excel row data excluded). Other modes and nested loops are unchanged.
+  4. Depth-0 loop `items` are sorted by `itemIndex` (stable) in every mode, so in-memory output, lean output, hydrated replays and both exports agree. Previously the order was completion order when `concurrency > 1`. (User decision: export in `itemIndex` order.)
+  5. Exports read from SQLite show values patched mid-run (`patch_execution_item` overwrites `mapped_payload_json` / `original_row_json`). (User decision.) Hydration for export keeps `includePatches` off, so no patch-history columns appear.
+- **Alternatives rejected:**
+  - *Completion order for rebuilt rows:* an in-place retry keeps its first attempt's position, so it needs a "first attempt rowid" ordering; `itemIndex` matches the source sheet and the #9 replays.
+  - *Plain `ORDER BY rowid` pages, sorted afterwards:* needs every row in memory again.
+  - *Make every depth-0 loop lean:* `code`, `custom_node`, top-level `merge`/`sql_query` and expressions read `nodeOutputs` directly; the graph check keeps them correct and falls back to memory when unsure.
+- **Benchmark (20,000 rows; Excel -> Loop(concurrency 5) -> HTTP -> Merge -> CSV export; 0 ms mock; heap after `gc()`; export peak from a temporary probe in `dist`):**
+
+  | | Baseline (ADR-019) | Stage 2 | Stage 2, lean loop off | Stage 2 + slim `item:logged` (Stage 3 estimate) |
+  |---|---|---|---|---|
+  | Loop-phase peak heap | 76.5–77.2 MB | 73.6–75.7 MB | 76.8–77.2 MB | 54.4–56.3 MB |
+  | Heap right after finish | 69.6–70.8 MB | 70.3–70.7 MB | 70.3 MB | 47.1–47.7 MB |
+  | `execution_logs` export peak | 78.6 MB | 75.7 MB | – | 56.4 MB |
+  | `upstream_items` export peak | 120.5 MB | 156.6 MB | 121.0 MB | 137.2 MB |
+
+  Normalised `exportHash` was identical to the baseline in every run (3,000 rows: `e768ebbc218bc375` / `aa1622d6101cc1ce`; 20,000 rows: `c5ebd07b38e50175` / `baa28615d4e692da`).
+- **Consequences:**
+  - Sorting depth-0 loop items also changes what later Code nodes and the stored preview see (`itemIndex` order instead of completion order).
+  - A loop kept in memory (because something downstream reads it) still exports pre-patch values for rows patched and *not* retried.
+  - Until Stage 3 slims buffered `item:logged` events, they keep every item object alive, so the loop-phase heap barely moves and an `upstream_items` export from a lean loop holds a second, hydrated copy (120.5 -> 156.6 MB). Stage 3 and streaming the flat `upstream_items` export (plan step 5) follow; the user chose to commit Stage 2 first.
+  - Elapsed time at 20,000 rows is dominated by machine noise (base commit 25–61 s, Stage 2 19–36 s across runs); no throughput change could be measured.
+
+## ADR-021: Streaming Flat `upstream_items` Export from an Externalized Loop (Issue #8, Stage 2 step 5)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-020 an `upstream_items` export from a lean (or stored, externalized) loop hydrated every item from `execution_item_logs` and then built every table row in memory, so its peak rose from 120.5 to 156.6 MB at 20,000 rows. The user chose to stream the flat array modes.
+- **Decision:**
+  1. `export_excel` in `upstream_items` mode (not `dry_run` / `test_first_row`) picks its source with the same precedence as before (`findExternalizedUpstream`). If that source is an externalized loop output, it calls `generateFlatDataExportFromPages()` with `iterateLoopItemPages()` and never hydrates the items.
+  2. `iterateLoopItemPages(ctx, executionId, loopNodeId, pageSize = 1000)` reads one loop's logs in keyset pages ordered by `item_index`, `created_at`, `rowid`. It keeps the last row of each `item_index` across page boundaries and yields the latest attempt with its Merge `extra`, the same items `reconstructLoopItemsFromItemLogs()` returns.
+  3. The flat-table logic in `packages/shared/src/exportTables.ts` is split into `resolveExportArrayMode()`, `createFlatExportScanner()` (column kinds and order, one item at a time) and `buildFlatExportRow()`. `buildExportTablesFromItems()` uses the same helpers, so the in-memory and streaming paths share one implementation.
+  4. `generateFlatDataExportFromPages()` makes three passes over the pages: scan the field kinds, collect the column set, then write rows through a file handle (CSV: BOM, CRLF) or ExcelJS `WorkbookWriter` (XLSX: frozen header, header fill, auto-filter, `@` format for leading-zero values, truncation warning). It returns `null` before reading any page when the effective mode is `multi_sheet` or `explode`, or the format is `csv_zip`; those still hydrate and build in memory.
+- **Benchmark (20,000 rows, same pipeline as ADR-020, CSV):** `upstream_items` export peak 156.6 MB (Stage 2) -> 76.2 MB (below the 120.5 MB baseline); with the Stage 3 slim replay buffer it was 58.5 MB (ADR-022; 57.4 MB with the earlier `dist` patch estimate). `exportHash` stayed `baa28615d4e692da` (3,000 rows: `aa1622d6101cc1ce`).
+- **Consequences:**
+  - Note that XLSX with the default `arrayMode: multi_sheet` does not stream: it still hydrates. Only `csv` (where `multi_sheet` falls back to `json`) and the `json` / `delimiter` array modes stream.
+  - CSV output is byte-identical to `generateDataExport()`. XLSX cells match, except that ExcelJS writes strings inline in streaming mode (`useSharedStrings: false`), and an empty-string cell then reads back as `null`. It shows as an empty cell in Excel either way. The ADR-020 `execution_logs` report has the same behaviour.
+  - The pages are read three times. That is SQLite I/O, not heap, and no elapsed-time change could be measured.
+
+## ADR-022: Slim `item:logged` Events in the SSE Replay Buffer; Clients Backfill Full Items (Issue #8, Stage 3)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-019 to ADR-021 the replay buffer still held every `item:logged` event with its full `ExecutionItemLog` (payloads, headers, bodies, steps, Merge `extra`) until 30 s after the run, the largest per-row cost left in the heap. The user approved Stage 3.
+- **Decision:**
+  1. `RunRegistry.emit()` hands live listeners the full event. Only the copy pushed into the buffer gets `toSlimExecutionItemLog(item)`: id, execution id, loop node id, `itemIndex`, status, HTTP method/status, error message, duration, `createdAt` and `_slim: true`. `ExecutionStreamEvent['item:logged'].item` is typed `ExecutionItemLog | SlimExecutionItemLog`, and `isSlimExecutionItemLog()` tells them apart.
+  2. So a client that connects or reconnects mid-run (including `?after=` / `Last-Event-ID`) gets slim items for every replayed row and live, full items after that. Every engine site inserts the item log into SQLite before it emits (all modes, `dry_run` included), so the full rows are always there to load.
+  3. `packages/shared/src/itemLogBackfill.ts`:
+     - `createItemLogBackfiller()` collects slim ids (250 ms debounce, skipping ids already received in full).
+     - It calls `backfillExecutionItemLogs()`, which reads `GET /api/executions/:id/items` in 1,000-row pages from offset 0 until every wanted id is found or the pages end, then hands the rows to `mergeItemLogsById()` (replace by id, order by `itemIndex`, `createdAt`).
+     - Errors retry after 2 s, up to 3 times.
+     - `App.tsx` uses it in the Execution Drawer (flushed on `execution:finished` / stream end, disposed on detach) and in the Dry-run panel, which stays loading until the backfill finishes.
+- **Alternatives rejected:**
+  - *Drop `item:logged` from the buffer entirely:* the drawer would not know a backfill is needed, nor which rows changed status while disconnected.
+  - *Backfill by "all pages" or `total`:* chases a growing run and re-downloads everything; stopping on the wanted id set ends as soon as the replayed rows are loaded. Rows inserted mid-backfill only repeat a row on the next page (merged by id), and they reach the client live anyway.
+- **Benchmark (20,000 rows; same pipeline and method as ADR-020):** see the table below; `exportHash` matched the baseline in every run.
+
+  | | Baseline (ADR-019) | Stage 2 + step 5 (ADR-020/021) | Stage 3 |
+  |---|---|---|---|
+  | Loop-phase peak heap (no export) | 76.5 MB | 74–76 MB | 55.3 MB |
+  | Heap right after finish | 69.8–70.8 MB | 70.3–70.7 MB | 47.9–48.0 MB |
+  | `execution_logs` export peak | 78.6 MB | 75.7 MB | 57.2 MB |
+  | `upstream_items` export peak | 120.5 MB | 76.2 MB | 58.5 MB |
+
+  3,000 rows: heap after finish 38.1–38.5 MB, export peaks 44.2–44.8 MB. Hashes: 3,000 rows `e768ebbc218bc375` / `aa1622d6101cc1ce`, 20,000 rows `c5ebd07b38e50175` / `baa28615d4e692da`. Elapsed 19–20 s at 20,000 rows (noise range of earlier runs: 19–61 s).
+- **Consequences:**
+  - SSE contract change for external consumers: replayed `item:logged` items have no payloads or bodies. Live events are unchanged.
+  - A reconnecting browser downloads the replayed rows' full items over HTTP instead of SSE. It is the same data it received before, now on demand.
+  - A slim id that is never found (execution deleted) is dropped after one full pass.
+  - Not measured: an `upstream_items` export that still hydrates (XLSX with the default `multi_sheet`, `explode`, `csv_zip`) from a lean loop. The benchmark exports CSV only. The pre-step-5 estimate for the hydrated path with a slim buffer was 137 MB, above the 120.5 MB baseline, so that path may still exceed the baseline until it streams too.

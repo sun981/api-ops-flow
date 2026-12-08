@@ -4,7 +4,11 @@ import zlib from 'node:zlib';
 import ExcelJS from 'exceljs';
 import {
   buildExportTablesFromItems,
+  buildFlatExportRow,
+  createFlatExportScanner,
   deduplicateColumnNames,
+  isFlatExportArrayMode,
+  resolveExportArrayMode,
   getByPath,
   parseDelimitedText,
   type ExecutionItemLog,
@@ -181,13 +185,35 @@ function sanitizeExportCell(val: unknown): string | number | boolean {
   return neutralizeSpreadsheetFormula(str);
 }
 
+/**
+ * Item logs in export order, in pages. Called once per pass (the export reads its rows twice),
+ * so every call must start over from the first page.
+ */
+export type ItemLogPageSource = () => AsyncIterable<ExecutionItemLog[]>;
+
+/**
+ * Writes the execution report (one row per item log) as CSV or XLSX.
+ *
+ * Issue #8 Stage 2: rows can come from a page source instead of an array, so a bulk run's item
+ * logs are read from SQLite a page at a time. Two passes: the first collects the union of
+ * `originalRow` keys for the header, the second writes rows through a streaming writer (CSV via a
+ * file handle, XLSX via ExcelJS `WorkbookWriter`), so no full row list is ever built in memory.
+ * The output is the same as the earlier in-memory version: CSV has a BOM, CRLF line breaks and no
+ * trailing newline; XLSX keeps the styled header and coloured `_status` cells.
+ */
 export async function generateExportReport(
-  items: ExecutionItemLog[],
+  items: ExecutionItemLog[] | ItemLogPageSource,
   config: Partial<ExportExcelConfig>,
   outputDir: string,
   executionId: string
-): Promise<{ fileName: string; filePath: string }> {
+): Promise<{ fileName: string; filePath: string; rowCount: number }> {
   fs.mkdirSync(outputDir, { recursive: true });
+
+  const pages: ItemLogPageSource = Array.isArray(items)
+    ? async function* () {
+        yield items;
+      }
+    : items;
 
   const format = config.format === 'csv' ? 'csv' : 'xlsx';
   const safeBase = (config.fileName || 'execution-report')
@@ -200,11 +226,14 @@ export async function generateExportReport(
   const includeMeta = config.includeMetaColumns ?? true;
   const extractFields = config.extractResponseFields ?? [];
 
+  // Pass 1: header columns.
   const originalColsSet = new Set<string>();
   if (includeOriginal) {
-    for (const item of items) {
-      if (item.originalRow && typeof item.originalRow === 'object') {
-        Object.keys(item.originalRow).forEach((k) => originalColsSet.add(k));
+    for await (const page of pages()) {
+      for (const item of page) {
+        if (item.originalRow && typeof item.originalRow === 'object') {
+          Object.keys(item.originalRow).forEach((k) => originalColsSet.add(k));
+        }
       }
     }
   }
@@ -217,7 +246,7 @@ export async function generateExportReport(
 
   const allColumns = [...originalCols, ...metaCols, ...extractedCols];
 
-  const rowsToWrite = items.map((item) => {
+  const toRow = (item: ExecutionItemLog): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
     if (includeOriginal) {
       for (const col of originalCols) {
@@ -246,8 +275,11 @@ export async function generateExportReport(
       out[col] = sanitizeExportCell(val);
     }
     return out;
-  });
+  };
 
+  let rowCount = 0;
+
+  // Pass 2: rows.
   if (format === 'csv') {
     const escapeCsv = (val: unknown) => {
       const raw =
@@ -261,15 +293,33 @@ export async function generateExportReport(
       }
       return raw;
     };
-    const lines = [
-      allColumns.map((col) => escapeCsv(neutralizeSpreadsheetFormula(col))).join(','),
-      ...rowsToWrite.map((r) => allColumns.map((c) => escapeCsv(r[c])).join(',')),
-    ];
-    fs.writeFileSync(filePath, '\uFEFF' + lines.join('\r\n'), 'utf8');
-    return { fileName, filePath };
+    const fh = await fs.promises.open(filePath, 'w');
+    try {
+      await fh.write(
+        '\uFEFF' + allColumns.map((col) => escapeCsv(neutralizeSpreadsheetFormula(col))).join(','),
+        null,
+        'utf8'
+      );
+      for await (const page of pages()) {
+        let chunk = '';
+        for (const item of page) {
+          const r = toRow(item);
+          chunk += '\r\n' + allColumns.map((c) => escapeCsv(r[c])).join(',');
+          rowCount += 1;
+        }
+        if (chunk) await fh.write(chunk, null, 'utf8');
+      }
+    } finally {
+      await fh.close();
+    }
+    return { fileName, filePath, rowCount };
   }
 
-  const workbook = new ExcelJS.Workbook();
+  const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
+    filename: filePath,
+    useStyles: true,
+    useSharedStrings: false,
+  });
   const sheet = workbook.addWorksheet('Execution Report');
   sheet.columns = allColumns.map((col) => ({
     header: neutralizeSpreadsheetFormula(col),
@@ -281,24 +331,31 @@ export async function generateExportReport(
   const header = sheet.getRow(1);
   header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+  header.commit();
 
-  for (const r of rowsToWrite) {
-    const added = sheet.addRow(r);
-    if (includeMeta) {
-      const statusVal = r['_status'];
-      const statusCell = added.getCell('_status');
-      if (statusVal === 'success') {
-        statusCell.font = { bold: true, color: { argb: 'FF15803D' } };
-      } else if (statusVal === 'failed') {
-        statusCell.font = { bold: true, color: { argb: 'FFB91C1C' } };
-      } else if (statusVal === 'stopped') {
-        statusCell.font = { bold: true, color: { argb: 'FFD97706' } };
+  for await (const page of pages()) {
+    for (const item of page) {
+      const r = toRow(item);
+      const added = sheet.addRow(r);
+      if (includeMeta) {
+        const statusVal = r['_status'];
+        const statusCell = added.getCell('_status');
+        if (statusVal === 'success') {
+          statusCell.font = { bold: true, color: { argb: 'FF15803D' } };
+        } else if (statusVal === 'failed') {
+          statusCell.font = { bold: true, color: { argb: 'FFB91C1C' } };
+        } else if (statusVal === 'stopped') {
+          statusCell.font = { bold: true, color: { argb: 'FFD97706' } };
+        }
       }
+      added.commit();
+      rowCount += 1;
     }
   }
 
-  await workbook.xlsx.writeFile(filePath);
-  return { fileName, filePath };
+  sheet.commit();
+  await workbook.commit();
+  return { fileName, filePath, rowCount };
 }
 
 const EXCEL_MAX_CELL_CHARS = 32767;
@@ -595,6 +652,162 @@ export async function generateDataExport(
     parentKeyField: plan.parentKeyField,
     totalRows,
     sheets: sheetSummaries,
+    warnings,
+  };
+}
+
+/** Items in pages, in export order. Called once per pass, so every call must start over. */
+export type ItemPageSource = () => AsyncIterable<readonly unknown[]>;
+
+/**
+ * Issue #8 step 5: {@link generateDataExport} for the flat single-table modes (`csv`, or
+ * `xlsx` with `arrayMode` `json` / `delimiter`) over items that arrive in pages, so a bulk
+ * `upstream_items` export never holds every item or row. Three passes: field kinds, columns,
+ * then rows written through a file handle (CSV) or ExcelJS `WorkbookWriter` (XLSX). The file is
+ * the same as {@link generateDataExport} writes for the same items. Returns null, having read
+ * nothing, when the config needs the in-memory path (`multi_sheet`, `explode`, `csv_zip`).
+ */
+export async function generateFlatDataExportFromPages(
+  pages: ItemPageSource,
+  config: Partial<ExportExcelConfig>,
+  outputDir: string,
+  executionId: string,
+  uniqueTag?: string
+): Promise<GeneratedDataExport | null> {
+  const format: ExportFormat = config.format ?? 'xlsx';
+  if (format === 'csv_zip') return null;
+  if (!isFlatExportArrayMode(resolveExportArrayMode(config).effectiveArrayMode)) return null;
+  const scanner = createFlatExportScanner(config);
+
+  fs.mkdirSync(outputDir, { recursive: true });
+  const preserveLeadingZeros = config.preserveLeadingZeros ?? true;
+  const safeBase = sanitizeSafeFileBase(config.fileName || 'mapped-export', 'mapped-export');
+  const tag = uniqueTag ? `_${sanitizeSafeFileBase(uniqueTag, 'node').slice(0, 16)}` : '';
+  const fileName = `${safeBase}${tag}_${executionId.slice(0, 8)}.${format}`;
+  const filePath = path.join(outputDir, fileName);
+
+  // Pass 1: field kinds. Pass 2: columns, in the order the in-memory builder finds them.
+  for await (const page of pages()) scanner.add(page);
+  const layout = scanner.finish()!;
+  const totalRows = scanner.count;
+  const colSet = new Set<string>();
+  if (totalRows > 0) {
+    for await (const page of pages()) {
+      for (const item of page) buildFlatExportRow(item, layout, colSet);
+    }
+  }
+  const columns = Array.from(colSet);
+  const warnings = [...layout.warnings];
+  const summary = {
+    fileName,
+    filePath,
+    format,
+    effectiveArrayMode: layout.effectiveArrayMode,
+    parentKeyField: layout.parentKeyField,
+    totalRows,
+  };
+
+  // Pass 3: rows.
+  if (format === 'csv') {
+    const fh = await fs.promises.open(filePath, 'w');
+    try {
+      await fh.write('\uFEFF' + columns.map(escapeCsvCell).join(','), null, 'utf8');
+      if (totalRows > 0) {
+        for await (const page of pages()) {
+          let chunk = '';
+          for (const item of page) {
+            const r = buildFlatExportRow(item, layout, colSet);
+            chunk += '\r\n' + columns.map((c) => escapeCsvCell(r[c] ?? '')).join(',');
+          }
+          if (chunk) await fh.write(chunk, null, 'utf8');
+        }
+      }
+    } finally {
+      await fh.close();
+    }
+    return {
+      ...summary,
+      sheets: [
+        {
+          name: layout.masterSheetName,
+          kind: 'master',
+          rowCount: totalRows,
+          columnCount: columns.length,
+          csvFileName: fileName,
+        },
+      ],
+      warnings,
+    };
+  }
+
+  const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
+    filename: filePath,
+    useStyles: true,
+    useSharedStrings: false,
+  });
+  workbook.creator = 'API Ops Flow';
+  workbook.created = new Date();
+  const ws = workbook.addWorksheet(layout.masterSheetName, {
+    views: [{ state: 'frozen', ySplit: 1 }],
+  });
+  let truncatedCount = 0;
+  if (columns.length > 0) {
+    ws.columns = columns.map((col) => ({
+      header: neutralizeSpreadsheetFormula(col),
+      key: col,
+      width: Math.min(44, Math.max(14, col.length + 4)),
+    }));
+    const headerRow = ws.getRow(1);
+    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    headerRow.commit();
+
+    for await (const page of pages()) {
+      for (const item of page) {
+        const rowObj = buildFlatExportRow(item, layout, colSet);
+        const sanitizedRow: Record<string, ExportCellValue> = {};
+        const textCols: number[] = [];
+        columns.forEach((col, colIdx) => {
+          let val = rowObj[col] ?? '';
+          if (typeof val === 'string') {
+            val = neutralizeSpreadsheetFormula(val);
+            if (val.length > EXCEL_MAX_CELL_CHARS) {
+              val = val.slice(0, EXCEL_MAX_CELL_CHARS - 14) + '...[truncated]';
+              truncatedCount++;
+            }
+            if (preserveLeadingZeros && LEADING_ZERO_OR_LONG_DIGITS.test(val)) {
+              textCols.push(colIdx + 1);
+            }
+          }
+          sanitizedRow[col] = val;
+        });
+        const added = ws.addRow(sanitizedRow);
+        for (const cIdx of textCols) {
+          added.getCell(cIdx).numFmt = '@';
+        }
+        added.commit();
+      }
+    }
+  }
+  ws.commit();
+  await workbook.commit();
+
+  if (truncatedCount > 0) {
+    warnings.push(
+      `${truncatedCount} cell(s) exceeded Excel's 32,767 character limit and were truncated (use CSV or Multi-CSV ZIP for unlimited cell text).`
+    );
+  }
+  return {
+    ...summary,
+    sheets: [
+      {
+        name: layout.masterSheetName,
+        kind: 'master',
+        rowCount: totalRows,
+        columnCount: columns.length,
+      },
+    ],
     warnings,
   };
 }

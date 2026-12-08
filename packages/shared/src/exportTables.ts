@@ -189,28 +189,20 @@ function readNestedScalar(rec: Record<string, unknown>, keyPath: string, rowInde
   return cur === undefined || cur === null || cur === '' ? rowIndex + 1 : toScalarCell(cur);
 }
 
-/**
- * Normalize an arbitrary array of mapped JSON payloads (including nested objects and 1:N child arrays)
- * into clean 2D tabular sheet(s) for Excel (.xlsx), flat CSV (.csv), or Multi-CSV ZIP (.zip) export.
- */
-export function buildExportTablesFromItems(
-  rawItems: unknown[],
-  partialConfig?: Partial<ExportExcelConfig>
-): ExportTablePlan {
+export type ExportFieldKind = 'scalar_or_obj' | 'primitive_array' | 'object_array' | 'empty_array';
+
+function toExportRecord(it: unknown): Record<string, unknown> {
+  return isPlainObject(it) ? it : { value: it };
+}
+
+/** Effective array mode for a format (single CSV cannot hold child sheets) plus its warning. */
+export function resolveExportArrayMode(partialConfig?: Partial<ExportExcelConfig>): {
+  effectiveArrayMode: ExportArrayMode;
+  warnings: string[];
+} {
   const format = partialConfig?.format ?? 'xlsx';
   const requestedArrayMode: ExportArrayMode = partialConfig?.arrayMode ?? 'multi_sheet';
-  const delimiter = partialConfig?.arrayDelimiter ?? '; ';
-  const flattenNestedObjects = partialConfig?.flattenNestedObjects ?? true;
-  const includeArrayCounts = partialConfig?.includeArrayCounts ?? true;
-  const explodeFieldCfg = (partialConfig?.explodeField ?? '').trim();
   const warnings: string[] = [];
-
-  // Normalize non-object items into `{ value: item }` records
-  const records: Record<string, unknown>[] = rawItems.map((it) =>
-    isPlainObject(it) ? it : { value: it }
-  );
-
-  // Determine effective array mode given the chosen format
   let effectiveArrayMode: ExportArrayMode = requestedArrayMode;
   if (format === 'csv' && requestedArrayMode === 'multi_sheet') {
     effectiveArrayMode = 'json';
@@ -221,6 +213,145 @@ export function buildExportTablesFromItems(
   if (format === 'csv_zip' && requestedArrayMode !== 'multi_sheet') {
     effectiveArrayMode = 'multi_sheet';
   }
+  return { effectiveArrayMode, warnings };
+}
+
+function classifyExportRecordFields(
+  rec: Record<string, unknown>,
+  fieldKinds: Map<string, ExportFieldKind>,
+  orderedTopKeys: string[]
+): void {
+  for (const [k, v] of Object.entries(rec)) {
+    if (!fieldKinds.has(k)) {
+      orderedTopKeys.push(k);
+      fieldKinds.set(k, 'scalar_or_obj');
+    }
+    if (Array.isArray(v)) {
+      const cur = fieldKinds.get(k)!;
+      if (v.length === 0) {
+        if (cur === 'scalar_or_obj') fieldKinds.set(k, 'empty_array');
+      } else if (v.some((el) => isPlainObject(el))) {
+        fieldKinds.set(k, 'object_array');
+      } else if (cur !== 'object_array') {
+        fieldKinds.set(k, 'primitive_array');
+      }
+    }
+  }
+}
+
+/**
+ * Layout of a flat single-table export (`json` / `delimiter` array modes): what a full scan of
+ * the items decides before any row can be built.
+ */
+export interface FlatExportLayout {
+  effectiveArrayMode: ExportArrayMode;
+  parentKeyField: string;
+  masterSheetName: string;
+  warnings: string[];
+  orderedTopKeys: string[];
+  fieldKinds: Map<string, ExportFieldKind>;
+  flattenNestedObjects: boolean;
+  delimiter: string;
+}
+
+/**
+ * Issue #8: builds a flat export over items that arrive in pages, so a bulk export never holds
+ * every item or row. Feed every page to `add()` (pass 1), then call `finish()` for the layout;
+ * build rows with {@link buildFlatExportRow} in a second pass to learn the columns and a third
+ * to write them. The result equals {@link buildExportTablesFromItems} for the same items.
+ * Returns null from `finish()` when the config does not use a flat mode.
+ */
+export function createFlatExportScanner(partialConfig?: Partial<ExportExcelConfig>) {
+  const { effectiveArrayMode, warnings } = resolveExportArrayMode(partialConfig);
+  const fieldKinds = new Map<string, ExportFieldKind>();
+  const orderedTopKeys: string[] = [];
+  const parentKeySample: Record<string, unknown>[] = [];
+  let count = 0;
+  return {
+    get count() {
+      return count;
+    },
+    add(items: readonly unknown[]): void {
+      for (const it of items) {
+        const rec = toExportRecord(it);
+        if (parentKeySample.length < 50) parentKeySample.push(rec);
+        classifyExportRecordFields(rec, fieldKinds, orderedTopKeys);
+        count += 1;
+      }
+    },
+    finish(): FlatExportLayout | null {
+      if (!isFlatExportArrayMode(effectiveArrayMode)) return null;
+      return {
+        effectiveArrayMode,
+        parentKeyField: detectParentKeyField(parentKeySample, partialConfig?.parentKeyField ?? ''),
+        masterSheetName: sanitizeExportSheetName(partialConfig?.fileName || 'Main', new Set(), 'Main'),
+        warnings: [...warnings],
+        orderedTopKeys,
+        fieldKinds,
+        flattenNestedObjects: partialConfig?.flattenNestedObjects ?? true,
+        delimiter: partialConfig?.arrayDelimiter ?? '; ',
+      };
+    },
+  };
+}
+
+export function isFlatExportArrayMode(mode: ExportArrayMode): boolean {
+  return mode === 'json' || mode === 'delimiter';
+}
+
+/** One row of a flat single-table export; adds the row's columns to `colSet` in table order. */
+export function buildFlatExportRow(
+  item: unknown,
+  layout: FlatExportLayout,
+  colSet: Set<string>
+): Record<string, ExportCellValue> {
+  const rec = toExportRecord(item);
+  const { fieldKinds, effectiveArrayMode, delimiter, flattenNestedObjects } = layout;
+  const outRow: Record<string, ExportCellValue> = {};
+  for (const k of layout.orderedTopKeys) {
+    const kind = fieldKinds.get(k)!;
+    const val = rec[k];
+    if (kind === 'primitive_array' || kind === 'object_array' || kind === 'empty_array') {
+      colSet.add(k);
+      if (Array.isArray(val)) {
+        outRow[k] =
+          effectiveArrayMode === 'json'
+            ? JSON.stringify(val)
+            : formatArrayAsDelimiter(val, delimiter);
+      } else {
+        outRow[k] = toScalarCell(val);
+      }
+    } else if (isPlainObject(val)) {
+      if (flattenNestedObjects) {
+        flattenObjectInto(val, k, outRow, colSet, true);
+      } else {
+        colSet.add(k);
+        outRow[k] = JSON.stringify(val);
+      }
+    } else {
+      colSet.add(k);
+      outRow[k] = toScalarCell(val);
+    }
+  }
+  return outRow;
+}
+
+/**
+ * Normalize an arbitrary array of mapped JSON payloads (including nested objects and 1:N child arrays)
+ * into clean 2D tabular sheet(s) for Excel (.xlsx), flat CSV (.csv), or Multi-CSV ZIP (.zip) export.
+ */
+export function buildExportTablesFromItems(
+  rawItems: unknown[],
+  partialConfig?: Partial<ExportExcelConfig>
+): ExportTablePlan {
+  const delimiter = partialConfig?.arrayDelimiter ?? '; ';
+  const flattenNestedObjects = partialConfig?.flattenNestedObjects ?? true;
+  const includeArrayCounts = partialConfig?.includeArrayCounts ?? true;
+  const explodeFieldCfg = (partialConfig?.explodeField ?? '').trim();
+  const { effectiveArrayMode, warnings } = resolveExportArrayMode(partialConfig);
+
+  // Normalize non-object items into `{ value: item }` records
+  const records: Record<string, unknown>[] = rawItems.map(toExportRecord);
 
   const parentKeyField = detectParentKeyField(records, partialConfig?.parentKeyField ?? '');
   const usedSheetNames = new Set<string>();
@@ -240,28 +371,9 @@ export function buildExportTablesFromItems(
   }
 
   // Classify every top-level key across ALL records
-  type FieldKind = 'scalar_or_obj' | 'primitive_array' | 'object_array' | 'empty_array';
-  const fieldKinds = new Map<string, FieldKind>();
+  const fieldKinds = new Map<string, ExportFieldKind>();
   const orderedTopKeys: string[] = [];
-
-  for (const rec of records) {
-    for (const [k, v] of Object.entries(rec)) {
-      if (!fieldKinds.has(k)) {
-        orderedTopKeys.push(k);
-        fieldKinds.set(k, 'scalar_or_obj');
-      }
-      if (Array.isArray(v)) {
-        const cur = fieldKinds.get(k)!;
-        if (v.length === 0) {
-          if (cur === 'scalar_or_obj') fieldKinds.set(k, 'empty_array');
-        } else if (v.some((el) => isPlainObject(el))) {
-          fieldKinds.set(k, 'object_array');
-        } else if (cur !== 'object_array') {
-          fieldKinds.set(k, 'primitive_array');
-        }
-      }
-    }
-  }
+  for (const rec of records) classifyExportRecordFields(rec, fieldKinds, orderedTopKeys);
 
   // --- Mode A: multi_sheet (1 Master sheet + 1 Child sheet per object[] field) ---
   if (effectiveArrayMode === 'multi_sheet') {
@@ -467,37 +579,19 @@ export function buildExportTablesFromItems(
 
   // --- Mode C: Flat single table (`delimiter` or `json`) ---
   const colSet = new Set<string>();
-  const outRows: Record<string, ExportCellValue>[] = [];
-
-  for (const rec of records) {
-    const outRow: Record<string, ExportCellValue> = {};
-    for (const k of orderedTopKeys) {
-      const kind = fieldKinds.get(k)!;
-      const val = rec[k];
-      if (kind === 'primitive_array' || kind === 'object_array' || kind === 'empty_array') {
-        colSet.add(k);
-        if (Array.isArray(val)) {
-          outRow[k] =
-            effectiveArrayMode === 'json'
-              ? JSON.stringify(val)
-              : formatArrayAsDelimiter(val, delimiter);
-        } else {
-          outRow[k] = toScalarCell(val);
-        }
-      } else if (isPlainObject(val)) {
-        if (flattenNestedObjects) {
-          flattenObjectInto(val, k, outRow, colSet, true);
-        } else {
-          colSet.add(k);
-          outRow[k] = JSON.stringify(val);
-        }
-      } else {
-        colSet.add(k);
-        outRow[k] = toScalarCell(val);
-      }
-    }
-    outRows.push(outRow);
-  }
+  const layout: FlatExportLayout = {
+    effectiveArrayMode,
+    parentKeyField,
+    masterSheetName,
+    warnings,
+    orderedTopKeys,
+    fieldKinds,
+    flattenNestedObjects,
+    delimiter,
+  };
+  const outRows: Record<string, ExportCellValue>[] = records.map((rec) =>
+    buildFlatExportRow(rec, layout, colSet)
+  );
 
   return {
     parentKeyField,

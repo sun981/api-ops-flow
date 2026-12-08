@@ -10,6 +10,52 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-08] perf | Slim `item:logged` in the SSE replay buffer + client backfill (Issue #8, Stage 3)
+- **User decision:** do Stage 3 (keep `itemIndex` order everywhere).
+- **Change:**
+  - **`packages/shared/src/types.ts`:** `SlimExecutionItemLog`, `isSlimExecutionItemLog()` and `toSlimExecutionItemLog()`; the `item:logged` event item is `ExecutionItemLog | SlimExecutionItemLog`.
+  - **`apps/backend/src/engine/runRegistry.ts`:** the buffer stores slim `item:logged` items, and live listeners still get the full item.
+  - **`packages/shared/src/itemLogBackfill.ts`:** `backfillExecutionItemLogs()`, `createItemLogBackfiller()` and `mergeItemLogsById()`.
+  - **`apps/frontend/src/App.tsx`:** the Execution Drawer and the Dry-run panel backfill replayed slim items from `GET /api/executions/:id/items`.
+- **Result (20,000 rows):** heap after finish 70.7 -> 47.9 MB; loop-phase peak (no export) 76.5 -> 55.3 MB; `execution_logs` export peak 78.6 -> 57.2 MB; `upstream_items` export peak 120.5 (baseline) / 76.2 (step 5) -> 58.5 MB. `exportHash` matched the baseline at 3,000 and 20,000 rows in both modes. The 57.4 MB ADR-021 figure (slim estimate) is confirmed by the real build (58.5 MB).
+- **Verification:**
+  - `itemLogBackfill.test.ts` (9 tests): wanted-id stop, end of pages, cancel, mid-backfill insert, debounce and skip, flush, retry then give up, dispose, merge order.
+  - `issue8Stage3.test.ts` (3 tests, over real HTTP SSE):
+    - the buffer is slim while a live listener sees full items;
+    - connecting while paused replays 11 slim rows that the items endpoint backfills in full, including the failed row's response; staying connected through the resume gives 29 full live rows;
+    - reconnecting with `?after=` and with `Last-Event-ID` replays exactly the missed rows, slim;
+    - replayed and live ids cover all 40 item logs;
+    - `dry_run` rows can be backfilled.
+  - `issue8ReplayBuffer.test.ts` now expects slim buffered items.
+  - The frontend has no test runner. In the `dev-all` preview, a demo run paused on row 3 was re-attached after a page reload: the stream replayed 3 slim items (no `mappedPayload`), the drawer made one `/items?offset=0&limit=1000` request and showed all 3 rows with full payload and response, and after Resume the retried row arrived live in full. No console errors. The Docker smoke test was not run (Docker Desktop off).
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md` (SSE contract), `architecture/frontend-canvas-and-ux.md`, `decisions/adr-log.md` (ADR-022), `log.md`.
+
+## [2026-12-08] perf | Streaming flat `upstream_items` export from externalized loops (Issue #8, Stage 2 step 5)
+- **User decision:** stream the flat array modes (`json` / `delimiter`, and `csv`, which falls back to `json`).
+- **Change:**
+  - **`packages/shared/src/exportTables.ts`:** `resolveExportArrayMode()`, `createFlatExportScanner()`, `buildFlatExportRow()` and `isFlatExportArrayMode()`; `buildExportTablesFromItems()` now uses them.
+  - **`apps/backend/src/engine/executionStore.ts`:** `iterateLoopItemPages()` reads the latest attempt per `item_index` of one loop, with Merge `extra`, in keyset pages.
+  - **`apps/backend/src/services/excelService.ts`:** `generateFlatDataExportFromPages()` writes in three passes (CSV file handle / XLSX `WorkbookWriter`). It returns `null` for `multi_sheet`, `explode` and `csv_zip`.
+  - **`nodes/exportExcelNode.ts`:** an externalized upstream loop streams through the new writer and is no longer hydrated.
+- **Result (20,000 rows, CSV):** `upstream_items` export peak 156.6 -> 76.2 MB (baseline 120.5 MB), and 57.4 MB with the Stage 3 slim buffer. `exportHash` unchanged.
+- **Verification:**
+  - `issue8Stage2.test.ts` checks that `iterateLoopItemPages` equals `reconstructLoopItemsFromItemLogs` at page sizes 1, 2, 3 and 1,000, with retries crossing page boundaries.
+  - It also checks streaming vs in-memory writer parity for four flat configs, with and without items: CSV is byte-identical; XLSX cells match, with an empty string read back as `null`.
+  - The writer returns `null` without reading pages in the non-flat modes.
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `decisions/adr-log.md` (ADR-021), `log.md`.
+
+## [2026-12-08] perf | Item logs & lean loop items stay in SQLite, streaming `execution_logs` export (Issue #8, Stage 2)
+- **User decisions:** `upstream_items` rows rebuilt from SQLite use `itemIndex` order, and depth-0 loop items are kept in `itemIndex` order everywhere; exports read from SQLite show values patched mid-run; commit Stage 2 before Stage 3 and step 5.
+- **Change:**
+  - **`packages/shared/src/nodeOutputCompaction.ts`:** `buildExternalizedLoopOutput()` builds the externalized loop output from summary fields, the leading items and the total count; `compactLoopOutputForStorage()` now calls it.
+  - **`apps/backend/src/engine/graphPlanner.ts`:** `loopNeedsInMemoryItems()` (reachable non-export node, later `code`/`custom_node`, or a later node whose config names the loop by id, label or `#N`).
+  - **`apps/backend/src/engine/executionStore.ts`:** `iterateExecutionItemLogPages()`: 1,000-row keyset pages on `idx_item_logs_execution` (`item_index >= c AND (item_index > c OR rowid > r)`, a range seek per page), every attempt, `item_index` then `rowid`.
+  - **`apps/backend/src/services/excelService.ts`:** `generateExportReport()` takes an array or a page source, makes two passes and streams rows (CSV file handle, XLSX `WorkbookWriter`); it returns `rowCount`.
+  - **`runtimeContext.ts`, `executor.ts`, `nodes/exportExcelNode.ts`:** `allItemLogs` replaced by `itemLogStats`; lean depth-0 loop collector with preview/`dataPreview` parity; depth-0 items sorted by `itemIndex`; `export_excel` hydrates upstream items only when it uses them, and only once.
+- **Result (20,000 rows):** loop-phase peak heap 77 -> 74 MB, `execution_logs` export peak 78.6 -> 75.7 MB, `upstream_items` export peak 120.5 -> 156.6 MB (second, hydrated copy while `item:logged` events still hold the originals). A temporary slim-buffer patch in `dist` (Stage 3 estimate) gave loop peak ~55 MB, heap after finish 47 MB, `execution_logs` export peak 56 MB, `upstream_items` export peak 137 MB. Normalised `exportHash` matched the baseline in every run at 3,000 and 20,000 rows.
+- **Verification:** Added `apps/backend/src/issue8Stage2.test.ts` (11 tests: `loopNeedsInMemoryItems` rules incl. Excel cell text, later loop bodies and JSON-escaped labels; CSV from pages byte-identical to the pre-change writer; XLSX read-back of cells, header style and status colours; paged reader order across nested loops, top-level nodes, retries and page boundaries; lean vs in-memory loop with identical exports, unsorted `itemIndex` order, stored output equal to `compactLoopOutputForStorage` of the hydrated items, same preview and SSE `dataPreview`; in-place pause/resume with a patch, retried and not retried; `retry_failed` vs `resume_incomplete` export parity) and a shared parity test for `buildExternalizedLoopOutput`. SSE reconnect is unchanged in Stage 2 and stays covered by `issue8ReplayBuffer.test.ts`. The Docker smoke test was not run (Docker Desktop off).
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `decisions/adr-log.md` (ADR-020), `log.md`.
+
 ## [2026-12-08] perf | Compacted SSE Replay Buffer + Docker Memory Caps (Issue #8, Stage 1)
 - **Measurement first:** Added a 20,000-row benchmark (Excel -> Loop(concurrency 5) -> HTTP -> Merge -> Export, mock in a separate process, heap sampled after `gc()`). Baseline after #9: idle 37 MB, peak 94 MB during the loop, 95 MB (`execution_logs`) / 138 MB (`upstream_items`) during export, RSS ~307 MB. Removing `allItemLogs`, `collectedResults` or buffered `item:logged` alone saved 0.4–3.8 MB each because they share objects. The replay buffer's 80,000 `loop:node_step` + 20,000 `loop:progress` events were the largest independent cost.
 - **Change:**

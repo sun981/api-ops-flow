@@ -363,3 +363,85 @@ export function planLoopBodyGraph(
     orderedBodyNodes,
   };
 }
+
+/**
+ * Issue #8 Stage 2: decides whether a depth-0 loop must keep its full `items` list in memory
+ * after it finishes. When it returns false the loop keeps only a bounded head and hands
+ * downstream an externalized output that `export_excel` hydrates from `execution_item_logs`.
+ *
+ * Returns true (keep items) when any of these holds:
+ * - a top-level node other than `export_excel` is reachable from the loop;
+ * - a `code` or `custom_node` runs after the loop (they receive every node output);
+ * - any node that runs after the loop (top-level, or in a later loop's body) has config that
+ *   mentions the loop's id, label or `#N` number (expressions such as `{{loop_1.items}}`).
+ * When unsure it returns true: holding items only costs memory.
+ */
+export function loopNeedsInMemoryItems(
+  plan: Pick<
+    WorkflowExecutionPlan,
+    'executableNodes' | 'topLevelEdges' | 'loopScopes' | 'nodeNumberById' | 'orderedTopNodes'
+  >,
+  loopNodeId: string
+): boolean {
+  const loopNode = plan.executableNodes.find((n) => n.id === loopNodeId);
+  const loopOrder = plan.orderedTopNodes.findIndex((n) => n.id === loopNodeId);
+  if (!loopNode || loopOrder < 0) return true;
+
+  const scope = plan.loopScopes.find((s) => s.loopNodeId === loopNodeId);
+  const ownBody = new Set(scope?.bodyNodeIds ?? []);
+
+  // 1. Top-level nodes reachable from the loop (any handle).
+  const reachable = new Set<string>();
+  const queue = [loopNodeId];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const e of plan.topLevelEdges) {
+      if (e.source !== curr || reachable.has(e.target) || e.target === loopNodeId) continue;
+      reachable.add(e.target);
+      queue.push(e.target);
+    }
+  }
+  const nodeById = new Map(plan.executableNodes.map((n) => [n.id, n]));
+  for (const id of reachable) {
+    const type = nodeById.get(id)?.type;
+    if (type !== 'export_excel' && type !== 'sticky_note') return true;
+  }
+
+  // 2 & 3. Nodes that run after the loop: later top-level nodes and the bodies of later loops.
+  const topOrder = new Map(plan.orderedTopNodes.map((n, i) => [n.id, i]));
+  const depth0Scopes = plan.loopScopes.filter((s) => s.depth === 0 || !s.parentLoopId);
+  const runsAfterLoop = (n: WorkflowNode): boolean => {
+    if (n.id === loopNodeId || ownBody.has(n.id)) return false;
+    const own = topOrder.get(n.id);
+    if (own !== undefined) return own > loopOrder;
+    const owner = depth0Scopes.find((s) => s.bodyNodeIds.includes(n.id));
+    const ownerOrder = owner ? topOrder.get(owner.loopNodeId) : undefined;
+    // Unknown placement: assume it may run later.
+    return ownerOrder === undefined || ownerOrder > loopOrder;
+  };
+
+  const label = loopNode.data.label?.trim() ?? '';
+  const nodeNumber = plan.nodeNumberById[loopNodeId];
+  // Config is searched as JSON text, so also match the JSON-escaped form of the label and id
+  // (a label with `"` or `\` appears escaped there).
+  const rawTokens = [loopNodeId, ...(label ? [label] : []), ...(nodeNumber ? [`#${nodeNumber}`] : [])];
+  const tokens = Array.from(
+    new Set(rawTokens.flatMap((t) => [t, JSON.stringify(t).slice(1, -1)]))
+  );
+
+  for (const n of plan.executableNodes) {
+    if (!runsAfterLoop(n)) continue;
+    if (n.type === 'code' || n.type === 'custom_node') return true;
+    let configText: string;
+    try {
+      // Excel rows are data, not expressions: skip them so cell text cannot cause a false match.
+      configText = JSON.stringify(n.data.config ?? {}, (key, val) =>
+        n.type === 'excel_input' && key === 'rows' ? undefined : val
+      );
+    } catch {
+      return true;
+    }
+    if (tokens.some((t) => configText.includes(t))) return true;
+  }
+  return false;
+}

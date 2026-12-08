@@ -1703,6 +1703,46 @@ export interface ExecutionItemLog {
   createdAt: string;
 }
 
+/**
+ * Issue #8 Stage 3: an `item:logged` item as the SSE replay buffer keeps it. It has what the
+ * live item list needs (row, status, HTTP status, error) but no payloads, headers or bodies.
+ */
+export type SlimExecutionItemLog = Pick<
+  ExecutionItemLog,
+  | 'id'
+  | 'executionId'
+  | 'loopNodeId'
+  | 'itemIndex'
+  | 'status'
+  | 'httpMethod'
+  | 'httpStatus'
+  | 'errorMessage'
+  | 'durationMs'
+  | 'createdAt'
+> & { _slim: true };
+
+export function isSlimExecutionItemLog(
+  item: ExecutionItemLog | SlimExecutionItemLog
+): item is SlimExecutionItemLog {
+  return (item as { _slim?: unknown })._slim === true;
+}
+
+export function toSlimExecutionItemLog(item: ExecutionItemLog): SlimExecutionItemLog {
+  return {
+    id: item.id,
+    executionId: item.executionId,
+    loopNodeId: item.loopNodeId,
+    itemIndex: item.itemIndex,
+    status: item.status,
+    httpMethod: item.httpMethod,
+    httpStatus: item.httpStatus,
+    errorMessage: item.errorMessage,
+    durationMs: item.durationMs,
+    createdAt: item.createdAt,
+    _slim: true,
+  };
+}
+
 export interface ExecutionDetail extends ExecutionSummary {
   nodeRuns: ExecutionNodeRun[];
   itemLogs: ExecutionItemLog[];
@@ -1791,7 +1831,16 @@ export type ExecutionStreamEvent =
       dataPreview?: string;
       error?: string | null;
     }
-  | { type: 'item:logged'; item: ExecutionItemLog; loopDepth?: number }
+  | {
+      type: 'item:logged';
+      /**
+       * The full item for live listeners. Events replayed from the run's buffer (a client that
+       * connects or reconnects mid-run) carry a {@link SlimExecutionItemLog} instead (Issue #8
+       * Stage 3): load full items from `GET /api/executions/:id/items`.
+       */
+      item: ExecutionItemLog | SlimExecutionItemLog;
+      loopDepth?: number;
+    }
   | { type: 'execution:paused'; execution: ExecutionSummary; reason: string }
   | { type: 'execution:resumed'; execution: ExecutionSummary; retryFailed: boolean }
   | { type: 'execution:finished'; execution: ExecutionSummary };

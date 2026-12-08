@@ -17,6 +17,7 @@ export * from './diffOverlay.js';
 export * from './jsonPreview.js';
 export * from './nodeOutputCompaction.js';
 export * from './executionSummary.js';
+export * from './itemLogBackfill.js';
 export * from './codeInputs.js';
 export { SDK_MANIFEST, SDK_NAMESPACES, SDK_VERSION, SDK_DEFAULT_TZ, createSdk } from './codeSdk/index.js';
 export type * from './codeSdk/define.js';
