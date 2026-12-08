@@ -10,6 +10,7 @@ import {
   type ExecutionDetail,
   type ExecutionItemLog,
   type ExecutionStreamEvent,
+  type ExportExcelConfig,
   type WorkflowGraph,
   type WorkflowNode,
 } from '@api-ops/shared';
@@ -20,9 +21,16 @@ import {
   hydrateLoopOutputIfExternalized,
   insertItemLog,
   iterateExecutionItemLogPages,
+  iterateLoopItemPages,
+  reconstructLoopItemsFromItemLogs,
 } from './engine/executionStore.js';
 import { loopNeedsInMemoryItems, planWorkflowExecutionGraph } from './engine/graphPlanner.js';
-import { generateExportReport, neutralizeSpreadsheetFormula } from './services/excelService.js';
+import {
+  generateDataExport,
+  generateExportReport,
+  generateFlatDataExportFromPages,
+  neutralizeSpreadsheetFormula,
+} from './services/excelService.js';
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -592,5 +600,118 @@ describe('Issue #8 Stage 2 — item logs and loop items stay out of memory', () 
     const logs = readNormalizedCsv(exportPath(retry, 'export_logs'));
     expect(logs.rows.map((r) => r[logs.header.indexOf('_row_index')])).toEqual(['8', '34']);
     expect(logs.rows.map((r) => r[logs.header.indexOf('_status')])).toEqual(['success', 'success']);
+  });
+
+  it('step 5: iterateLoopItemPages returns the same items as reconstructLoopItemsFromItemLogs, across pages', async () => {
+    const wfId = await createWorkflow('Loop item pages', buildGraph(makeRows(5), { concurrency: 1 }));
+    const execId = await startRun({ workflowId: wfId, mode: 'full' });
+    await waitDone(execId);
+    // Retries of rows 1 and 3, one with the same createdAt as another attempt, and another loop.
+    const extra: Array<[string, number, string, string]> = [
+      ['loop_1', 1, 'r1a', '2099-01-01T00:00:00.000Z'],
+      ['loop_1', 1, 'r1b', '2099-01-01T00:00:00.000Z'],
+      ['loop_1', 3, 'r3', '2099-01-02T00:00:00.000Z'],
+      ['loop_other', 2, 'x', '2099-01-03T00:00:00.000Z'],
+    ];
+    for (const [loopNodeId, itemIndex, tag, createdAt] of extra) {
+      await insertItemLog(backend.dbCtx, {
+        id: `item_step5_${tag}`,
+        executionId: execId,
+        loopNodeId,
+        itemIndex,
+        status: 'success',
+        originalRow: { tag },
+        mappedPayload: { tag },
+        httpMethod: null,
+        requestUrl: null,
+        maskedHeaders: null,
+        requestBody: null,
+        httpStatus: 200,
+        responseBody: null,
+        errorMessage: null,
+        durationMs: 0,
+        extra: { tag },
+        createdAt,
+      });
+    }
+    const expected = await reconstructLoopItemsFromItemLogs(backend.dbCtx, execId, 'loop_1');
+    for (const pageSize of [1, 2, 3, 1000]) {
+      const got: unknown[] = [];
+      for await (const page of iterateLoopItemPages(backend.dbCtx, execId, 'loop_1', pageSize)) got.push(...page);
+      expect(got).toEqual(expected);
+    }
+    expect(expected.map((it) => (it.originalRow as { tag?: string }).tag ?? it.itemIndex)).toEqual([0, 'r1b', 2, 'r3', 4]);
+  });
+});
+
+describe('Issue #8 step 5 — streaming flat upstream_items export', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-ops-issue8-flat-'));
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const items: unknown[] = [
+    { code: '007', name: '=cmd', tags: ['a', 'b'], lines: [{ name: 'L1', qty: 1 }], meta: { a: 1, deep: { b: 2 } } },
+    { code: '123456789012', name: 'two, "quoted"', tags: [], lines: [], meta: {}, late: 'x\ny' },
+    'plain value',
+    { code: 3, name: null, tags: ['c'], lines: [{ email: 'e@x.test' }], meta: { a: 3 }, big: 'Z'.repeat(40000) },
+  ];
+  const pagesOf = (list: unknown[], size: number) => async function* () {
+    for (let i = 0; i < list.length; i += size) yield list.slice(i, i + size);
+  };
+  const configs: Array<Partial<ExportExcelConfig>> = [
+    { format: 'csv' },
+    { format: 'csv', arrayMode: 'delimiter', flattenNestedObjects: false },
+    { format: 'xlsx', arrayMode: 'json' },
+    { format: 'xlsx', arrayMode: 'delimiter', arrayDelimiter: ' | ', preserveLeadingZeros: false },
+  ];
+
+  it('writes the same file as generateDataExport for every flat config', async () => {
+    for (const [i, cfg] of configs.entries()) {
+      for (const list of [items, [] as unknown[]]) {
+        const tag = `c${i}_${list.length}`;
+        const mem = await generateDataExport(list, { ...cfg, fileName: tag }, path.join(dir, 'mem'), 'exec_flat');
+        const paged = await generateFlatDataExportFromPages(pagesOf(list, 2), { ...cfg, fileName: tag }, path.join(dir, 'paged'), 'exec_flat');
+        expect(paged).not.toBeNull();
+        const strip = (g: typeof mem) => ({ ...g, fileName: '', filePath: '', sheets: g.sheets.map((s) => ({ ...s, csvFileName: '' })) });
+        expect(strip(paged!)).toEqual(strip(mem));
+        if (cfg.format === 'csv') {
+          expect(fs.readFileSync(paged!.filePath, 'utf8')).toBe(fs.readFileSync(mem.filePath, 'utf8'));
+        } else {
+          const read = async (p: string) => {
+            const wb = new ExcelJS.Workbook();
+            await wb.xlsx.readFile(p);
+            const ws = wb.worksheets[0];
+            const width = (ws.getRow(1).values as unknown[]).length - 1;
+            const rows: unknown[] = [];
+            // The streaming writer uses inline strings, and ExcelJS reads an empty inline string
+            // back as an empty cell; both show as empty in Excel, so compare them as equal.
+            ws.eachRow({ includeEmpty: true }, (row) => {
+              const cells = Array.from({ length: width }, (_, i) => row.getCell(i + 1));
+              rows.push(cells.map((c) => [c.value === '' ? null : c.value, c.numFmt ?? null]));
+            });
+            return {
+              name: ws.name,
+              rows,
+              headerFont: ws.getRow(1).getCell(1).font ?? null,
+              headerFill: list.length ? (ws.getRow(1).getCell(1).fill as ExcelJS.FillPattern).fgColor : null,
+              views: ws.views.map((v) => ({ state: v.state, ySplit: (v as { ySplit?: number }).ySplit })),
+              autoFilter: ws.autoFilter ?? null,
+            };
+          };
+          expect(await read(paged!.filePath)).toEqual(await read(mem.filePath));
+        }
+      }
+    }
+  });
+
+  it('returns null without reading pages for multi_sheet, explode and csv_zip', async () => {
+    let reads = 0;
+    const counting = async function* () {
+      reads += 1;
+      yield items;
+    };
+    for (const cfg of [{ format: 'xlsx' }, { format: 'xlsx', arrayMode: 'explode' }, { format: 'csv_zip' }] as Array<Partial<ExportExcelConfig>>) {
+      expect(await generateFlatDataExportFromPages(counting, cfg, dir, 'exec_flat')).toBeNull();
+    }
+    expect(reads).toBe(0);
   });
 });
