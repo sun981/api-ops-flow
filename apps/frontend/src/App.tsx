@@ -110,6 +110,9 @@ import {
   type WorkflowListItem,
   type WorkflowNodeComment,
   toWorkflowListItem,
+  createItemLogBackfiller,
+  isSlimExecutionItemLog,
+  mergeItemLogsById,
 } from '@api-ops/shared';
 import { api, WorkflowConflictError } from './api/client';
 import { useWorkflowLiveSync } from './hooks/useWorkflowLiveSync';
@@ -2553,7 +2556,25 @@ export default function App() {
       ]);
     };
 
-    unsubscribeRef.current = api.subscribeExecutionStream(
+    // Issue #8 Stage 3: events replayed from the server's buffer (connect/reconnect mid-run)
+    // carry slim items; load their full items from the items endpoint and merge them by id.
+    const itemBackfill = createItemLogBackfiller({
+      fetchPage: (offset, limit) => api.listExecutionItems(summary.id, { offset, limit }),
+      onItems: (items) => {
+        if (watchingExecutionIdRef.current !== summary.id) return;
+        setLiveItems((prev) => {
+          const next = mergeItemLogsById(prev, items);
+          setCurrentExecution((execPrev) =>
+            execPrev && execPrev.id === summary.id
+              ? { ...execPrev, totalItems: Math.max(execPrev.totalItems, next.length) }
+              : execPrev
+          );
+          return next;
+        });
+      },
+    });
+
+    const unsubscribeStream = api.subscribeExecutionStream(
       summary.id,
       (ev) => {
         if (ev.type === 'execution:started') {
@@ -2675,9 +2696,15 @@ export default function App() {
               : prev
           );
         } else if (ev.type === 'item:logged') {
+          const loggedItem = ev.item;
+          if (isSlimExecutionItemLog(loggedItem)) {
+            itemBackfill.noteSlim(loggedItem.id);
+            return;
+          }
+          itemBackfill.noteFull(loggedItem.id);
           setLiveItems((prev) => {
-            if (prev.some((i) => i.id === ev.item.id)) return prev;
-            const next = [...prev, ev.item];
+            if (prev.some((i) => i.id === loggedItem.id)) return prev;
+            const next = [...prev, loggedItem];
             setCurrentExecution((execPrev) =>
               execPrev
                 ? {
@@ -2706,6 +2733,7 @@ export default function App() {
             triggerType: ev.execution.triggerType ?? summary.triggerType,
           });
         } else if (ev.type === 'execution:finished') {
+          void itemBackfill.flush();
           setCurrentExecution(ev.execution);
           setIsRunning(false);
           setActiveNodeId(null);
@@ -2718,6 +2746,7 @@ export default function App() {
         }
       },
       () => {
+        void itemBackfill.flush();
         setIsRunning(false);
         setActiveNodeId(null);
       },
@@ -2741,6 +2770,10 @@ export default function App() {
         }
       }
     );
+    unsubscribeRef.current = () => {
+      itemBackfill.dispose();
+      unsubscribeStream();
+    };
   }, []);
 
   const executeWorkflowNow = useCallback(
@@ -3089,28 +3122,52 @@ export default function App() {
       });
       if (dryRunSeqRef.current !== seq) return;
       seenRunningIdsRef.current.add(summary.id);
+      // Items emitted before the stream connects are replayed slim (Issue #8 Stage 3): load them
+      // in full from the items endpoint before the panel stops loading.
+      const itemBackfill = createItemLogBackfiller({
+        fetchPage: (offset, limit) => api.listExecutionItems(summary.id, { offset, limit }),
+        onItems: (items) => {
+          if (dryRunSeqRef.current !== seq) return;
+          setDryRunItems((prev) => mergeItemLogsById(prev, items));
+        },
+      });
+      const finishLoading = () => {
+        void itemBackfill.flush().finally(() => {
+          if (dryRunSeqRef.current === seq) setDryRunLoading(false);
+        });
+      };
       // Subscribe to stream and collect simulated items cleanly
       const unsub = api.subscribeExecutionStream(
         summary.id,
         (ev) => {
           if (dryRunSeqRef.current !== seq) return;
           if (ev.type === 'item:logged') {
+            const loggedItem = ev.item;
+            if (isSlimExecutionItemLog(loggedItem)) {
+              itemBackfill.noteSlim(loggedItem.id);
+              return;
+            }
+            itemBackfill.noteFull(loggedItem.id);
             setDryRunItems((prev) =>
-              prev.some((item) => item.id === ev.item.id) ? prev : [...prev, ev.item]
+              prev.some((item) => item.id === loggedItem.id) ? prev : [...prev, loggedItem]
             );
           } else if (ev.type === 'execution:finished') {
-            setDryRunLoading(false);
+            finishLoading();
           }
         },
         () => {
           if (dryRunSeqRef.current !== seq) return;
-          setDryRunLoading(false);
-          if (dryRunUnsubRef.current === unsub) {
+          finishLoading();
+          if (dryRunUnsubRef.current === stopDryRunStream) {
             dryRunUnsubRef.current = null;
           }
         }
       );
-      dryRunUnsubRef.current = unsub;
+      const stopDryRunStream = () => {
+        itemBackfill.dispose();
+        unsub();
+      };
+      dryRunUnsubRef.current = stopDryRunStream;
     } catch (err) {
       if (dryRunSeqRef.current !== seq) return;
       setDryRunLoading(false);
