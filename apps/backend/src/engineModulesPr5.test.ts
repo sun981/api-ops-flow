@@ -4,7 +4,6 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   createDefaultNodeConfig,
-  type ExecutionItemLog,
   type ExecutionSummary,
   type NodeType,
   type WorkflowEdge,
@@ -70,7 +69,7 @@ function makeRunCtx(overrides: Partial<EngineRunContext> = {}): EngineRunContext
     webhookPayload: undefined,
     nodeOutputs: {},
     nodeOriginalRows: {},
-    allItemLogs: [],
+    itemLogStats: { count: 0 },
     nodeById: new Map(graph.nodes.map((n) => [n.id, n])),
     topLevelEdges: graph.edges,
     disabledTopEdgeIds: new Set(),
@@ -253,29 +252,10 @@ describe('Engine Module: transformNodes', () => {
 });
 
 describe('Engine Module: exportExcelNode', () => {
-  const itemLog = (itemIndex: number): ExecutionItemLog => ({
-    id: `il_${itemIndex}`,
-    executionId: 'exec_pr5',
-    loopNodeId: 'loop_1',
-    itemIndex,
-    status: 'success',
-    originalRow: { idx: itemIndex },
-    mappedPayload: { idx: itemIndex },
-    httpMethod: 'POST',
-    requestUrl: 'http://example.test',
-    maskedHeaders: null,
-    requestBody: null,
-    httpStatus: 200,
-    responseBody: { ok: true },
-    errorMessage: null,
-    durationMs: 1,
-    createdAt: '2026-12-08T00:00:00.000Z',
-  });
-
   it('auto picks execution_logs when the run has item logs, else upstream items (dry_run)', async () => {
     const exportNode = node('ex', 'export_excel', { fileName: 'report', format: 'xlsx' });
 
-    const withLogs = makeRunCtx({ allItemLogs: [itemLog(1), itemLog(0)] });
+    const withLogs = makeRunCtx({ itemLogStats: { count: 2 } });
     withLogs.summary.mode = 'dry_run';
     const logsRes = await runExportExcelNode(withLogs, {
       node: exportNode,

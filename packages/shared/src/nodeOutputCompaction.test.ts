@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildExternalizedLoopOutput,
   capNodeOutputForHydration,
   compactLoopOutputForStorage,
   HYDRATION_OUTPUT_MAX_ARRAY_ITEMS,
@@ -147,5 +148,33 @@ describe('nodeOutputCompaction', () => {
     expect(out._itemsTotal).toBeUndefined();
     expect(out._otherFlag).toBe(123);
     expect(out.rows).toHaveLength(2);
+  });
+
+  it('buildExternalizedLoopOutput from the leading items equals compacting the full output (Issue #8)', () => {
+    const makeItems = (n: number, pad: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        itemIndex: i,
+        status: i % 7 === 0 ? 'failed' : 'success',
+        originalRow: { code: `ROW-${i}`, note: 'x'.repeat(pad) },
+        responseBody: { nested: { deep: { deeper: { deepest: { v: i } } } }, list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+        extra: { serverRef: `SRV-${i}` },
+      }));
+    for (const [n, pad] of [
+      [60, 10],
+      [500, 3000],
+      [2000, 40000],
+    ] as const) {
+      const items = makeItems(n, pad);
+      const summary = { total: n, completed: n, successCount: n - 3, failedCount: 3, autoStoppedReason: null, aborted: false };
+      const full = { items, ...summary };
+      const compacted = compactLoopOutputForStorage(full, { executionId: 'exec_1', loopNodeId: 'loop_1' });
+      expect(compacted.externalized).toBe(true);
+      const lean = buildExternalizedLoopOutput(summary, items.slice(0, LOOP_PREVIEW_ITEMS_LIMIT), n, {
+        executionId: 'exec_1',
+        loopNodeId: 'loop_1',
+      });
+      expect(lean).toEqual(compacted.output);
+      expect(JSON.stringify(lean)).toBe(JSON.stringify(compacted.output));
+    }
   });
 });
