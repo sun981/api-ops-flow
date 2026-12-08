@@ -222,11 +222,12 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       return reply;
     }
 
-    let sentUpTo = -1;
+    // SSE ids are the registry's permanent sequence numbers, not buffer positions: the buffer
+    // drops old per-row loop:node_step / loop:progress events during long runs (Issue #8).
     for (let idx = 0; idx < handle.events.length; idx++) {
-      sentUpTo = idx;
-      if (idx <= afterIndex) continue;
-      writeEvent(handle.events[idx], idx);
+      const seq = handle.eventSeqs[idx];
+      if (seq <= afterIndex) continue;
+      writeEvent(handle.events[idx], seq);
     }
 
     if (handle.finished) {
@@ -245,9 +246,8 @@ export function registerExecutionRoutes(app: FastifyInstance, ctx: DbContext) {
       handle.emitter.off('event', onEvent);
     };
 
-    const onEvent = (ev: ExecutionStreamEvent) => {
-      sentUpTo += 1;
-      writeEvent(ev, sentUpTo);
+    const onEvent = (ev: ExecutionStreamEvent, seq: number) => {
+      writeEvent(ev, seq);
       if (ev.type === 'execution:finished') {
         cleanup();
         if (!reply.raw.writableEnded) reply.raw.end();

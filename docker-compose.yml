@@ -21,6 +21,12 @@ services:
       # - WORKFLOW_VERSION_KEEP=50
       # Optional: allow HTTP Request (Form/File -> Local Path) to read mounted folders (read-only recommended)
       # - LOCAL_FILES_ALLOWED_DIRS=/app/mounted_files
+      # Memory ceiling (Issue #8): caps the V8 heap so a runaway bulk run fails its own process
+      # instead of exhausting the host. Node keeps its peak RSS after a run, so the cap also bounds
+      # the steady-state footprint. Code node child processes get their own env and are not affected.
+      - NODE_OPTIONS=--max-old-space-size=${API_OPS_MAX_HEAP_MB:-2048}
+    # Hard container limit (heap cap + native memory, SQLite and Code node child processes).
+    mem_limit: ${API_OPS_MEM_LIMIT:-3g}
     volumes:
       - api_ops_data:/app/data
       # - D:/LegalAdviceFiles:/app/mounted_files:ro

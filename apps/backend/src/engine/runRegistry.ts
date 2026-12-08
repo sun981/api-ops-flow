@@ -13,8 +13,20 @@ export type PauseResumeDecision =
 export interface ActiveRunHandle {
   emitter: EventEmitter;
   abortController: AbortController;
-  /** SSE replay buffer (event index = SSE id). Emptied EVENTS_RELEASE_AFTER_FINISH_MS after finish. */
+  /**
+   * SSE replay buffer. Per-row `loop:node_step` / `loop:progress` events are compacted (see
+   * `compactReplayBuffer`), so a position here is NOT the SSE id: use `eventSeqs`.
+   * Emptied EVENTS_RELEASE_AFTER_FINISH_MS after finish.
+   */
   events: ExecutionStreamEvent[];
+  /** Permanent sequence number (= SSE `id`) of each entry in `events`, strictly increasing. */
+  eventSeqs: number[];
+  /** Sequence number the next emitted event gets. Never reset, so ids stay stable after compaction. */
+  nextEventSeq: number;
+  /** `loop:node_step` + `loop:progress` entries currently in `events`. */
+  compactableEventCount: number;
+  /** `compactableEventCount` right after the last compaction. */
+  compactableEventsKept: number;
   /** True once `events` was dropped after finish; late subscribers get only the terminal summary. */
   eventsReleased: boolean;
   finished: boolean;
@@ -41,10 +53,59 @@ export interface ActiveRunHandle {
 export const EVENTS_RELEASE_AFTER_FINISH_MS = 30 * 1000;
 /** How long a finished run stays in the Current Tasks "recent" list (snapshot only). */
 export const FINISHED_TASK_RETENTION_MS = 5 * 60 * 1000;
+/**
+ * Most recent `loop:node_step` events kept for SSE replay (Issue #8). A bulk run emits ~4 per row
+ * (80,000 at 20k rows, ~20 MB of JSON), but the Live Node Trace keeps only its latest 500 entries
+ * (`pushTrace` in `apps/frontend/src/App.tsx`), so older ones change nothing on replay.
+ */
+export const REPLAY_NODE_STEP_LIMIT = 500;
+/** Compact once this many compactable events have arrived since the last compaction. */
+export const REPLAY_COMPACT_BATCH = 1000;
 
 export interface RunRegistryOptions {
   eventsReleaseAfterFinishMs?: number;
   finishedTaskRetentionMs?: number;
+}
+
+function isCompactableEvent(event: ExecutionStreamEvent): boolean {
+  return event.type === 'loop:node_step' || event.type === 'loop:progress';
+}
+
+function releaseReplayBuffer(handle: ActiveRunHandle): void {
+  handle.events = [];
+  handle.eventSeqs = [];
+  handle.compactableEventCount = 0;
+  handle.compactableEventsKept = 0;
+  handle.eventsReleased = true;
+}
+
+/**
+ * Drops replay entries that no client needs (Issue #8): keeps every event except
+ * `loop:node_step` beyond the newest REPLAY_NODE_STEP_LIMIT and `loop:progress` other than
+ * the newest one per loop node. Order and sequence numbers of kept events are unchanged.
+ */
+export function compactReplayBuffer(handle: ActiveRunHandle): void {
+  const keep = new Array<boolean>(handle.events.length).fill(true);
+  let nodeStepsSeen = 0;
+  const progressLoopsSeen = new Set<string>();
+  let kept = 0;
+  for (let i = handle.events.length - 1; i >= 0; i--) {
+    const ev = handle.events[i];
+    if (ev.type === 'loop:node_step') {
+      nodeStepsSeen += 1;
+      keep[i] = nodeStepsSeen <= REPLAY_NODE_STEP_LIMIT;
+    } else if (ev.type === 'loop:progress') {
+      keep[i] = !progressLoopsSeen.has(ev.loopNodeId);
+      progressLoopsSeen.add(ev.loopNodeId);
+    } else {
+      continue;
+    }
+    if (keep[i]) kept += 1;
+  }
+  handle.events = handle.events.filter((_, i) => keep[i]);
+  handle.eventSeqs = handle.eventSeqs.filter((_, i) => keep[i]);
+  handle.compactableEventCount = kept;
+  handle.compactableEventsKept = kept;
 }
 
 function cloneSnapshot(s: ActiveExecutionSnapshot): ActiveExecutionSnapshot {
@@ -74,6 +135,10 @@ export class RunRegistry {
       emitter: new EventEmitter(),
       abortController: new AbortController(),
       events: [],
+      eventSeqs: [],
+      nextEventSeq: 0,
+      compactableEventCount: 0,
+      compactableEventsKept: 0,
       eventsReleased: false,
       finished: false,
       paused: false,
@@ -140,8 +205,7 @@ export class RunRegistry {
     if (handle.releaseEventsTimer) clearTimeout(handle.releaseEventsTimer);
     handle.releaseEventsTimer = setTimeout(() => {
       handle.releaseEventsTimer = null;
-      handle.events = [];
-      handle.eventsReleased = true;
+      releaseReplayBuffer(handle);
     }, this.eventsReleaseAfterFinishMs);
     handle.releaseEventsTimer.unref?.();
   }
@@ -157,8 +221,7 @@ export class RunRegistry {
         clearTimeout(handle.releaseEventsTimer);
         handle.releaseEventsTimer = null;
       }
-      handle.events = [];
-      handle.eventsReleased = true;
+      releaseReplayBuffer(handle);
       this.runs.delete(executionId);
       this.globalEmitter.emit('global', {
         type: 'active:removed',
@@ -171,8 +234,20 @@ export class RunRegistry {
   emit(executionId: string, event: ExecutionStreamEvent): void {
     const handle = this.runs.get(executionId);
     if (!handle) return;
-    handle.events.push(event);
-    handle.emitter.emit('event', event);
+    const seq = handle.nextEventSeq;
+    handle.nextEventSeq += 1;
+    if (!handle.eventsReleased) {
+      handle.events.push(event);
+      handle.eventSeqs.push(seq);
+      if (isCompactableEvent(event)) {
+        handle.compactableEventCount += 1;
+        if (handle.compactableEventCount >= handle.compactableEventsKept + REPLAY_COMPACT_BATCH) {
+          compactReplayBuffer(handle);
+        }
+      }
+    }
+    // Listeners get the SSE id as the second argument.
+    handle.emitter.emit('event', event, seq);
 
     const now = new Date().toISOString();
     const snap = handle.snapshot;
