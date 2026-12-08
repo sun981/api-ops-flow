@@ -1,7 +1,7 @@
 ---
 title: LLM Wiki Activity Log
 type: meta
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # Wiki Activity Log
@@ -9,6 +9,17 @@ updated: 2026-12-07
 Append-only chronological log of wiki creation, code-to-wiki ingests, architectural decisions, and lint passes.
 
 ---
+
+## [2026-12-08] refactor | Modularize Execution Engine Phase 3 (`prodGuardrails.ts`, `engineUtils.ts`, `nodes/httpNode.ts`, `nodes/dbNode.ts` — Issue #22, #10 PR 3)
+- **Problem:** After PR 1–2 and the Issue #9 merge, `apps/backend/src/engine/executor.ts` was still `5,200` lines. PROD risk inspection, pure helpers, and the HTTP/DB node handlers did not depend on the `executeGraphAsync()` closure but still lived in the monolith.
+- **Change (code moved verbatim, no behavior change):**
+  - **`apps/backend/src/engine/prodGuardrails.ts`:** `ProdRiskAction`, `inspectProdRisk`, `inspectProdRiskDeep`, `assertCustomNodesApprovedRecursive`.
+  - **`apps/backend/src/engine/engineUtils.ts`:** `setNestedPathValue`, `applySetFields`, `summarizeDataPreview`, `makePreview`, `sleep`, `getLoopCompactionOptionsFromEnv`, `buildNodeCompletedSseOutput`.
+  - **`apps/backend/src/engine/nodes/httpNode.ts`:** `executeHttpRequestNode`.
+  - **`apps/backend/src/engine/nodes/dbNode.ts`:** `DbOperationExecOutput`, `executeDbOperationNode`, `dbOutToStepLog`.
+  - **`apps/backend/src/engine/executor.ts`:** Reduced from `5,200` to `4,253` lines. The new modules never import from `executor.ts`. `executor.ts` still re-exports `inspectProdRisk`, `inspectProdRiskDeep`, `ProdRiskAction` and `getLoopCompactionOptionsFromEnv`, so callers keep their imports.
+- **Verification:** Added `apps/backend/src/engineModulesPr3.test.ts` (12 tests for the PROD risk scan, including a mutation hidden in a nested composite cycle, recursive approval rejection, env loop-compaction fallbacks, Set Fields typing, preview helpers, and abortable `sleep`). Full `npm run build && npm run typecheck && npm run test` passed (`518/518`: 333 shared + 185 backend). The compiled backend booted and served `/api/health` 200 and `/mcp` 401 without a token. The Docker smoke test was not run because Docker Desktop was not running.
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `concepts/security-and-guardrails.md`, `index.md`, `log.md`.
 
 ## [2026-12-07] perf | Externalized Bulk Loop `output_json`, Merge `extra_json`, Capped Hydration & Lazy Node Output Fetch (Issue #9)
 - **Problem:** At 20,000 rows, loop `output_json` duplicated `execution_item_logs` (~45–60 MB), `excel_input` + `field_mapper` added ~16–26 MB, workflow-open hydration (`GET /api/executions/:id?items=none`) loaded ~76 MB every open, and live SSE `node:completed` broadcast full multi-MB outputs. Merge `extraFields` lived only inside loop `output_json` and not on `execution_item_logs`.
