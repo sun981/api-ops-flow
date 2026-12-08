@@ -4,6 +4,7 @@ import {
   applyFieldMappings,
   buildExecutionFailureSummary,
   CodeNodeConfigSchema,
+  buildExternalizedLoopOutput,
   compactLoopOutputForStorage,
   CustomNodeInstanceConfigSchema,
   deriveFlowOutput,
@@ -11,6 +12,8 @@ import {
   evaluateSwitchNode,
   FieldMapperConfigSchema,
   IfConditionConfigSchema,
+  LOOP_INLINE_ITEMS_LIMIT,
+  LOOP_PREVIEW_ITEMS_LIMIT,
   LoopConfigSchema,
   ManualFormConfigSchema,
   MergeConfigSchema,
@@ -46,6 +49,7 @@ import { getPatchedItemLogIds } from '../services/executionPatchService.js';
 import { runRegistry } from './runRegistry.js';
 import {
   partitionIncomingEdges,
+  loopNeedsInMemoryItems,
   planLoopBodyGraph,
   planWorkflowExecutionGraph,
 } from './graphPlanner.js';
@@ -330,7 +334,7 @@ async function executeGraphAsync(
   const topFlowOutputs = new Map<string, unknown>();
   const topCollectionOutputs = new Map<string, CollectionCarry>();
   const nodeOriginalRows: Record<string, Record<string, unknown>[]> = {};
-  const allItemLogs: ExecutionItemLog[] = [];
+  const itemLogStats = { count: 0 };
   const graphPlan = planWorkflowExecutionGraph(graph, {
     mode: summary.mode,
     targetNodeId: summary.targetNodeId,
@@ -391,6 +395,18 @@ async function executeGraphAsync(
       if (output !== undefined) prev.lastOutput = output;
       nestedNodeStats.set(nodeId, prev);
     };
+
+    // Lean depth-0 loops (Issue #8 Stage 2), by loop node id: the bounded head of items the loop
+    // kept, so its preview and SSE data preview match what the full item list would give.
+    const leanLoopPreviewSources = new Map<
+      string,
+      {
+        output: unknown;
+        head: unknown[];
+        count: number;
+        summaryFields: Record<string, unknown>;
+      }
+    >();
 
     const MAX_LOOP_DEPTH = 4;
 
@@ -547,6 +563,53 @@ async function executeGraphAsync(
       const { bodyEdges, orderedBodyNodes } = planLoopBodyGraph(execGraph, scope, allowedNodeIds);
 
       const collectedResults: unknown[] = [];
+      // Issue #8 Stage 2 (ADR-020): in `full` mode a depth-0 loop that nothing downstream reads in
+      // memory keeps only a bounded head of its items (lowest itemIndex first). Its full items stay
+      // in `execution_item_logs`, and the loop hands downstream the externalized output that
+      // `export_excel` hydrates. The head holds enough items to build either the inline output
+      // (when the loop is small) or the externalized preview.
+      const leanLoop =
+        depth === 0 && summary.mode === 'full' && !loopNeedsInMemoryItems(graphPlan, loopNode.id);
+      const leanInlineLimit =
+        getLoopCompactionOptionsFromEnv().inlineItemsLimit ?? LOOP_INLINE_ITEMS_LIMIT;
+      const leanHeadLimit = Math.max(leanInlineLimit, LOOP_PREVIEW_ITEMS_LIMIT);
+      let collectedCount = 0;
+      const collectResult = (
+        result: ExecutionItemLog & { extra: Record<string, unknown> },
+        isInPlaceRetry: boolean
+      ) => {
+        if (isInPlaceRetry) {
+          // An in-place retry replaces the earlier attempt of the same row.
+          const prevIdx = collectedResults.findIndex(
+            (r) =>
+              r &&
+              typeof r === 'object' &&
+              (r as { itemIndex?: number }).itemIndex === result.itemIndex
+          );
+          if (prevIdx >= 0) {
+            collectedResults[prevIdx] = result;
+            return;
+          }
+        }
+        if (!leanLoop) {
+          collectedResults.push(result);
+          collectedCount += 1;
+          return;
+        }
+        // A retried item missing from the head was already counted and lies past the head.
+        if (isInPlaceRetry) return;
+        collectedCount += 1;
+        let pos = collectedResults.length;
+        while (
+          pos > 0 &&
+          (collectedResults[pos - 1] as { itemIndex: number }).itemIndex > result.itemIndex
+        ) {
+          pos -= 1;
+        }
+        if (pos >= leanHeadLimit) return;
+        collectedResults.splice(pos, 0, result);
+        if (collectedResults.length > leanHeadLimit) collectedResults.pop();
+      };
       let completed = 0;
       let localSuccessCount = 0;
       let localFailedCount = 0;
@@ -1724,25 +1787,8 @@ async function executeGraphAsync(
         };
 
         await insertItemLog(ctx, itemLog);
-        allItemLogs.push(itemLog);
-        if (isInPlaceRetry) {
-          const prevCollectedIdx = collectedResults.findIndex(
-            (r) =>
-              r &&
-              typeof r === 'object' &&
-              (r as { itemIndex?: number }).itemIndex === entry.itemIndex
-          );
-          if (prevCollectedIdx >= 0) {
-            collectedResults[prevCollectedIdx] = { ...itemLog, extra: mergedExtra };
-          } else {
-            collectedResults.push({ ...itemLog, extra: mergedExtra });
-          }
-        } else {
-          collectedResults.push({
-            ...itemLog,
-            extra: mergedExtra,
-          });
-        }
+        itemLogStats.count += 1;
+        collectResult({ ...itemLog, extra: mergedExtra }, isInPlaceRetry);
 
         if (isInPlaceRetry) {
           if (itemStatus === 'success') {
@@ -1993,14 +2039,43 @@ async function executeGraphAsync(
         }
       }
 
-      return {
-        items: collectedResults,
+      const loopSummaryFields = {
         total: entries.length,
         completed,
         successCount: localSuccessCount,
         failedCount: localFailedCount,
         autoStoppedReason,
         aborted: signal.aborted,
+      };
+
+      if (depth === 0) {
+        // Rows finish out of order when concurrency > 1. Depth-0 loop items are kept in itemIndex
+        // order (stable), the order they have when rebuilt from `execution_item_logs` (Issue #8).
+        collectedResults.sort(
+          (a, b) => (a as { itemIndex: number }).itemIndex - (b as { itemIndex: number }).itemIndex
+        );
+      }
+
+      if (leanLoop && collectedCount > leanInlineLimit) {
+        // Same object `compactLoopOutputForStorage` would build from the full output.
+        const externalized = buildExternalizedLoopOutput(
+          loopSummaryFields,
+          collectedResults,
+          collectedCount,
+          { executionId, loopNodeId: loopNode.id }
+        );
+        leanLoopPreviewSources.set(loopNode.id, {
+          output: externalized,
+          head: collectedResults,
+          count: collectedCount,
+          summaryFields: loopSummaryFields,
+        });
+        return externalized;
+      }
+
+      return {
+        items: collectedResults,
+        ...loopSummaryFields,
       };
     };
 
@@ -2016,7 +2091,7 @@ async function executeGraphAsync(
       webhookPayload,
       nodeOutputs,
       nodeOriginalRows,
-      allItemLogs,
+      itemLogStats,
       nodeById,
       topLevelEdges,
       disabledTopEdgeIds,
@@ -2408,7 +2483,7 @@ async function executeGraphAsync(
                   createdAt: new Date().toISOString(),
                 };
                 await insertItemLog(ctx, itemLog);
-                allItemLogs.push(itemLog);
+                itemLogStats.count += 1;
                 if (compItemStatus === 'success') {
                   summary.totalItems += 1;
                   summary.successCount += 1;
@@ -2584,7 +2659,7 @@ async function executeGraphAsync(
               createdAt: new Date().toISOString(),
             };
             await insertItemLog(ctx, itemLog);
-            allItemLogs.push(itemLog);
+            itemLogStats.count += 1;
             if (httpItemStatus === 'success') {
               summary.totalItems += 1;
               summary.successCount += 1;
@@ -2655,7 +2730,7 @@ async function executeGraphAsync(
               createdAt: new Date().toISOString(),
             };
             await insertItemLog(ctx, itemLog);
-            allItemLogs.push(itemLog);
+            itemLogStats.count += 1;
             if (dbItemStatus === 'success') {
               summary.totalItems += 1;
               summary.successCount += 1;
@@ -2745,7 +2820,21 @@ async function executeGraphAsync(
           );
           topCollectionOutputs.set(node.id, { output, sourceNodeId: node.id });
         }
-        const preview = makePreview(output);
+        // A lean loop's output holds a trimmed preview slice; preview it as its full item list
+        // would be previewed: a sparse list with the real length and the first items filled in.
+        const leanSource =
+          node.type === 'loop' ? leanLoopPreviewSources.get(node.id) : undefined;
+        let previewSubject: unknown = output;
+        if (leanSource && leanSource.output === output) {
+          const sparseItems: unknown[] = new Array(leanSource.count);
+          for (let i = 0; i < Math.min(5, leanSource.head.length); i++) {
+            sparseItems[i] = leanSource.head[i];
+          }
+          previewSubject = { items: sparseItems, ...leanSource.summaryFields };
+        }
+        const preview = makePreview(previewSubject);
+        const dataPreview = summarizeDataPreview(previewSubject);
+        if (leanSource) leanLoopPreviewSources.delete(node.id);
         const nodeFinishedAt = new Date().toISOString();
         let persistedOutput = output;
         if (node.type === 'loop' && !skipLoopExternalization) {
@@ -2773,7 +2862,7 @@ async function executeGraphAsync(
           itemCount,
           outputPreview: preview,
           ...buildNodeCompletedSseOutput(persistedOutput, outputBytes),
-          dataPreview: summarizeDataPreview(output),
+          dataPreview,
           durationMs: Date.now() - nodeStartedMs,
         });
       } catch (err) {

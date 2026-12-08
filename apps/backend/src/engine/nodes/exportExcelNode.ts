@@ -6,7 +6,10 @@ import {
   type ExecutionItemLog,
 } from '@api-ops/shared';
 import { generateDataExport, generateExportReport } from '../../services/excelService.js';
-import { hydrateLoopOutputIfExternalized } from '../executionStore.js';
+import {
+  hydrateLoopOutputIfExternalized,
+  iterateExecutionItemLogPages,
+} from '../executionStore.js';
 import type {
   EngineRunContext,
   TopLevelNodeInput,
@@ -16,15 +19,15 @@ import type {
 /**
  * `export_excel` node handler (Issue #10 PR 5). Writes upstream items (`upstream_items`)
  * or this run's loop item logs (`execution_logs`) to an .xlsx/.csv file, hydrating
- * externalized loop outputs first. Issue #8 plans to stream `execution_logs` from
- * SQLite here instead of holding `allItemLogs` in memory.
+ * externalized loop outputs first. `execution_logs` mode reads the run's item logs from
+ * SQLite a page at a time instead of holding them in memory (Issue #8 Stage 2).
  * This module must never import from `executor.ts`.
  */
 export async function runExportExcelNode(
   rc: EngineRunContext,
   input: Pick<TopLevelNodeInput, 'node' | 'primarySourceId' | 'primarySourceOutput' | 'flowInput'>
 ): Promise<Omit<TopLevelNodeResult, 'nodeLogs'>> {
-  const { ctx, graph, summary, executionId, allItemLogs } = rc;
+  const { ctx, graph, summary, executionId, itemLogStats } = rc;
   const { node, primarySourceId, primarySourceOutput, flowInput } = input;
   let output: unknown = null;
   let itemCount = 0;
@@ -32,26 +35,38 @@ export async function runExportExcelNode(
   switch (node.type) {
     case 'export_excel': {
       const cfg = ExportExcelConfigSchema.parse(node.data.config);
-      const resolvedPrimarySourceOutput = isExternalizedLoopOutput(primarySourceOutput)
-        ? await hydrateLoopOutputIfExternalized(ctx, primarySourceOutput, {
-            fallbackExecutionId: executionId,
-            fallbackLoopNodeId: primarySourceId,
-          })
-        : primarySourceOutput;
-      const resolvedFlowInput = isExternalizedLoopOutput(flowInput)
-        ? await hydrateLoopOutputIfExternalized(ctx, flowInput, {
-            fallbackExecutionId: executionId,
-            fallbackLoopNodeId: primarySourceId,
-          })
-        : flowInput;
-      const extractUpstreamExportItems = (): unknown[] => {
+      const resolvedDataSource: 'upstream_items' | 'execution_logs' =
+        cfg.dataSource === 'upstream_items'
+          ? 'upstream_items'
+          : cfg.dataSource === 'execution_logs'
+            ? 'execution_logs'
+            : itemLogStats.count > 0
+              ? 'execution_logs'
+              : 'upstream_items';
+
+      // Upstream items are only needed for `upstream_items`, or for the `execution_logs`
+      // fallback when this run wrote no item logs. Hydrating an externalized loop output reads
+      // every loop item from SQLite, so skip it otherwise (Issue #8 Stage 2).
+      const loadUpstreamItems = async (): Promise<unknown[]> => {
+        const hydrate = (val: unknown) =>
+          isExternalizedLoopOutput(val)
+            ? hydrateLoopOutputIfExternalized(ctx, val, {
+                fallbackExecutionId: executionId,
+                fallbackLoopNodeId: primarySourceId,
+              })
+            : Promise.resolve(val);
+        // Same precedence as before; the flow input is only hydrated when it is reached, and a
+        // loop's flow input is usually the very object of its output, so it is hydrated once.
+        const resolvedPrimarySourceOutput = await hydrate(primarySourceOutput);
         if (Array.isArray(resolvedPrimarySourceOutput)) return resolvedPrimarySourceOutput;
-        if (Array.isArray(resolvedFlowInput)) return resolvedFlowInput;
+        if (Array.isArray(flowInput)) return flowInput;
         if (resolvedPrimarySourceOutput && typeof resolvedPrimarySourceOutput === 'object') {
           const src = resolvedPrimarySourceOutput as Record<string, unknown>;
           if (Array.isArray(src.items)) return src.items;
           if (Array.isArray(src.rows)) return src.rows;
         }
+        const resolvedFlowInput =
+          flowInput === primarySourceOutput ? resolvedPrimarySourceOutput : await hydrate(flowInput);
         if (resolvedFlowInput && typeof resolvedFlowInput === 'object') {
           const f = resolvedFlowInput as Record<string, unknown>;
           if (Array.isArray(f.items)) return f.items;
@@ -61,17 +76,8 @@ export async function runExportExcelNode(
         return [];
       };
 
-      const upstreamItems = extractUpstreamExportItems();
-      const resolvedDataSource: 'upstream_items' | 'execution_logs' =
-        cfg.dataSource === 'upstream_items'
-          ? 'upstream_items'
-          : cfg.dataSource === 'execution_logs'
-            ? 'execution_logs'
-            : allItemLogs.length > 0
-              ? 'execution_logs'
-              : 'upstream_items';
-
       if (resolvedDataSource === 'upstream_items') {
+        const upstreamItems = await loadUpstreamItems();
         const itemsToExport =
           summary.mode === 'test_first_row' ? upstreamItems.slice(0, 1) : upstreamItems;
 
@@ -123,41 +129,51 @@ export async function runExportExcelNode(
         break;
       }
 
-      const effectiveLogs: ExecutionItemLog[] =
-        allItemLogs.length > 0
-          ? allItemLogs
-          : upstreamItems.filter(
-              (x): x is ExecutionItemLog =>
-                Boolean(
-                  x &&
-                    typeof x === 'object' &&
-                    typeof (x as { loopNodeId?: unknown }).loopNodeId === 'string' &&
-                    typeof (x as { itemIndex?: unknown }).itemIndex === 'number'
-                )
-            );
+      // This run's item logs stay in SQLite and are read a page at a time, in `itemIndex` then
+      // insertion order. A run with none (e.g. a retry whose loop replayed the parent's output)
+      // falls back to upstream items that look like item logs.
+      const fallbackLogs: ExecutionItemLog[] | null =
+        itemLogStats.count > 0
+          ? null
+          : (await loadUpstreamItems())
+              .filter(
+                (x): x is ExecutionItemLog =>
+                  Boolean(
+                    x &&
+                      typeof x === 'object' &&
+                      typeof (x as { loopNodeId?: unknown }).loopNodeId === 'string' &&
+                      typeof (x as { itemIndex?: unknown }).itemIndex === 'number'
+                  )
+              )
+              .sort((a, b) => a.itemIndex - b.itemIndex);
+      const logRowCount = fallbackLogs ? fallbackLogs.length : itemLogStats.count;
       if (summary.mode === 'dry_run') {
         output = {
           _dryRun: true,
           dataSource: 'execution_logs',
           fileName: `${cfg.fileName}.${cfg.format === 'csv' ? 'csv' : 'xlsx'}`,
-          rowCount: effectiveLogs.length,
+          rowCount: logRowCount,
           format: cfg.format === 'csv' ? 'csv' : 'xlsx',
         };
-        itemCount = effectiveLogs.length;
+        itemCount = logRowCount;
         break;
       }
       const exportDir = path.join(ctx.dataDir, 'exports');
-      const sortedLogs = [...effectiveLogs].sort((a, b) => a.itemIndex - b.itemIndex);
-      const generated = await generateExportReport(sortedLogs, cfg, exportDir, executionId);
+      const generated = await generateExportReport(
+        fallbackLogs ?? (() => iterateExecutionItemLogPages(ctx, executionId)),
+        cfg,
+        exportDir,
+        executionId
+      );
       summary.exportFileName = generated.fileName;
       output = {
         dataSource: 'execution_logs',
         fileName: generated.fileName,
         downloadUrl: `/api/executions/${executionId}/export?file=${encodeURIComponent(generated.fileName)}`,
-        rowCount: sortedLogs.length,
+        rowCount: generated.rowCount,
         format: cfg.format === 'csv' ? 'csv' : 'xlsx',
       };
-      itemCount = sortedLogs.length;
+      itemCount = generated.rowCount;
       break;
     }
 

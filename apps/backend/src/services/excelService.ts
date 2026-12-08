@@ -181,13 +181,35 @@ function sanitizeExportCell(val: unknown): string | number | boolean {
   return neutralizeSpreadsheetFormula(str);
 }
 
+/**
+ * Item logs in export order, in pages. Called once per pass (the export reads its rows twice),
+ * so every call must start over from the first page.
+ */
+export type ItemLogPageSource = () => AsyncIterable<ExecutionItemLog[]>;
+
+/**
+ * Writes the execution report (one row per item log) as CSV or XLSX.
+ *
+ * Issue #8 Stage 2: rows can come from a page source instead of an array, so a bulk run's item
+ * logs are read from SQLite a page at a time. Two passes: the first collects the union of
+ * `originalRow` keys for the header, the second writes rows through a streaming writer (CSV via a
+ * file handle, XLSX via ExcelJS `WorkbookWriter`), so no full row list is ever built in memory.
+ * The output is the same as the earlier in-memory version: CSV has a BOM, CRLF line breaks and no
+ * trailing newline; XLSX keeps the styled header and coloured `_status` cells.
+ */
 export async function generateExportReport(
-  items: ExecutionItemLog[],
+  items: ExecutionItemLog[] | ItemLogPageSource,
   config: Partial<ExportExcelConfig>,
   outputDir: string,
   executionId: string
-): Promise<{ fileName: string; filePath: string }> {
+): Promise<{ fileName: string; filePath: string; rowCount: number }> {
   fs.mkdirSync(outputDir, { recursive: true });
+
+  const pages: ItemLogPageSource = Array.isArray(items)
+    ? async function* () {
+        yield items;
+      }
+    : items;
 
   const format = config.format === 'csv' ? 'csv' : 'xlsx';
   const safeBase = (config.fileName || 'execution-report')
@@ -200,11 +222,14 @@ export async function generateExportReport(
   const includeMeta = config.includeMetaColumns ?? true;
   const extractFields = config.extractResponseFields ?? [];
 
+  // Pass 1: header columns.
   const originalColsSet = new Set<string>();
   if (includeOriginal) {
-    for (const item of items) {
-      if (item.originalRow && typeof item.originalRow === 'object') {
-        Object.keys(item.originalRow).forEach((k) => originalColsSet.add(k));
+    for await (const page of pages()) {
+      for (const item of page) {
+        if (item.originalRow && typeof item.originalRow === 'object') {
+          Object.keys(item.originalRow).forEach((k) => originalColsSet.add(k));
+        }
       }
     }
   }
@@ -217,7 +242,7 @@ export async function generateExportReport(
 
   const allColumns = [...originalCols, ...metaCols, ...extractedCols];
 
-  const rowsToWrite = items.map((item) => {
+  const toRow = (item: ExecutionItemLog): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
     if (includeOriginal) {
       for (const col of originalCols) {
@@ -246,8 +271,11 @@ export async function generateExportReport(
       out[col] = sanitizeExportCell(val);
     }
     return out;
-  });
+  };
 
+  let rowCount = 0;
+
+  // Pass 2: rows.
   if (format === 'csv') {
     const escapeCsv = (val: unknown) => {
       const raw =
@@ -261,15 +289,33 @@ export async function generateExportReport(
       }
       return raw;
     };
-    const lines = [
-      allColumns.map((col) => escapeCsv(neutralizeSpreadsheetFormula(col))).join(','),
-      ...rowsToWrite.map((r) => allColumns.map((c) => escapeCsv(r[c])).join(',')),
-    ];
-    fs.writeFileSync(filePath, '\uFEFF' + lines.join('\r\n'), 'utf8');
-    return { fileName, filePath };
+    const fh = await fs.promises.open(filePath, 'w');
+    try {
+      await fh.write(
+        '\uFEFF' + allColumns.map((col) => escapeCsv(neutralizeSpreadsheetFormula(col))).join(','),
+        null,
+        'utf8'
+      );
+      for await (const page of pages()) {
+        let chunk = '';
+        for (const item of page) {
+          const r = toRow(item);
+          chunk += '\r\n' + allColumns.map((c) => escapeCsv(r[c])).join(',');
+          rowCount += 1;
+        }
+        if (chunk) await fh.write(chunk, null, 'utf8');
+      }
+    } finally {
+      await fh.close();
+    }
+    return { fileName, filePath, rowCount };
   }
 
-  const workbook = new ExcelJS.Workbook();
+  const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
+    filename: filePath,
+    useStyles: true,
+    useSharedStrings: false,
+  });
   const sheet = workbook.addWorksheet('Execution Report');
   sheet.columns = allColumns.map((col) => ({
     header: neutralizeSpreadsheetFormula(col),
@@ -281,24 +327,31 @@ export async function generateExportReport(
   const header = sheet.getRow(1);
   header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+  header.commit();
 
-  for (const r of rowsToWrite) {
-    const added = sheet.addRow(r);
-    if (includeMeta) {
-      const statusVal = r['_status'];
-      const statusCell = added.getCell('_status');
-      if (statusVal === 'success') {
-        statusCell.font = { bold: true, color: { argb: 'FF15803D' } };
-      } else if (statusVal === 'failed') {
-        statusCell.font = { bold: true, color: { argb: 'FFB91C1C' } };
-      } else if (statusVal === 'stopped') {
-        statusCell.font = { bold: true, color: { argb: 'FFD97706' } };
+  for await (const page of pages()) {
+    for (const item of page) {
+      const r = toRow(item);
+      const added = sheet.addRow(r);
+      if (includeMeta) {
+        const statusVal = r['_status'];
+        const statusCell = added.getCell('_status');
+        if (statusVal === 'success') {
+          statusCell.font = { bold: true, color: { argb: 'FF15803D' } };
+        } else if (statusVal === 'failed') {
+          statusCell.font = { bold: true, color: { argb: 'FFB91C1C' } };
+        } else if (statusVal === 'stopped') {
+          statusCell.font = { bold: true, color: { argb: 'FFD97706' } };
+        }
       }
+      added.commit();
+      rowCount += 1;
     }
   }
 
-  await workbook.xlsx.writeFile(filePath);
-  return { fileName, filePath };
+  sheet.commit();
+  await workbook.commit();
+  return { fileName, filePath, rowCount };
 }
 
 const EXCEL_MAX_CELL_CHARS = 32767;

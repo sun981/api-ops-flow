@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql as drizzleSql } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, or, sql as drizzleSql } from 'drizzle-orm';
 import {
   buildExecutionFailureSummary,
   capNodeOutputForHydration,
@@ -588,6 +588,52 @@ export async function getExecutionItemLogRowById(
     .from(executionItemLogs)
     .where(eq(executionItemLogs.id, itemId))
     .get();
+}
+
+/** Default page size for {@link iterateExecutionItemLogPages}. */
+export const ITEM_LOG_EXPORT_PAGE_SIZE = 1000;
+
+/**
+ * Issue #8 Stage 2: reads one execution's item logs page by page in export order, `item_index`
+ * then insertion order (`rowid`). Every attempt is returned (in-place retries are not
+ * deduplicated), across every loop and top-level HTTP/DB/custom node, with the values as stored,
+ * so items patched mid-run come back patched. Each page is a keyset range scan on
+ * `idx_item_logs_execution (execution_id, item_index)`, whose entries carry the rowid.
+ */
+export async function* iterateExecutionItemLogPages(
+  ctx: DbContext,
+  executionId: string,
+  pageSize: number = ITEM_LOG_EXPORT_PAGE_SIZE
+): AsyncGenerator<ExecutionItemLog[]> {
+  const limit = Math.max(1, Math.floor(pageSize));
+  let cursor: { itemIndex: number; rowid: number } | null = null;
+  for (;;) {
+    const rows: Array<ExecutionItemLogRow & { rowid: number }> = await ctx.db
+      .select({ ...getTableColumns(executionItemLogs), rowid: drizzleSql<number>`rowid` })
+      .from(executionItemLogs)
+      .where(
+        cursor
+          ? // Written as `item_index >= c AND (item_index > c OR rowid > r)` so SQLite seeks the
+            // index range instead of rescanning the execution's entries on every page.
+            and(
+              eq(executionItemLogs.executionId, executionId),
+              gte(executionItemLogs.itemIndex, cursor.itemIndex),
+              or(
+                gt(executionItemLogs.itemIndex, cursor.itemIndex),
+                gt(drizzleSql`rowid`, cursor.rowid)
+              )
+            )
+          : eq(executionItemLogs.executionId, executionId)
+      )
+      .orderBy(asc(executionItemLogs.itemIndex), asc(drizzleSql`rowid`))
+      .limit(limit)
+      .all();
+    if (rows.length === 0) return;
+    const last = rows[rows.length - 1];
+    cursor = { itemIndex: last.itemIndex, rowid: Number(last.rowid) };
+    yield rows.map(({ rowid: _rowid, ...row }) => rowToExecutionItemLog(row, undefined));
+    if (rows.length < limit) return;
+  }
 }
 
 export async function listExecutionItemLogRowsByExecutionIds(

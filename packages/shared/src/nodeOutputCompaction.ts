@@ -162,6 +162,32 @@ export function compactLoopOutputForStorage(
   }
 
   const { items: _ignoredItems, ...rest } = obj;
+  return {
+    output: buildExternalizedLoopOutput(rest, fullItems, fullItems.length, options),
+    externalized: true,
+  };
+}
+
+/**
+ * Builds the externalized form of a loop output (the shape `compactLoopOutputForStorage` stores)
+ * from its summary fields, the leading items of its full `items` list and the full item count.
+ * `headItems` only needs the first `previewItemsLimit` items, so a loop that never held its full
+ * item list in memory (Issue #8 Stage 2) produces exactly the same object as compacting the full
+ * output would.
+ */
+export function buildExternalizedLoopOutput(
+  summaryFields: Record<string, unknown>,
+  headItems: readonly unknown[],
+  totalItems: number,
+  options: Pick<
+    CompactLoopOutputOptions,
+    'executionId' | 'loopNodeId' | 'previewItemsLimit' | 'previewMaxBytes'
+  >
+): ExternalizedLoopOutput {
+  const { items: _ignoredItems, ...rest } = summaryFields;
+  const obj = rest;
+  const previewItemsLimit = Math.max(1, options.previewItemsLimit ?? LOOP_PREVIEW_ITEMS_LIMIT);
+  const previewMaxBytes = Math.max(2048, options.previewMaxBytes ?? LOOP_PREVIEW_MAX_BYTES);
 
   const buildCandidate = (
     itemLimit: number,
@@ -169,7 +195,7 @@ export function compactLoopOutputForStorage(
     maxArrayItems: number,
     maxDepth: number
   ): ExternalizedLoopOutput => {
-    const slice = fullItems.slice(0, itemLimit);
+    const slice = headItems.slice(0, itemLimit);
     const trimmedItems = slice.map((item) =>
       trimShapePreserving(
         item,
@@ -189,11 +215,11 @@ export function compactLoopOutputForStorage(
       _itemsExternalized: true,
       _executionId: options.executionId,
       _loopNodeId: options.loopNodeId,
-      _totalItems: fullItems.length,
+      _totalItems: totalItems,
       _previewCount: trimmedItems.length,
       items: trimmedItems,
-      total: typeof obj.total === 'number' ? obj.total : fullItems.length,
-      completed: typeof obj.completed === 'number' ? obj.completed : fullItems.length,
+      total: typeof obj.total === 'number' ? obj.total : totalItems,
+      completed: typeof obj.completed === 'number' ? obj.completed : totalItems,
       successCount: typeof obj.successCount === 'number' ? obj.successCount : 0,
       failedCount: typeof obj.failedCount === 'number' ? obj.failedCount : 0,
       autoStoppedReason:
@@ -214,17 +240,17 @@ export function compactLoopOutputForStorage(
 
   let candidate = buildCandidate(...passes[0]);
   if (safeSerializedBytes(candidate) <= previewMaxBytes) {
-    return { output: candidate, externalized: true };
+    return candidate;
   }
 
   for (let i = 1; i < passes.length; i++) {
     candidate = buildCandidate(...passes[i]);
     if (safeSerializedBytes(candidate) <= previewMaxBytes) {
-      return { output: candidate, externalized: true };
+      return candidate;
     }
   }
 
-  return { output: candidate, externalized: true };
+  return candidate;
 }
 
 export interface CapNodeOutputOptions {
