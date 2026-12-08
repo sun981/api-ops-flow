@@ -10,6 +10,17 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-08] perf | Compacted SSE Replay Buffer + Docker Memory Caps (Issue #8, Stage 1)
+- **Measurement first:** Added a 20,000-row benchmark (Excel -> Loop(concurrency 5) -> HTTP -> Merge -> Export, mock in a separate process, heap sampled after `gc()`). Baseline after #9: idle 37 MB, peak 94 MB during the loop, 95 MB (`execution_logs`) / 138 MB (`upstream_items`) during export, RSS ~307 MB. Removing `allItemLogs`, `collectedResults` or buffered `item:logged` alone saved 0.4–3.8 MB each because they share objects. The replay buffer's 80,000 `loop:node_step` + 20,000 `loop:progress` events were the largest independent cost.
+- **Change:**
+  - **`apps/backend/src/engine/runRegistry.ts`:** Permanent event sequence numbers (`eventSeqs`, `nextEventSeq`); `compactReplayBuffer()` keeps the newest 500 `loop:node_step` and the newest `loop:progress` per loop, every 1,000 compactable events; listeners get `(event, seq)`; `releaseReplayBuffer()` clears both arrays.
+  - **`apps/backend/src/routes/executions.ts`:** SSE `id:` and `?after=` / `Last-Event-ID` use the sequence numbers.
+  - **`docker-compose.yml`:** `NODE_OPTIONS=--max-old-space-size=${API_OPS_MAX_HEAP_MB:-2048}` and `mem_limit: ${API_OPS_MEM_LIMIT:-3g}` on `api-ops-flow`.
+- **Result (20,000 rows):** peak heap 94 -> 77 MB, heap after finish 87 -> 70 MB, buffer 120,009 -> ~20,511 events, RSS ~307 -> ~301 MB. Normalised exports in both modes were identical to the baseline (3,000-row and 20,000-row hashes).
+- **Verification:** Added `apps/backend/src/issue8ReplayBuffer.test.ts` (3 tests: compaction keeps all non-step events with original ids, newest 500 steps and latest progress per loop; short runs untouched and seqs cleared on release; real SSE route replays kept ids and honours `?after=` for a dropped id and `Last-Event-ID`). Full `npm run build && npm run typecheck && npm run test` passed (`538/538`: 333 shared + 205 backend). `docker compose config` resolves both caps and their overrides. The compiled backend booted and served `/api/health` 200 and `/mcp` 401 without a token. The Docker smoke test was not run because Docker Desktop was not running.
+- **Not done (Stage 2–3):** planned in `docs/superpowers/plans/2026-12-08-issue-8-stage-2-3-bulk-ram.md`. Added the benchmark as `apps/backend/scripts/bench-bulk-ram.mjs`.
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `architecture/system-overview.md`, `decisions/adr-log.md` (ADR-019), `log.md`.
+
 ## [2026-12-08] refactor | Modularize Execution Engine Phase 5 (`runtimeContext.ts`, `nodes/transformNodes.ts`, `nodes/exportExcelNode.ts` — Issue #24, #10 PR 5)
 - **Problem:** `executeGraphAsync()` held the top-level transform/control and `export_excel` cases inline, reading run state through its closure. Moving them out first needed an explicit contract for that state.
 - **Change:**

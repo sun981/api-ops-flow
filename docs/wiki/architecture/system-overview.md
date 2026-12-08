@@ -1,7 +1,7 @@
 ---
 title: System Overview & Deployment
 type: architecture
-updated: 2026-11-25
+updated: 2026-12-08
 source_files:
   - package.json
   - Dockerfile
@@ -66,6 +66,8 @@ flowchart LR
 | `APP_SECRET_KEY` | fallback `.secret.key` | Master key สำหรับเข้ารหัส AES-256-GCM (ควรตั้งค่าคงที่ใน Production เพื่อให้ย้าย DB ข้ามเครื่องได้) |
 | `DEMO_API_BASE_URL` | `http://localhost:4100` (Docker: `http://mock-lowcode-api:4100`) | Base URL ของ Demo Connection ที่ seed อัตโนมัติตอนเปิดครั้งแรก |
 | `PYTHON_BIN` | auto-detect (`python3` / `python`) | Override พาธ Python 3 binary สำหรับ Python Code Nodes |
+| `API_OPS_MAX_HEAP_MB` (compose) | `2048` | ใส่ใน `NODE_OPTIONS=--max-old-space-size` ของ `api-ops-flow` เป็นเพดาน V8 heap (Issue #8) — Code node child process ไม่ได้รับค่านี้เพราะได้ env แยก |
+| `API_OPS_MEM_LIMIT` (compose) | `3g` | `mem_limit` ของ container `api-ops-flow` (heap + native memory + SQLite + Code node child processes) |
 
 ---
 

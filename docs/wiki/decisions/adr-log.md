@@ -1,7 +1,7 @@
 ---
 title: Architecture Decision Records (ADR)
 type: decision
-updated: 2026-12-06
+updated: 2026-12-08
 ---
 
 # Architecture Decision Records (ADR)
@@ -210,3 +210,18 @@ updated: 2026-12-06
   - Workflow-open hydration (`GET /api/executions/:id?items=none&outputs=capped`): baseline **~76 MB** → **52.11 KB** (`53,363` bytes, `-99.93%`) in **18 ms**.
   - Lazy full loop fetch (`GET /api/executions/:id/node-runs/loop_1/output`): reconstructed all **20,000 items** (`45.51 MB`) with exact `extra` fields in **457 ms**.
 - **Consequences:** Opening bulk-executed workflows is instantaneous regardless of row count; MCP `get_execution_detail(nodeId=<loop>)` naturally reads compact externalized loop summaries without inner truncation; `reconstructLoopItemsFromItemLogs` and `executionStore` primitives cleanly prepare for upcoming streaming/memory work in Issue #8.
+
+---
+
+## ADR-019: Compacted SSE Replay Buffer with Permanent Event Sequence Numbers + Container Memory Caps (Issue #8, Stage 1)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After Issue #9, a 20,000-row bulk run (Excel -> Loop(concurrency 5) -> HTTP -> Merge -> Export) peaked at 94 MB of heap (idle 37 MB) and rose to 138 MB while the `upstream_items` export ran, with RSS around 307 MB. Disabling `allItemLogs`, loop `collectedResults` or buffered `item:logged` one at a time saved only 0.4–3.8 MB each, because all three point to the same item objects. The replay buffer also held 80,000 `loop:node_step` and 20,000 `loop:progress` events (~23 MB of JSON). Those objects are not shared with anything, so they are retained independently. The Live Node Trace only shows the latest 500 steps, so replaying older ones has no effect.
+- **Decision:**
+  1. Every emitted event gets a permanent sequence number (`ActiveRunHandle.eventSeqs`, `nextEventSeq`). The SSE `id:` is that number instead of the buffer position, and `handle.emitter` listeners receive `(event, seq)`.
+  2. During the run, `compactReplayBuffer()` keeps only the newest `REPLAY_NODE_STEP_LIMIT` (500) `loop:node_step` events and the newest `loop:progress` per `loopNodeId`. It runs every `REPLAY_COMPACT_BATCH` (1,000) compactable events. All other events, including every `item:logged`, are kept in order.
+  3. `docker-compose.yml` caps the V8 heap (`NODE_OPTIONS=--max-old-space-size=${API_OPS_MAX_HEAP_MB:-2048}`) and the container (`mem_limit: ${API_OPS_MEM_LIMIT:-3g}`). Node keeps its peak RSS after a run, so the cap also bounds the steady-state footprint.
+- **Alternatives rejected:**
+  - *Slim `item:logged` in the buffer (Stage 3):* Clients that open a run midway build their item list from the replay, so this needs a frontend fetch path. It saves little until loop items stop being held (Stage 2).
+  - *Drop `allItemLogs` / `collectedResults` first (Stage 2):* No measurable gain on its own because the objects are shared, and it needs paged DB export and graph analysis. Deferred to its own change.
+- **Benchmark (20,000 rows, local 0 ms mock, built backend, heap after `gc()`):** peak heap **94 -> 77 MB**, heap right after finish **87 -> 70 MB**, replay buffer **120,009 -> ~20,511 events**, RSS **~307 -> ~301 MB**. Normalised `execution_logs` and `upstream_items` exports were identical to the baseline.
+- **Consequences:** A client resuming with an `after` id that compaction dropped still gets every newer kept event, but not the dropped step/progress events. `item:logged`, `allItemLogs` and `collectedResults` still grow with row count, which is Stage 2–3 of Issue #8.

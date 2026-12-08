@@ -107,6 +107,8 @@ flowchart TD
 
 `RunRegistry` (`apps/backend/src/engine/runRegistry.ts`, singleton re-exported จาก `executor.ts`) เก็บ event buffer (replay) ไว้ในหน่วยความจำระหว่างรัน และ **30 วินาทีหลังจบงาน** (`EVENTS_RELEASE_AFTER_FINISH_MS` — ครอบ reconnect backoff สูงสุด 10 วิ) จากนั้นทิ้ง buffer (`eventsReleased = true`) เพราะ buffer ถือ `item:logged` พร้อม request/response body ทุกแถว + node output เต็ม (~5 KB/แถว, 20k แถว ≈ 85 MB heap) — subscriber ที่มาหลังจากนั้นได้แค่ `execution:finished` (เป็น `ExecutionSummary` เสมอ ไม่ใช่ detail พร้อม itemLogs) แล้วโหลดรายละเอียดจาก DB เหมือนงานในอดีต; snapshot ของงานยังอยู่ในรายการ `recent` ของ Current Tasks 5 นาที (`FINISHED_TASK_RETENTION_MS`) ส่ง `id: <index>` พร้อม keep-alive heartbeat ทุก 25 วินาที และรองรับ `?after=<index>` / `Last-Event-ID` เพื่อให้ Frontend (`subscribeExecutionStream`) reconnect โดยตรวจสอบสถานะงานจริงกับ server ก่อนเสมอ (ไม่ตั้งสถานะว่าจบเมื่อ SSE หลุดกลางคัน):
 
+**Replay buffer compaction & stable SSE ids (Issue #8, Stage 1):** ทุก event ได้เลขลำดับถาวร (`eventSeqs`, `nextEventSeq`) ซึ่งเป็น SSE `id:` และไม่ใช่ตำแหน่งใน buffer อีกต่อไป ระหว่างรัน `compactReplayBuffer()` จะเก็บเฉพาะ `loop:node_step` ล่าสุด `REPLAY_NODE_STEP_LIMIT` (`500`, เท่ากับจำนวน trace ที่ Live Node Trace แสดง) และ `loop:progress` ล่าสุดต่อ `loopNodeId` (บีบทุก `REPLAY_COMPACT_BATCH` = `1000` event) ส่วน event อื่นทั้งหมด (รวม `item:logged` ทุกแถว) ยังอยู่ครบตามลำดับเดิม `?after=<id>` / `Last-Event-ID` ใช้เลขลำดับนี้ จึงยัง resume ถูกต้องแม้ event เก่าถูกทิ้งไป และ listener ของ `handle.emitter` ได้ `(event, seq)` (20,000 แถว: buffer จาก 120,009 เหลือ ~20,511 event, peak heap 94 → 77 MB)
+
 | Event `type` | Emitted When | Key Payload |
 | :--- | :--- | :--- |
 | `execution:started` | เริ่มรัน | `execution` summary |
