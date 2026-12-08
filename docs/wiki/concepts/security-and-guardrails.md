@@ -1,12 +1,13 @@
 ---
 title: Security & Production Guardrails
 type: concept
-updated: 2026-11-28
+updated: 2026-12-08
 source_files:
   - apps/backend/src/security/crypto.ts
   - apps/backend/src/services/codeRunner.ts
   - apps/backend/src/services/dbDriverService.ts
   - apps/backend/src/engine/executor.ts
+  - apps/backend/src/engine/prodGuardrails.ts
   - apps/backend/src/routes/mcp.ts
   - apps/backend/src/routes/workflows.ts
 ---
@@ -61,7 +62,7 @@ source_files:
 1. **Human-in-the-Loop Approval Gate (Recursive):**
    - เมื่อ `env === 'PROD'`, หาก `workflow.reviewStatus !== 'approved'` หรือมี `custom_node` ใดในกราฟ (รวมถึง Composite Components ที่ซ้อนอยู่ข้างใน) ที่มี `reviewStatus !== 'approved'` → **Reject ทันที (`HTTP 400`)**
 2. **Explicit Confirmation Gate (`HTTP 409`, Deep Scan):**
-   - `inspectProdRiskDeep()` ตรวจหาทั้งโหนด `http_request` ที่ใช้ method `POST`/`PUT`/`PATCH`/`DELETE`, โหนด `db_operation` ที่เป็น mutating (`insert`/`update`/`delete`/mutating `raw_sql`), และสแกนลึกเข้าไปใน `subGraph` ของทุก Composite Component
+   - `inspectProdRiskDeep()` (`apps/backend/src/engine/prodGuardrails.ts`) ตรวจหาทั้งโหนด `http_request` ที่ใช้ method `POST`/`PUT`/`PATCH`/`DELETE`, โหนด `db_operation` ที่เป็น mutating (`insert`/`update`/`delete`/mutating `raw_sql`), และสแกนลึกเข้าไปใน `subGraph` ของทุก Composite Component
    - หากพบและไม่ได้ส่ง `confirmProd: true` → คืน **`HTTP 409`** พร้อม `requiresProdConfirmation: true` และรายการ `mutatingActions` ให้ UI แสดง `ProdConfirmModal`
 3. **Run-Only Lock Mode (`workflows.isLocked`):**
    - เมื่อล็อก Canvas ผู้ปฏิบัติงานอัปโหลดไฟล์ Excel / กรอก Manual Form และสั่งรันได้ แต่ไม่สามารถแก้โครงสร้างกราฟ URL หรือโค้ดได้
