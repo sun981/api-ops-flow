@@ -254,3 +254,17 @@ updated: 2026-12-08
   - A loop kept in memory (because something downstream reads it) still exports pre-patch values for rows patched and *not* retried.
   - Until Stage 3 slims buffered `item:logged` events, they keep every item object alive, so the loop-phase heap barely moves and an `upstream_items` export from a lean loop holds a second, hydrated copy (120.5 -> 156.6 MB). Stage 3 and streaming the flat `upstream_items` export (plan step 5) follow; the user chose to commit Stage 2 first.
   - Elapsed time at 20,000 rows is dominated by machine noise (base commit 25–61 s, Stage 2 19–36 s across runs); no throughput change could be measured.
+
+## ADR-021: Streaming Flat `upstream_items` Export from an Externalized Loop (Issue #8, Stage 2 step 5)
+- **Status:** Accepted (2026-12-08)
+- **Context:** After ADR-020 an `upstream_items` export from a lean (or stored, externalized) loop hydrated every item from `execution_item_logs` and then built every table row in memory, so its peak rose from 120.5 to 156.6 MB at 20,000 rows. The user chose to stream the flat array modes.
+- **Decision:**
+  1. `export_excel` in `upstream_items` mode (not `dry_run` / `test_first_row`) picks its source with the same precedence as before (`findExternalizedUpstream`). If that source is an externalized loop output, it calls `generateFlatDataExportFromPages()` with `iterateLoopItemPages()` and never hydrates the items.
+  2. `iterateLoopItemPages(ctx, executionId, loopNodeId, pageSize = 1000)` reads one loop's logs in keyset pages ordered by `item_index`, `created_at`, `rowid`. It keeps the last row of each `item_index` across page boundaries and yields the latest attempt with its Merge `extra`, the same items `reconstructLoopItemsFromItemLogs()` returns.
+  3. The flat-table logic in `packages/shared/src/exportTables.ts` is split into `resolveExportArrayMode()`, `createFlatExportScanner()` (column kinds and order, one item at a time) and `buildFlatExportRow()`. `buildExportTablesFromItems()` uses the same helpers, so the in-memory and streaming paths share one implementation.
+  4. `generateFlatDataExportFromPages()` makes three passes over the pages: scan the field kinds, collect the column set, then write rows through a file handle (CSV: BOM, CRLF) or ExcelJS `WorkbookWriter` (XLSX: frozen header, header fill, auto-filter, `@` format for leading-zero values, truncation warning). It returns `null` before reading any page when the effective mode is `multi_sheet` or `explode`, or the format is `csv_zip`; those still hydrate and build in memory.
+- **Benchmark (20,000 rows, same pipeline as ADR-020, CSV):** `upstream_items` export peak 156.6 MB (Stage 2) -> 76.2 MB (below the 120.5 MB baseline); with the Stage 3 slim replay buffer it was 57.4 MB. `exportHash` stayed `baa28615d4e692da` (3,000 rows: `aa1622d6101cc1ce`).
+- **Consequences:**
+  - Note that XLSX with the default `arrayMode: multi_sheet` does not stream: it still hydrates. Only `csv` (where `multi_sheet` falls back to `json`) and the `json` / `delimiter` array modes stream.
+  - CSV output is byte-identical to `generateDataExport()`. XLSX cells match, except that ExcelJS writes strings inline in streaming mode (`useSharedStrings: false`), and an empty-string cell then reads back as `null`. It shows as an empty cell in Excel either way. The ADR-020 `execution_logs` report has the same behaviour.
+  - The pages are read three times. That is SQLite I/O, not heap, and no elapsed-time change could be measured.

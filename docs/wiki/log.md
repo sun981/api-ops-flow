@@ -10,6 +10,20 @@ Append-only chronological log of wiki creation, code-to-wiki ingests, architectu
 
 ---
 
+## [2026-12-08] perf | Streaming flat `upstream_items` export from externalized loops (Issue #8, Stage 2 step 5)
+- **User decision:** stream the flat array modes (`json` / `delimiter`, and `csv`, which falls back to `json`).
+- **Change:**
+  - **`packages/shared/src/exportTables.ts`:** `resolveExportArrayMode()`, `createFlatExportScanner()`, `buildFlatExportRow()` and `isFlatExportArrayMode()`; `buildExportTablesFromItems()` now uses them.
+  - **`apps/backend/src/engine/executionStore.ts`:** `iterateLoopItemPages()` reads the latest attempt per `item_index` of one loop, with Merge `extra`, in keyset pages.
+  - **`apps/backend/src/services/excelService.ts`:** `generateFlatDataExportFromPages()` writes in three passes (CSV file handle / XLSX `WorkbookWriter`). It returns `null` for `multi_sheet`, `explode` and `csv_zip`.
+  - **`nodes/exportExcelNode.ts`:** an externalized upstream loop streams through the new writer and is no longer hydrated.
+- **Result (20,000 rows, CSV):** `upstream_items` export peak 156.6 -> 76.2 MB (baseline 120.5 MB), and 57.4 MB with the Stage 3 slim buffer. `exportHash` unchanged.
+- **Verification:**
+  - `issue8Stage2.test.ts` checks that `iterateLoopItemPages` equals `reconstructLoopItemsFromItemLogs` at page sizes 1, 2, 3 and 1,000, with retries crossing page boundaries.
+  - It also checks streaming vs in-memory writer parity for four flat configs, with and without items: CSV is byte-identical; XLSX cells match, with an empty string read back as `null`.
+  - The writer returns `null` without reading pages in the non-flat modes.
+- **Wiki pages updated:** `concepts/execution-and-nested-loops.md`, `decisions/adr-log.md` (ADR-021), `log.md`.
+
 ## [2026-12-08] perf | Item logs & lean loop items stay in SQLite, streaming `execution_logs` export (Issue #8, Stage 2)
 - **User decisions:** `upstream_items` rows rebuilt from SQLite use `itemIndex` order, and depth-0 loop items are kept in `itemIndex` order everywhere; exports read from SQLite show values patched mid-run; commit Stage 2 before Stage 3 and step 5.
 - **Change:**
